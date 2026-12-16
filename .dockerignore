@@ -1,0 +1,14 @@
+.git
+.gradle
+.idea
+.kotlin
+.vscode
+build
+app/build
+*/build
+local.properties
+*.iml
+.env
+out
+server/node_modules
+server/.wrangler

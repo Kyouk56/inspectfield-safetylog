@@ -1,0 +1,29 @@
+# Build SafetyLog (InspectField) debug APK in Docker.
+# Usage:
+#   docker build -f Dockerfile.android -t safetylog-build .
+#   docker run --rm -v "${PWD}/out:/out" safetylog-build
+FROM eclipse-temurin:17-jdk-jammy
+
+ENV ANDROID_SDK_ROOT=/opt/android-sdk
+ENV ANDROID_HOME=/opt/android-sdk
+ENV PATH="$PATH:$ANDROID_SDK_ROOT/cmdline-tools/latest/bin:$ANDROID_SDK_ROOT/platform-tools:$ANDROID_SDK_ROOT/build-tools/36.0.0"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    unzip wget git ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p "$ANDROID_SDK_ROOT/cmdline-tools" \
+  && wget -q -O /tmp/cmdline-tools.zip "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" \
+  && unzip -q /tmp/cmdline-tools.zip -d "$ANDROID_SDK_ROOT/cmdline-tools" \
+  && mv "$ANDROID_SDK_ROOT/cmdline-tools/cmdline-tools" "$ANDROID_SDK_ROOT/cmdline-tools/latest" \
+  && rm -f /tmp/cmdline-tools.zip
+
+# compileSdk 37 / target 36; install 36+37 + build-tools 36.x
+RUN yes | sdkmanager --licenses >/dev/null || true \
+  && sdkmanager --install "platform-tools" "platforms;android-36" "platforms;android-37" "build-tools;36.0.0"
+
+WORKDIR /app
+COPY . .
+RUN chmod +x ./gradlew || true
+
+CMD ["bash", "-lc", "./gradlew :app:assembleDebug --no-daemon && mkdir -p /out && cp -v app/build/outputs/apk/debug/*.apk /out/"]

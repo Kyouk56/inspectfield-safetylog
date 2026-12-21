@@ -157,7 +157,7 @@ class InspectionViewModel(
     }
 
     private fun calculateNextReviewDate(frequency: String): Pair<String, Long> {
-        val cal = Calendar.getInstance()
+        val cal = Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"))
         when (frequency) {
             "Daily" -> cal.add(Calendar.DAY_OF_YEAR, 1)
             "Weekly" -> cal.add(Calendar.DAY_OF_YEAR, 7)
@@ -168,7 +168,8 @@ class InspectionViewModel(
             "Annually" -> cal.add(Calendar.DAY_OF_YEAR, 365)
             else -> cal.add(Calendar.DAY_OF_YEAR, 30)
         }
-        val dateStr = java.text.SimpleDateFormat("MMM dd, yyyy", java.util.Locale.US).format(cal.time)
+        val sdf = java.text.SimpleDateFormat("MMM dd, yyyy", java.util.Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
+        val dateStr = sdf.format(cal.time)
         return Pair(dateStr, cal.timeInMillis)
     }
 
@@ -276,9 +277,15 @@ class InspectionViewModel(
     }
 
     fun upgradeToProAndSave() {
-        billingRepository.setProStatus(true)
-        _uiState.update { it.copy(showPaywall = false) }
-        saveInspection()
+        // In release builds entitlements are granted by Play Billing callbacks, not
+        // by this synchronous path. Only DEBUG (simulation) grants + saves here.
+        if (com.safetylog.app.BuildConfig.DEBUG) {
+            billingRepository.setProStatus(true)
+            _uiState.update { it.copy(showPaywall = false) }
+            saveInspection()
+        } else {
+            _uiState.update { it.copy(showPaywall = false) }
+        }
     }
 
     fun launchBillingFlow(activity: android.app.Activity, tier: com.safetylog.app.data.auth.SubscriptionTier = com.safetylog.app.data.auth.SubscriptionTier.INDIVIDUAL_PRO, seats: Int = 1) {

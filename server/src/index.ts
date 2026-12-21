@@ -14,6 +14,8 @@ export interface Env {
   SIGNING_KEY_PKCS8_BASE64: string;
   SIGNING_KEY_SPKI_BASE64: string;
   GOOGLE_SERVICE_ACCOUNT_JSON?: string;
+  /** Optional comma-separated list of allowed CORS origins; defaults to "*" for mobile-only clients. */
+  ALLOWED_ORIGINS?: string;
 }
 
 const CORS_HEADERS: Record<string, string> = {
@@ -23,6 +25,12 @@ const CORS_HEADERS: Record<string, string> = {
   "Content-Type": "application/json; charset=utf-8",
   "Cache-Control": "no-store",
 };
+
+function corsHeaders(env: Env): Record<string, string> {
+  const requested = (env.ALLOWED_ORIGINS ?? "").trim();
+  if (!requested) return CORS_HEADERS;
+  return { ...CORS_HEADERS, "Access-Control-Allow-Origin": (requested.split(",")[0] ?? "*").trim() };
+}
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: CORS_HEADERS });
@@ -110,7 +118,7 @@ async function setCredentialForOwner(request: Request, env: Env): Promise<Respon
   const body = await readBody(request);
   const email = stringField(body, "email").toLowerCase();
   const password = stringField(body, "password");
-  if (password.length < 8) return json({ error: "password_too_short" }, 400);
+  if (password.length < 12) return json({ error: "password_too_short" }, 400);
   const role = stringField(body, "role") as UserRole;
   if (!USER_ROLES.includes(role) || role === "OWNER") return json({ error: "invalid_role" }, 400);
   await setCredential(env.AUTH_REGISTRY, email, password, role);
@@ -276,7 +284,7 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS_HEADERS });
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(env) });
 
     try {
       const path = new URL(request.url).pathname;

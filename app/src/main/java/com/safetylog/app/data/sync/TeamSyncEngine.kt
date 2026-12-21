@@ -53,9 +53,23 @@ class TeamSyncEngine(
         const val DEFAULT_REST_ENDPOINT = "https://api.safetylog.com/v1/sync"
         const val SYNC_FILE_EXTENSION = ".safetylog.enc"
 
-        /** Enterprise sync/webhook endpoints must always use TLS. */
-        internal fun isHttpsUrl(url: String): Boolean =
-            url.trim().startsWith("https://", ignoreCase = true)
+        /** Enterprise sync/webhook endpoints must always use TLS and must not target loopback/private hosts. */
+        internal fun isHttpsUrl(url: String): Boolean {
+            val trimmed = url.trim()
+            if (!trimmed.startsWith("https://", ignoreCase = true)) return false
+            return try {
+                val host = java.net.URI(trimmed).host?.lowercase() ?: return false
+                if (host.isBlank()) return false
+                if (host == "localhost" || host == "127.0.0.1" || host == "::1") return false
+                if (host.endsWith(".local") || host.endsWith(".internal")) return false
+                // Reject IPv4 private/link-local ranges.
+                val ip = try { java.net.InetAddress.getByName(host) } catch (_: Exception) { null }
+                if (ip != null && (ip.isLoopbackAddress || ip.isLinkLocalAddress || ip.isSiteLocalAddress)) return false
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
 
         /** Pure package builder so the exported shape can be tested without an Android Context. */
         internal fun buildPackageJson(
@@ -145,7 +159,7 @@ class TeamSyncEngine(
         try {
             val allEquipment = equipmentDao.getAllEquipment()
             val equipmentById = allEquipment.associateBy { it.id }
-            val records = inspectionDao.getInspectionsInRange(0L, System.currentTimeMillis() + 100000L)
+            val records = inspectionDao.getInspectionsInRange(0L, Long.MAX_VALUE)
             val allInspections = records.filter { it.equipmentId in equipmentById }
 
             val rootJson = buildPackageJson(
@@ -281,6 +295,7 @@ class TeamSyncEngine(
                 requestMethod = "POST"
                 connectTimeout = 8000
                 readTimeout = 8000
+                instanceFollowRedirects = false
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
                 val token = secureStorage.getAuthToken()
@@ -332,6 +347,7 @@ class TeamSyncEngine(
                 requestMethod = "POST"
                 connectTimeout = 7000
                 readTimeout = 7000
+                instanceFollowRedirects = false
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("User-Agent", "SafetyLog-Enterprise-Webhook/1.0")
@@ -384,6 +400,7 @@ class TeamSyncEngine(
                 requestMethod = "POST"
                 connectTimeout = 8000
                 readTimeout = 8000
+                instanceFollowRedirects = false
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("User-Agent", "SafetyLog-Enterprise-Webhook/1.0")
@@ -539,6 +556,7 @@ class TeamSyncEngine(
                 requestMethod = "POST"
                 connectTimeout = 8000
                 readTimeout = 8000
+                instanceFollowRedirects = false
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("User-Agent", "SafetyLog-Enterprise-Webhook/1.0")

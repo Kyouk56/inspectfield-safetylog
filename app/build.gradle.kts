@@ -112,6 +112,11 @@ android {
     }
 }
 
+// Room schema export for migration validation (D-20).
+ksp {
+    arg("room.schemaLocation", "${project.projectDir}/schemas")
+}
+
 dependencies {
     // Compose & Material 3 (versions managed by the Compose BOM)
     implementation(platform(libs.compose.bom))

@@ -53,10 +53,13 @@ object PackageCrypto {
         require(envelope.optString("format") == "safetylog-envelope") { "Unsupported package format" }
         val kdf = envelope.getJSONObject("kdf")
         require(kdf.optString("name") == "PBKDF2WithHmacSHA256") { "Unsupported key derivation" }
-        val iterations = kdf.optInt("iterations", PBKDF2_ITERATIONS).coerceIn(10_000, 600_000)
+        val iterations = kdf.getInt("iterations")
+        require(iterations == PBKDF2_ITERATIONS) { "Unsupported KDF iteration count" }
         val salt = Base64.getDecoder().decode(kdf.getString("salt"))
         val iv = Base64.getDecoder().decode(envelope.getString("iv"))
         val cipherText = Base64.getDecoder().decode(envelope.getString("ciphertext"))
+        require(salt.size == SALT_BYTES) { "Invalid KDF salt length" }
+        require(iv.size == IV_BYTES) { "Invalid IV length" }
 
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, deriveKey(passphrase, salt, iterations), GCMParameterSpec(128, iv))

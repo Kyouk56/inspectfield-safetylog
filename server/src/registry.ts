@@ -56,9 +56,12 @@ export class Registry {
     if (!raw) return { tier: "FREE", paymentStatus: "ACTIVE", seats: 1 };
     try {
       const parsed = JSON.parse(raw) as Partial<EntitlementClaim>;
+      const tier = SUBSCRIPTION_TIERS.includes(parsed.tier as never) ? (parsed.tier as EntitlementClaim["tier"]) : "FREE";
+      const recurring = tier === "INDIVIDUAL_PRO" || tier === "ENTERPRISE";
+      const defaultStatus: EntitlementClaim["paymentStatus"] = recurring ? "CANCELLED" : "ACTIVE";
       return {
-        tier: SUBSCRIPTION_TIERS.includes(parsed.tier as never) ? (parsed.tier as EntitlementClaim["tier"]) : "FREE",
-        paymentStatus: (parsed.paymentStatus as EntitlementClaim["paymentStatus"]) ?? "ACTIVE",
+        tier,
+        paymentStatus: (parsed.paymentStatus as EntitlementClaim["paymentStatus"]) ?? defaultStatus,
         seats: typeof parsed.seats === "number" && Number.isFinite(parsed.seats) && parsed.seats > 0
           ? Math.min(100000, Math.max(1, Math.floor(parsed.seats)))
           : 1,

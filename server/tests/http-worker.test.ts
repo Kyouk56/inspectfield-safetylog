@@ -102,7 +102,7 @@ test("malformed JSON returns 400 and unexpected internal error returns 500 witho
     delete: async () => {},
   } as unknown as KVNamespace;
   const errEnv = makeEnv(failingKv);
-  const errRes = await req(errEnv, "/v1/auth/email", "POST", { email: "a@b.com", password: "password123" });
+  const errRes = await req(errEnv, "/v1/auth/email", "POST", { email: "a@b.com", password: "password1234" });
   assert.equal(errRes.status, 500);
   const payload = await errRes.json() as Record<string, unknown>;
   assert.equal(payload.error, "internal_error");
@@ -130,22 +130,22 @@ test("/v1/admin/credential validates owner, password length, role, and supports 
   const ownerToken = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
   const userToken = await issueSnapshot(claims({ email: "user@example.com", role: "USER" }), env);
 
-  const nonOwner = await req(env, "/v1/admin/credential", "POST", { email: "a@b.com", password: "password123", role: "USER" }, userToken);
+  const nonOwner = await req(env, "/v1/admin/credential", "POST", { email: "a@b.com", password: "password1234", role: "USER" }, userToken);
   assert.equal(nonOwner.status, 403);
 
   const shortPw = await req(env, "/v1/admin/credential", "POST", { email: "a@b.com", password: "short", role: "USER" }, ownerToken);
   assert.equal(shortPw.status, 400);
 
-  const ownerRole = await req(env, "/v1/admin/credential", "POST", { email: "a@b.com", password: "password123", role: "OWNER" }, ownerToken);
+  const ownerRole = await req(env, "/v1/admin/credential", "POST", { email: "a@b.com", password: "password1234", role: "OWNER" }, ownerToken);
   assert.equal(ownerRole.status, 400);
 
-  const created = await req(env, "/v1/admin/credential", "POST", { email: "a@b.com", password: "password123", role: "MANAGER" }, ownerToken);
+  const created = await req(env, "/v1/admin/credential", "POST", { email: "a@b.com", password: "password1234", role: "MANAGER" }, ownerToken);
   assert.equal(created.status, 200);
 
   const deleted = await req(env, "/v1/admin/credential", "DELETE", { email: "a@b.com" }, ownerToken);
   assert.equal(deleted.status, 200);
 
-  const afterDelete = await req(env, "/v1/auth/email", "POST", { email: "a@b.com", password: "password123" });
+  const afterDelete = await req(env, "/v1/auth/email", "POST", { email: "a@b.com", password: "password1234" });
   assert.equal(afterDelete.status, 401);
 });
 
@@ -154,11 +154,11 @@ test("/v1/admin/role syncs credential role and /v1/admin/entitlement validates s
   const env = makeEnv(kv, "owner@example.com");
   const ownerToken = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
 
-  await req(env, "/v1/admin/credential", "POST", { email: "tech@example.com", password: "password123", role: "USER" }, ownerToken);
+  await req(env, "/v1/admin/credential", "POST", { email: "tech@example.com", password: "password1234", role: "USER" }, ownerToken);
   const roleRes = await req(env, "/v1/admin/role", "POST", { email: "tech@example.com", role: "MANAGER" }, ownerToken);
   assert.equal(roleRes.status, 200);
 
-  const signInRes = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "password123" });
+  const signInRes = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "password1234" });
   assert.equal(signInRes.status, 200);
   const signInBody = await signInRes.json() as { role: string };
   assert.equal(signInBody.role, "MANAGER");

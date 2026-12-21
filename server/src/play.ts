@@ -28,14 +28,14 @@ export interface PurchaseVerification {
   reason?: string;
 }
 
-let cachedAccessToken: { token: string; expiresAt: number } | null = null;
+let cachedAccessToken: { email: string; token: string; expiresAt: number } | null = null;
 
 async function serviceAccountAccessToken(sa: ServiceAccount): Promise<string> {
   if (!sa || typeof sa.client_email !== "string" || !sa.client_email.trim() ||
       typeof sa.private_key !== "string" || !sa.private_key.trim()) {
     throw new Error("Invalid service account configuration");
   }
-  if (cachedAccessToken && cachedAccessToken.expiresAt > Date.now() + 60_000) return cachedAccessToken.token;
+  if (cachedAccessToken && cachedAccessToken.email === sa.client_email.trim().toLowerCase() && cachedAccessToken.expiresAt > Date.now() + 60_000) return cachedAccessToken.token;
 
   const key = await crypto.subtle.importKey(
     "pkcs8",
@@ -69,6 +69,7 @@ async function serviceAccountAccessToken(sa: ServiceAccount): Promise<string> {
   if (!data.access_token) throw new Error("Google OAuth response contained no access token");
 
   cachedAccessToken = {
+    email: sa.client_email.trim().toLowerCase(),
     token: data.access_token,
     expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
   };

@@ -28,8 +28,13 @@ interface AuthorizationTransport {
 class HttpAuthorizationTransport(private val baseUrl: String) : AuthorizationTransport {
     override suspend fun request(method: String, path: String, body: String?, bearer: String?): TransportResponse =
         withContext(Dispatchers.IO) {
-            val connection = URL(baseUrl.trimEnd('/') + path).openConnection() as HttpURLConnection
+            val fullUrl = baseUrl.trimEnd('/') + path
+            require(fullUrl.startsWith("https://", ignoreCase = true) || fullUrl.startsWith("http://localhost", ignoreCase = true) || fullUrl.startsWith("http://127.0.0.1", ignoreCase = true)) {
+                "Authorization transport requires HTTPS"
+            }
+            val connection = URL(fullUrl).openConnection() as HttpURLConnection
             try {
+                connection.instanceFollowRedirects = false
                 connection.requestMethod = method
                 connection.connectTimeout = 8_000
                 connection.readTimeout = 8_000

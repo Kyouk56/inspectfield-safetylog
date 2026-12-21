@@ -11,5 +11,8 @@ import com.safetylog.app.BuildConfig
  * end user can never grant themselves a privileged role or paid entitlement.
  */
 object TestControls {
-    val isEnabled: Boolean = BuildConfig.ENABLE_TEST_CONTROLS
+    // Test controls are only ever enabled in debug builds. A release build must never
+    // grant sandbox auth, role simulation or paid-tier simulation, even if the
+    // enableTestControls Gradle property is set.
+    val isEnabled: Boolean = BuildConfig.DEBUG && BuildConfig.ENABLE_TEST_CONTROLS
 }

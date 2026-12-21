@@ -22,7 +22,7 @@ class BootReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                withTimeout(9_000L) {
+                withTimeout(30_000L) {
                     val db = SafetyLogDatabase.getDatabase(context)
                     val allEquipment = db.equipmentDao().getAllEquipment()
                     val reminderManager = InspectionReminderManager(context)

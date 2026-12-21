@@ -16,7 +16,7 @@ import com.safetylog.app.data.model.InspectorProfile
 @Database(
     entities = [InspectorProfile::class, EquipmentItem::class, InspectionRecord::class],
     version = 4,
-    exportSchema = false
+    exportSchema = true
 )
 abstract class SafetyLogDatabase : RoomDatabase() {
     abstract fun equipmentDao(): EquipmentDao

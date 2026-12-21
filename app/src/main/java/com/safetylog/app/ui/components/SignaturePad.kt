@@ -112,51 +112,6 @@ fun SignaturePad(
         }
     }
 
-    fun applyDigitalSeal() {
-        coroutineScope.launch {
-            val file = withContext(Dispatchers.IO) {
-                val bitmap = Bitmap.createBitmap(800, 300, Bitmap.Config.ARGB_8888)
-                try {
-                    val canvas = android.graphics.Canvas(bitmap)
-                    canvas.drawColor(android.graphics.Color.WHITE)
-
-                    val titlePaint = android.graphics.Paint().apply {
-                        color = android.graphics.Color.BLACK
-                        textSize = 34f
-                        isAntiAlias = true
-                        typeface = android.graphics.Typeface.create(android.graphics.Typeface.SERIF, android.graphics.Typeface.BOLD_ITALIC)
-                    }
-                    canvas.drawText("Electronically Certified & Signed", 40f, 130f, titlePaint)
-
-                    val subPaint = android.graphics.Paint().apply {
-                        color = android.graphics.Color.DKGRAY
-                        textSize = 24f
-                        isAntiAlias = true
-                    }
-                    val stampDate = java.text.SimpleDateFormat("MMM dd, yyyy • hh:mm a", java.util.Locale.US).format(java.util.Date())
-                    canvas.drawText("Audit Timestamp: $stampDate", 40f, 190f, subPaint)
-
-                    val signatureDir = File(context.filesDir, "signatures").apply { mkdirs() }
-                    val sealFile = File(signatureDir, "sig_seal_${System.currentTimeMillis()}.png")
-                    FileOutputStream(sealFile).use { out ->
-                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-                    }
-                    sealFile
-                } catch (_: Exception) {
-                    // Failed to persist seal; do not report success.
-                    null
-                } finally {
-                    bitmap.recycle()
-                }
-            }
-            if (file != null) {
-                isConfirmed = true
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                onSignatureCaptured(file.absolutePath)
-            }
-        }
-    }
-
     Card(
         modifier = modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
@@ -265,7 +220,7 @@ fun SignaturePad(
                     )
                 } else if (paths.isEmpty() && isConfirmed) {
                     Text(
-                        text = "Digital Timestamp Seal Applied",
+                        text = "Signature Saved",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Bold,
                         color = StatusPassed,
@@ -303,27 +258,14 @@ fun SignaturePad(
                     Text("Clear", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
 
-                if (!isConfirmed) {
-                    FilledTonalButton(
-                        onClick = { applyDigitalSeal() },
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant
-                        ),
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Apply Digital Seal", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                } else {
-                    Button(
-                        onClick = { saveDrawnBitmap() },
-                        enabled = paths.isNotEmpty(),
-                        colors = ButtonDefaults.buttonColors(containerColor = StatusPassed),
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Signature Saved", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
+                Button(
+                    onClick = { saveDrawnBitmap() },
+                    enabled = paths.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusPassed),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Save Signature", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }

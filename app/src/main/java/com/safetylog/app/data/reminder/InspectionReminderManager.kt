@@ -95,9 +95,11 @@ class InspectionReminderManager(private val context: Context) {
             return
         }
 
-        val leadMillis = equipment.reminderLeadDays.toLong().coerceAtLeast(0L) * 24L * 60L * 60L * 1000L
-        var triggerAtMillis = equipment.nextReviewTimestamp - leadMillis
         val now = System.currentTimeMillis()
+        val leadMillis = equipment.reminderLeadDays.toLong().coerceAtLeast(0L) * 24L * 60L * 60L * 1000L
+        // Clamp lead time so it never pushes the trigger before "now" or below zero.
+        val clampedLead = leadMillis.coerceAtMost((equipment.nextReviewTimestamp - now).coerceAtLeast(0L))
+        var triggerAtMillis = equipment.nextReviewTimestamp - clampedLead
 
         if (triggerAtMillis < now) {
             if (equipment.nextReviewTimestamp > now) {

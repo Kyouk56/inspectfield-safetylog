@@ -42,7 +42,7 @@ object CrashLogVault {
     private const val MAX_LOGS = 50
 
     private var defaultHandler: Thread.UncaughtExceptionHandler? = null
-    private var isInstalled = false
+    @Volatile private var isInstalled = false
 
     fun install(context: Context, secureStorage: SecureTokenStorage) {
         if (isInstalled) return
@@ -83,11 +83,11 @@ object CrashLogVault {
         val entry = JSONObject().apply {
             put("timestamp", System.currentTimeMillis())
             put("date", dateStr)
-            put("thread", secureStorage.encryptString(thread.name))
-            put("exception", secureStorage.encryptString(throwable.javaClass.simpleName))
-            put("message", secureStorage.encryptString(throwable.message ?: "No error message provided"))
-            put("encryptedTrace", encryptedTrace)
-            put("device", secureStorage.encryptString("${Build.MANUFACTURER} ${Build.MODEL}"))
+            put("thread", secureStorage.encryptString(thread.name) ?: "[unavailable]")
+            put("exception", secureStorage.encryptString(throwable.javaClass.simpleName) ?: "[unavailable]")
+            put("message", secureStorage.encryptString(throwable.message ?: "No error message provided") ?: "[unavailable]")
+            put("encryptedTrace", encryptedTrace ?: "")
+            put("device", secureStorage.encryptString("${Build.MANUFACTURER} ${Build.MODEL}") ?: "[unavailable]")
             put("androidVersion", "API ${Build.VERSION.SDK_INT}")
             put("appVersion", "${com.safetylog.app.BuildConfig.VERSION_NAME} (${com.safetylog.app.BuildConfig.VERSION_CODE})")
         }

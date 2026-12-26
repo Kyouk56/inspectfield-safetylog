@@ -1,16 +1,16 @@
 [versions]
 # Build tooling
 agp = "9.5.3"
-kotlin = "2.4.21"
-ksp = "2.3.14"
+kotlin = "2.5.0"
+ksp = "2.3.16"
 
 # AndroidX / Compose
-compose-bom = "2026.09.00"
+compose-bom = "2026.12.00"
 activity-compose = "1.13.0"
 navigation-compose = "2.10.2"
 lifecycle = "2.11.0"
 room = "2.8.5"
-core-ktx = "1.19.1"
+core-ktx = "1.20.0"
 documentfile = "1.1.0"
 security-crypto = "1.1.0"
 credentials = "1.6.0"
@@ -21,10 +21,10 @@ coroutines = "1.11.0"
 
 # Third-party
 coil = "2.7.0"
-billing = "9.1.0"
-play-services-ads = "25.5.0"
-mediation-facebook = "6.22.0.1"
-mediation-unity = "4.21.0.0"
+billing = "9.2.1"
+play-services-ads = "25.6.0"
+mediation-facebook = "6.22.1.0"
+mediation-unity = "4.22.0.0"
 
 # Testing
 junit = "4.13.2"

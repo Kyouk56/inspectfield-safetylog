@@ -3,7 +3,7 @@
 #   docker build -t safetylog-server .
 #   docker run --rm -p 8787:8787 -v ${PWD}:/app -v /app/node_modules safetylog-server
 # Note: copy wrangler.example.toml to wrangler.toml and set local secrets/bindings as needed.
-FROM node:20-bookworm-slim
+FROM node:26-bookworm-slim
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci

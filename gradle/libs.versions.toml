@@ -28,7 +28,7 @@ mediation-unity = "4.22.0.0"
 
 # Testing
 junit = "4.13.2"
-json = "20260814"
+json = "20261213"
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

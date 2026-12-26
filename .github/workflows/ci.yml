@@ -34,8 +34,8 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: android-actions/setup-android@v4.0.4
-      - name: Install Android 37 platform
-        run: sdkmanager "platforms;android-37.0"
+      - name: Install Android 37.2 platform
+        run: sdkmanager "platforms;android-37.2"
       - uses: gradle/actions/setup-gradle@v6
         with:
           cache-provider: basic

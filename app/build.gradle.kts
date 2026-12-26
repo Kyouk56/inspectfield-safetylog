@@ -19,7 +19,7 @@ fun signingSecret(name: String): String? =
 
 android {
     namespace = "com.safetylog.app"
-    compileSdk = 37
+    compileSdk = 37.2
 
     defaultConfig {
         applicationId = "com.safetylog.inspection.app"

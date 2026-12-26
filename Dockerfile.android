@@ -2,7 +2,7 @@
 # Usage:
 #   docker build -f Dockerfile.android -t safetylog-build .
 #   docker run --rm -v "${PWD}/out:/out" safetylog-build
-FROM eclipse-temurin:17-jdk-jammy
+FROM eclipse-temurin:25-jdk-jammy
 
 ENV ANDROID_SDK_ROOT=/opt/android-sdk
 ENV ANDROID_HOME=/opt/android-sdk

@@ -5,8 +5,8 @@ import { bytesToBase64Url, base64UrlToBytes, encodeJsonSegment, decodeJsonSegmen
 import { signJwt, verifyJwt, parseJwt } from "../src/crypto";
 import { issueSnapshot, readSnapshot } from "../src/snapshot";
 import { Registry } from "../src/registry";
-import { getCredential, setCredential, verifyPassword, deleteCredential } from "../src/credentials";
-import { SnapshotPayload } from "../src/types";
+import { burnPasswordVerification, getCredential, setCredential, verifyPassword, deleteCredential } from "../src/credentials";
+import { MAX_TEAM_MEMBERS, SnapshotPayload } from "../src/types";
 
 function fakeKv(): KVNamespace {
   const store = new Map<string, string>();
@@ -174,4 +174,123 @@ test("registry getTeam aliases team and populates missing addedEpochMs", async (
   const stored = await reg.team();
   assert.equal(stored.length, 1);
   assert.ok(typeof stored[0]?.addedEpochMs === "number");
+});
+
+async function emailDigest(email: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(email.trim().toLowerCase()));
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+test("registry entitlement ignores invalid stored paymentStatus and expiry values", async () => {
+  const kv = fakeKv();
+  const registry = new Registry(kv, []);
+  await kv.put(`entitlement:${await emailDigest("pro@example.com")}`, JSON.stringify({
+    tier: "INDIVIDUAL_PRO", paymentStatus: "BOGUS", seats: 3, expiresAtMs: "soon",
+  }));
+  assert.deepEqual(await registry.entitlementFor("pro@example.com"), {
+    tier: "INDIVIDUAL_PRO", paymentStatus: "CANCELLED", seats: 3,
+  });
+  await kv.put(`entitlement:${await emailDigest("ad@example.com")}`, JSON.stringify({
+    tier: "AD_FREE", paymentStatus: "NOPE", seats: 1, expiresAtMs: -5,
+  }));
+  assert.deepEqual(await registry.entitlementFor("ad@example.com"), {
+    tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 1,
+  });
+  await kv.put(`entitlement:${await emailDigest("nan@example.com")}`, JSON.stringify({
+    tier: "ENTERPRISE", paymentStatus: "GRACE_PERIOD", seats: 2, expiresAtMs: "NaN",
+  }));
+  assert.deepEqual(await registry.entitlementFor("nan@example.com"), {
+    tier: "ENTERPRISE", paymentStatus: "GRACE_PERIOD", seats: 2,
+  });
+});
+
+test("registry setEntitlement persists and clamps expiresAtMs", async () => {
+  const kv = fakeKv();
+  const registry = new Registry(kv, []);
+  const future = Date.now() + 86_400_000;
+  await registry.setEntitlement("pro@example.com", {
+    tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 1, expiresAtMs: future + 0.9,
+  }, "owner");
+  const stored = await registry.entitlementFor("pro@example.com");
+  assert.equal(stored.expiresAtMs, Math.floor(future));
+
+  await registry.setEntitlement("pro@example.com", {
+    tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 1, expiresAtMs: Number.MAX_VALUE,
+  }, "owner");
+  assert.equal((await registry.entitlementFor("pro@example.com")).expiresAtMs, Date.UTC(2100, 0, 1));
+
+  await registry.setEntitlement("pro@example.com", {
+    tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 1, expiresAtMs: Number.NaN,
+  }, "owner");
+  assert.equal((await registry.entitlementFor("pro@example.com")).expiresAtMs, undefined);
+
+  await registry.setEntitlement("pro@example.com", {
+    tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 1, expiresAtMs: -1000,
+  }, "owner");
+  assert.equal((await registry.entitlementFor("pro@example.com")).expiresAtMs, undefined);
+});
+
+test("claimsFor stops claiming paid access once a recurring subscription expiry passes", async () => {
+  const kv = fakeKv();
+  const registry = new Registry(kv, []);
+  const identity = { email: "pro@example.com", subject: "google-sub", name: null };
+
+  await registry.setEntitlement("pro@example.com", {
+    tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 2, expiresAtMs: Date.now() - 1000,
+  }, "owner");
+  const expired = await registry.claimsFor(identity, 900);
+  assert.equal(expired.tier, "INDIVIDUAL_PRO");
+  assert.equal(expired.effectiveTier, "FREE");
+  assert.equal(expired.paymentStatus, "CANCELLED");
+
+  await registry.setEntitlement("pro@example.com", {
+    tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 2, expiresAtMs: Date.now() + 60_000,
+  }, "owner");
+  const active = await registry.claimsFor(identity, 900);
+  assert.equal(active.effectiveTier, "INDIVIDUAL_PRO");
+  assert.equal(active.paymentStatus, "ACTIVE");
+
+  // Grace period counts as paid until its expiry, then demotes the same way.
+  await registry.setEntitlement("grace@example.com", {
+    tier: "ENTERPRISE", paymentStatus: "GRACE_PERIOD", seats: 5, expiresAtMs: Date.now() + 60_000,
+  }, "owner");
+  const graceIdentity = { email: "grace@example.com", subject: "google-sub", name: null };
+  const inGrace = await registry.claimsFor(graceIdentity, 900);
+  assert.equal(inGrace.effectiveTier, "ENTERPRISE");
+  assert.equal(inGrace.paymentStatus, "GRACE_PERIOD");
+
+  await registry.setEntitlement("grace@example.com", {
+    tier: "ENTERPRISE", paymentStatus: "GRACE_PERIOD", seats: 5, expiresAtMs: Date.now() - 60_000,
+  }, "owner");
+  const graceExpired = await registry.claimsFor(graceIdentity, 900);
+  assert.equal(graceExpired.effectiveTier, "FREE");
+  assert.equal(graceExpired.paymentStatus, "CANCELLED");
+
+  // One-time products are not affected by expiresAtMs.
+  await registry.setEntitlement("ad@example.com", {
+    tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 1, expiresAtMs: Date.now() - 1000,
+  }, "owner");
+  const adFree = await registry.claimsFor({ email: "ad@example.com", subject: "google-sub", name: null }, 900);
+  assert.equal(adFree.effectiveTier, "AD_FREE");
+  assert.equal(adFree.paymentStatus, "ACTIVE");
+});
+
+test("registry caps the team roster size and member field lengths", async () => {
+  const kv = fakeKv();
+  const reg = new Registry(kv, []);
+  const member = (index: number) => ({ id: `m-${index}`, email: `m${index}@example.com`, name: "M", role: "USER", isActive: true });
+  await reg.setTeam(Array.from({ length: MAX_TEAM_MEMBERS }, (_, i) => member(i)));
+  assert.equal((await reg.getTeam()).length, MAX_TEAM_MEMBERS);
+  await assert.rejects(() => reg.setTeam(Array.from({ length: MAX_TEAM_MEMBERS + 1 }, (_, i) => member(i))));
+  await assert.rejects(() => reg.setTeam([{ id: "i".repeat(129), email: "a@b.com", name: "A", role: "USER" }]));
+  await assert.rejects(() => reg.setTeam([{ id: "1", email: `${"a".repeat(320)}@b.com`, name: "A", role: "USER" }]));
+  await assert.rejects(() => reg.setTeam([{ id: "1", email: "a@b.com", name: "n".repeat(201), role: "USER" }]));
+});
+
+test("burnPasswordVerification performs the same work for unknown emails without throwing", async () => {
+  await burnPasswordVerification("anything");
+  await burnPasswordVerification("");
+  const kv = fakeKv();
+  const record = await setCredential(kv, "known@example.com", "correct horse battery", "USER");
+  assert.equal(await verifyPassword(record, "wrong password"), false);
 });

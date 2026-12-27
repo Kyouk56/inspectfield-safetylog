@@ -1,7 +1,7 @@
 # Privacy Policy for InspectField – Equipment SafetyLog
 
 **Effective Date:** October 22, 2026  
-**Last Updated:** October 29, 2026  
+**Last Updated:** December 27, 2026  
 **Application ID:** `com.safetylog.inspection.app`  
 **Publisher:** Hex Engine Labs  
 **Contact:** hexenginelabs@gmail.com
@@ -11,7 +11,7 @@
 ## 1. Overview & Local-First Philosophy
 InspectField SafetyLog ("the Application") is an offline-capable, local-first commercial life safety compliance utility built for fire safety inspectors, facility managers, and safety compliance officers.
 
-We believe that your facility's safety records belong to you. By default, **all inspection logs, equipment registries, technician digital signatures, defect tags, and audit histories are stored directly and exclusively on your local device** using an encrypted Room database and hardware-isolated Android Keystore memory. We do not sell, rent, or monetize your personal or inspection data.
+We believe that your facility's safety records belong to you. By default, **all inspection logs, equipment registries, technician digital signatures, defect tags, and audit histories are stored directly and exclusively on your local device** using an encrypted Room database and Android Keystore-backed encryption. We do not sell, rent, or monetize your personal or inspection data.
 
 ---
 
@@ -20,12 +20,12 @@ We believe that your facility's safety records belong to you. By default, **all 
 ### A. Information Stored Locally on Your Device
 - **Equipment Asset Data:** Tag IDs, serial numbers, equipment types, physical location descriptions, and inspection frequency protocols (NFPA 10, NFPA 25, NFPA 72, OSHA 1910.151).
 - **Inspection Checklists & Records:** Passed/Deficient verification responses, pressure gauge readings, tamper seal observations, defect descriptions, and timestamps.
-- **Digital Signatures:** Touch-drawn digital inspector signatures collected on-device, bound to certified PDF compliance reports.
-- **Inspector Profile Metadata:** Inspector name, company name, certification license numbers (e.g. NICET, State Fire Marshal), and contact email/phone for display on generated PDF compliance audit certificates.
+- **Digital Signatures:** Touch-drawn digital inspector signatures collected on-device, attached to locally generated PDF reports.
+- **Inspector Profile Metadata:** Inspector name, company name, certification license numbers (e.g. NICET, State Fire Marshal), and contact email/phone for display on generated PDF inspection reports.
 
 ### B. Device Permissions & Hardware Access
-- **Camera (`android.permission.CAMERA`):**  
-  Used exclusively when you choose to take a photo of an equipment asset or a specific defect during an inspection. Photos are stored locally on your device or in designated application directories. The camera is never accessed in the background, and photos are never uploaded to advertising networks.
+- **Photos (System File Picker, No Camera Permission):**  
+  The Application does not request `android.permission.CAMERA`. Photos are attached only when you choose an existing image through the Android system file picker, and are copied into local app storage. Photos are never uploaded to advertising networks.
 - **Notifications (`android.permission.POST_NOTIFICATIONS`):**  
   Used solely to display high-importance scheduled inspection due-date reminders that you configure. We do not send marketing, promotional, or remote push tracking notifications.
 - **Exact Alarms (`android.permission.SCHEDULE_EXACT_ALARM`):**  
@@ -37,9 +37,9 @@ We believe that your facility's safety records belong to you. By default, **all 
 
 ---
 
-## 3. Cryptographic Security & Hardware Keystore
+## 3. Cryptographic Security & Android Keystore
 - **Android Keystore MasterKey:**  
-  Authentication tokens, session hashes, and sensitive secrets are encrypted using AES-256-GCM cipher keys backed by hardware Trusted Execution Environments (TEE) or StrongBox Hardware Security Modules (HSM) where available on the device.
+  Authentication tokens, session hashes, and sensitive secrets are encrypted using AES-256-GCM keys held in the Android Keystore. On devices with a hardware keystore (TEE or StrongBox HSM) the keys stay in hardware and are not exportable; on devices without one, including many emulators, the Android Keystore software implementation protects them.
 - **Crash Log Vault:**  
   Application crash logs and diagnostic traces are encrypted and stored in a private local vault (`CrashLogVault`). Cloud telemetry dispatch is strictly **opt-in** and disabled by default. You can inspect or clear crash traces at any time in Settings.
 
@@ -49,7 +49,7 @@ We believe that your facility's safety records belong to you. By default, **all 
 
 ### A. Google Mobile Ads (AdMob)
 - **Free-Tier Users:** The standard free tier includes non-intrusive banner advertisements served via the Google Mobile Ads SDK. Google AdMob may collect and process device identifiers (such as the Google Advertising ID), IP addresses, and diagnostic signals in accordance with [Google's Privacy Policy](https://policies.google.com/privacy).
-- **Ad-Free & Paid Subscribers:** Upgrading to the Ad-Free Pass ($2.99), Individual Pro ($0.99/mo), or Enterprise ($0.50/seat/mo) completely and permanently disables all AdMob banner instances and network requests.
+- **Ad-Free & Paid Subscribers:** On paid tiers (Ad-Free Pass $2.99, Individual Pro $0.99/mo, Enterprise $0.50/seat/mo) the app does not display banner ads, does not initialize the Google Mobile Ads SDK and does not request ad placements. Third-party ad mediation adapter libraries (Meta Audience Network and Unity Ads adapters) are packaged in the application but are not used to request ads on paid tiers.
 
 ### B. Google Play In-App Billing
 - Subscription and in-app purchase transactions are processed securely through Google Play In-App Billing. InspectField SafetyLog does not collect, receive, or store your credit card or financial account numbers. All financial transactions are subject to the [Google Play Terms of Service](https://play.google.com/intl/en_us/about/play-terms/).
@@ -69,7 +69,7 @@ Users have two straightforward methods to delete their account and associated da
 1. **In-App Immediate Deletion:**
    - Open **InspectField SafetyLog**.
    - Navigate to **Settings** > **Storage & Privacy Vault**.
-   - Tap **"Clear All Local Data & Reset Identity Vault"**. This will instantly and irreversibly erase all local equipment inventories, inspection logs, defect photos, digital signatures, and cached credentials from your device's hardware-isolated storage.
+   - Tap **"Clear All Local Data & Reset Identity Vault"**. This will instantly and irreversibly erase all local equipment inventories, inspection logs, defect photos, digital signatures, and cached credentials from your device's local storage.
    - To revoke OAuth credentials: Go to **Profile** > Tap **"Sign Out & Revoke Credentials"**.
 
 2. **Web / External Deletion Request (Without App Installed):**
@@ -89,7 +89,7 @@ Users have two straightforward methods to delete their account and associated da
   - If you purchased a subscription or the Ad-Free Pass, transaction IDs are processed and retained by **Google Play In-App Billing** pursuant to Google's statutory and financial record-keeping obligations. InspectField SafetyLog does not collect or retain payment card information.
 
 ### C. Data Export & Portability
-- Before requesting account deletion, you may export your entire inspection history, equipment logs, and certified audit certificates in standard PDF or CSV format via the **Reports** or **Export** tab in the app.
+- Before requesting account deletion, you may export your inspection history and equipment logs in standard PDF format via the **Reports** tab in the app.
 
 ---
 

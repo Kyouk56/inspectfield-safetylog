@@ -58,13 +58,14 @@ class TeamSyncEngine(
             val trimmed = url.trim()
             if (!trimmed.startsWith("https://", ignoreCase = true)) return false
             return try {
-                val host = java.net.URI(trimmed).host?.lowercase() ?: return false
+                // URI.host keeps IPv6 brackets ("[::1]"); strip them before the address checks.
+                val host = java.net.URI(trimmed).host?.lowercase()?.removePrefix("[")?.removeSuffix("]") ?: return false
                 if (host.isBlank()) return false
                 if (host == "localhost" || host == "127.0.0.1" || host == "::1") return false
                 if (host.endsWith(".local") || host.endsWith(".internal")) return false
-                // Reject IPv4 private/link-local ranges.
+                // Reject loopback/private/link-local/unspecified addresses (covers 0.0.0.0 and ::).
                 val ip = try { java.net.InetAddress.getByName(host) } catch (_: Exception) { null }
-                if (ip != null && (ip.isLoopbackAddress || ip.isLinkLocalAddress || ip.isSiteLocalAddress)) return false
+                if (ip != null && (ip.isLoopbackAddress || ip.isLinkLocalAddress || ip.isSiteLocalAddress || ip.isAnyLocalAddress)) return false
                 true
             } catch (_: Exception) {
                 false
@@ -393,6 +394,9 @@ class TeamSyncEngine(
         if (config.webhookUrl.isBlank()) {
             return@withContext Result.success("No webhook configured.")
         }
+        if (!isHttpsUrl(config.webhookUrl)) {
+            return@withContext Result.failure(IllegalArgumentException("Webhook URL must use HTTPS."))
+        }
         var conn: HttpURLConnection? = null
         try {
             val url = URL(config.webhookUrl.trim())
@@ -548,6 +552,9 @@ class TeamSyncEngine(
     ): Result<String> = withContext(Dispatchers.IO) {
         if (config.webhookUrl.isBlank()) {
             return@withContext Result.success("No webhook configured.")
+        }
+        if (!isHttpsUrl(config.webhookUrl)) {
+            return@withContext Result.failure(IllegalArgumentException("Webhook URL must use HTTPS."))
         }
         var conn: HttpURLConnection? = null
         try {

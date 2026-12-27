@@ -16,6 +16,21 @@ OWNER_EMAILS = "jdesrosiers88@gmail.com,hexenginelabs@gmail.com"
 # How long a signed authorization snapshot stays valid for offline read-only use.
 SNAPSHOT_TTL_SECONDS = "900"
 
+# Optional tuning (omit for the defaults below):
+# Seconds an already-expired snapshot can still be exchanged at /v1/auth/refresh.
+# Default 86400 (24h), clamped 60..604800.
+# REFRESH_GRACE_SECONDS = "86400"
+# Best-effort per-IP fixed-window limiter for /v1/auth/email and /v1/auth/exchange.
+# Default 20 requests per 60s; window clamped 10..3600s.
+# AUTH_RATE_LIMIT_MAX = "20"
+# AUTH_RATE_LIMIT_WINDOW_SECONDS = "60"
+# The limiter counts in Workers KV, which is eventually consistent and per-colo, so it
+# only slows brute force. Put a Cloudflare WAF rate-limiting rule in front of the Worker
+# (Security > WAF > Rate limiting rules) on /v1/auth/* as the primary control.
+# Optional CORS allowlist (comma-separated origins). Unset/blank keeps the wildcard "*"
+# used by the mobile client; set it to the web origins when a browser calls the API.
+# ALLOWED_ORIGINS = "https://app.example.com"
+
 # Secrets — set with `wrangler secret put <NAME>`; never commit them:
 #   SIGNING_KEY_PKCS8_BASE64   base64 DER of the RSA private key (see scripts/generate-keys.mjs)
 #   SIGNING_KEY_SPKI_BASE64    base64 DER of the matching public key (same script)

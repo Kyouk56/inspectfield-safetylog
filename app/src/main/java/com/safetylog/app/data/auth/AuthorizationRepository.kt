@@ -107,13 +107,29 @@ class AuthorizationRepository(
     suspend fun verifyPurchase(purchaseToken: String, productId: String): ApiResult<AuthorizationSnapshot> {
         val current = _snapshot.value
             ?: return ApiResult.InvalidResponse("No authorization snapshot")
-        return when (val result = api.verifyPurchase(purchaseToken, productId, current.token)) {
+        val result = verifyWithSnapshot(purchaseToken, productId, current.token)
+        // 401 on a cached snapshot means the snapshot is stale, not that the purchase was
+        // refused: refresh once and retry once with the refreshed snapshot (no recursion).
+        if (result is ApiResult.HttpError && result.code == 401) {
+            if (refresh() is ApiResult.Success) {
+                val refreshed = _snapshot.value ?: return result
+                return verifyWithSnapshot(purchaseToken, productId, refreshed.token)
+            }
+        }
+        return result
+    }
+
+    private suspend fun verifyWithSnapshot(
+        purchaseToken: String,
+        productId: String,
+        snapshotToken: String
+    ): ApiResult<AuthorizationSnapshot> =
+        when (val result = api.verifyPurchase(purchaseToken, productId, snapshotToken)) {
             is ApiResult.Success -> store(result.value)
             is ApiResult.HttpError -> result
             is ApiResult.NetworkError -> result
             is ApiResult.InvalidResponse -> result
         }
-    }
 
     /**
      * Fail-closed gate for role / billing / membership mutations. A cached snapshot is

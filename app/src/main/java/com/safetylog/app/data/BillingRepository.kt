@@ -49,6 +49,12 @@ class BillingRepository private constructor(
      */
     var onPurchaseVerified: ((productId: String, purchaseToken: String) -> Unit)? = null
 
+    /**
+     * Default obfuscated account id for Play checkout, applied by [launchBillingFlow] to every
+     * purchase flow so callers cannot forget it. The app wires this to the signed-in user's email.
+     */
+    var obfuscatedAccountIdProvider: (() -> String?)? = null
+
     private val _currentTier = MutableStateFlow(loadInitialTier())
     val currentTier: StateFlow<SubscriptionTier> = _currentTier.asStateFlow()
 
@@ -307,7 +313,8 @@ class BillingRepository private constructor(
     fun launchBillingFlow(
         activity: Activity,
         tier: SubscriptionTier,
-        enterpriseSeats: Int = 5
+        enterpriseSeats: Int = 5,
+        obfuscatedAccountId: String? = null
     ): Boolean {
         val sku = when (tier) {
             SubscriptionTier.AD_FREE -> SKU_AD_FREE
@@ -333,9 +340,18 @@ class BillingRepository private constructor(
             return false
         }
 
+        // Quantity: Billing 7/8/9 removed ProductDetailsParams.Builder.setQuantity(); a
+        // multi-seat subscription quantity is configured on the Play Console offer, not
+        // requested here. Enterprise seat count comes from the signed server snapshot.
         val productDetailsParamsList = when (details.productType) {
             BillingClient.ProductType.SUBS -> {
-                val offerToken = details.subscriptionOfferDetails?.firstOrNull()?.offerToken ?: ""
+                val offerToken = details.subscriptionOfferDetails?.firstOrNull()?.offerToken
+                if (offerToken.isNullOrBlank()) {
+                    // A subscription without an offer token cannot be purchased; never
+                    // hand an invalid BillingFlow to Play.
+                    Log.w(TAG, "Subscription product ${details.productId} has no usable offer token")
+                    return false
+                }
                 listOf(
                     BillingFlowParams.ProductDetailsParams.newBuilder()
                         .setProductDetails(details)
@@ -352,9 +368,15 @@ class BillingRepository private constructor(
             }
         }
 
-        val billingFlowParams = BillingFlowParams.newBuilder()
+        val flowBuilder = BillingFlowParams.newBuilder()
             .setProductDetailsParamsList(productDetailsParamsList)
-            .build()
+        // Centralized so every checkout path carries the account id, not just callers that pass it.
+        val accountId = obfuscatedAccountId?.takeIf { it.isNotBlank() }
+            ?: obfuscatedAccountIdProvider?.invoke()?.takeIf { it.isNotBlank() }
+        if (accountId != null) {
+            flowBuilder.setObfuscatedAccountId(accountId)
+        }
+        val billingFlowParams = flowBuilder.build()
 
         val client = billingClient
         val result = client.launchBillingFlow(activity, billingFlowParams)
@@ -445,6 +467,15 @@ class BillingRepository private constructor(
     private fun handleValidPurchase(purchase: Purchase) {
         val prods = purchase.products
 
+        // Only explicitly recognised SKUs grant a paid entitlement, and only recognised
+        // purchases are acknowledged. An unknown SKU must never upgrade the user to Pro,
+        // and must stay unacknowledged so Play auto-refunds it.
+        val purchasedSku = recognizedSku(prods)
+        if (purchasedSku == null) {
+            Log.w(TAG, "Ignoring purchase with unrecognised product IDs: $prods")
+            return
+        }
+
         // Acknowledge here so both onPurchasesUpdated and queryPurchases acknowledge.
         // Unacknowledged purchases are refunded/revoked by Play after three days.
         if (purchase.purchaseState == Purchase.PurchaseState.PURCHASED && !purchase.isAcknowledged) {
@@ -458,39 +489,35 @@ class BillingRepository private constructor(
             }
         }
 
-        val isAdFreePurchase = prods.contains(SKU_AD_FREE)
+        // Do not downgrade an active Pro/Enterprise subscription to AD_FREE.
+        val hasHigherActiveTier = (_currentTier.value == SubscriptionTier.INDIVIDUAL_PRO ||
+            _currentTier.value == SubscriptionTier.ENTERPRISE) && _paymentStatus.value.isGoodStanding
+        val isAdFreePurchase = purchasedSku == SKU_AD_FREE
         if (isAdFreePurchase) {
             _hasOneTimeAdFree.value = true
             prefs.edit().putBoolean(KEY_ONE_TIME_AD_FREE, true).apply()
         }
-        // Do not downgrade an active Pro/Enterprise subscription to AD_FREE.
-        val hasHigherActiveTier = (_currentTier.value == SubscriptionTier.INDIVIDUAL_PRO ||
-            _currentTier.value == SubscriptionTier.ENTERPRISE) && _paymentStatus.value.isGoodStanding
 
-        // Only explicitly recognised SKUs grant a paid entitlement. An unknown SKU
-        // must never silently upgrade the user to Pro.
-        when {
-            prods.contains(SKU_ENTERPRISE_SEAT) -> applyTier(SubscriptionTier.ENTERPRISE, true)
-            prods.contains(SKU_INDIVIDUAL_PRO) -> applyTier(SubscriptionTier.INDIVIDUAL_PRO, true)
-            isAdFreePurchase && !hasHigherActiveTier -> applyTier(SubscriptionTier.AD_FREE, true)
-            isAdFreePurchase && hasHigherActiveTier -> { /* keep active higher tier; do not downgrade */ }
-            else -> Log.w(TAG, "Ignoring purchase with unrecognised product IDs: $prods")
+        when (purchasedSku) {
+            SKU_ENTERPRISE_SEAT -> {
+                // Seat count is NOT read from purchase.quantity: Play Billing 7+ has no
+                // per-flow quantity and reports 1 here, which would cap a multi-seat buyer
+                // before the server snapshot arrives. The signed snapshot sync
+                // (syncSeatsFromAuthority) is the only seat authority.
+                applyTier(SubscriptionTier.ENTERPRISE, true)
+            }
+            SKU_INDIVIDUAL_PRO -> applyTier(SubscriptionTier.INDIVIDUAL_PRO, true)
+            SKU_AD_FREE -> if (!hasHigherActiveTier) applyTier(SubscriptionTier.AD_FREE, true)
+            // isAdFreePurchase && hasHigherActiveTier: keep active higher tier; do not downgrade.
         }
 
         try {
             val token = purchase.purchaseToken
             prefs.edit().putString(KEY_PURCHASE_TOKEN, token).apply()
-            val purchasedSku = prods.firstOrNull {
-                it == SKU_ENTERPRISE_SEAT || it == SKU_INDIVIDUAL_PRO || it == SKU_AD_FREE
-            }
             // Do not invoke onPurchaseVerified to overwrite an active Pro/Enterprise
             // server tier with AD_FREE.
-            val shouldVerify = when {
-                purchasedSku == SKU_AD_FREE && hasHigherActiveTier -> false
-                purchasedSku != null -> true
-                else -> false
-            }
-            if (shouldVerify && purchasedSku != null) onPurchaseVerified?.invoke(purchasedSku, token)
+            val shouldVerify = !(isAdFreePurchase && hasHigherActiveTier)
+            if (shouldVerify) onPurchaseVerified?.invoke(purchasedSku, token)
         } catch (_: Exception) {}
     }
 
@@ -532,10 +559,37 @@ class BillingRepository private constructor(
         applyTier(tier, preserveOneTimeAdFree)
     }
 
+    /**
+     * Host-facing seat change for DEBUG simulations only. In release the seat count comes
+     * from the signed authorization snapshot, via [syncSeatsFromAuthority].
+     */
     fun setEnterpriseSeats(seats: Int) {
-        val count = seats.coerceAtLeast(1)
+        if (!debugMode) {
+            Log.w(TAG, "Ignoring release-build request to set enterprise seats directly")
+            return
+        }
+        syncSeatsFromAuthority(seats)
+    }
+
+    /**
+     * Authoritative seat count from the signed server snapshot or a Play purchase. Not
+     * gated by debug mode: this is the only way seats change outside test builds.
+     */
+    fun syncSeatsFromAuthority(seats: Int) {
+        val count = seats.coerceIn(1, MAX_ENTERPRISE_SEATS)
         prefs.edit().putInt(KEY_ENTERPRISE_SEATS, count).apply()
         _enterpriseSeats.value = count
+    }
+
+    /**
+     * Rolls back a locally applied paid subscription grant when Play purchase verification
+     * could not be confirmed by the authorization server (fail-closed). The lifetime Ad-Free
+     * license is preserved: it is a separate one-time entitlement, so the effective tier
+     * falls back to AD_FREE while it is owned. The signed snapshot or the next Play purchase
+     * query restores any legitimate subscription.
+     */
+    fun revertUnverifiedPurchase() {
+        applyTier(SubscriptionTier.FREE, preserveOneTimeAdFree = true)
     }
 
     fun getEnterpriseMonthlyPriceFormatted(seats: Int = _enterpriseSeats.value): String {
@@ -733,10 +787,32 @@ class BillingRepository private constructor(
     companion object {
         private const val TAG = "BillingRepository"
         private const val MAX_RECONNECT_ATTEMPTS = 5
+        private const val MAX_ENTERPRISE_SEATS = 100_000
 
         const val SKU_AD_FREE = "safetylog_adfree_299"
         const val SKU_INDIVIDUAL_PRO = "safetylog_pro_monthly_99"
         const val SKU_ENTERPRISE_SEAT = "safetylog_enterprise_monthly_seat"
+
+        /**
+         * Returns the highest-priority recognised SKU in a Play purchase, or null when
+         * none of the product IDs is one this app sells.
+         */
+        internal fun recognizedSku(products: List<String>): String? = when {
+            products.contains(SKU_ENTERPRISE_SEAT) -> SKU_ENTERPRISE_SEAT
+            products.contains(SKU_INDIVIDUAL_PRO) -> SKU_INDIVIDUAL_PRO
+            products.contains(SKU_AD_FREE) -> SKU_AD_FREE
+            else -> null
+        }
+
+        /**
+         * Stable obfuscated account identifier for Play Billing (server contract):
+         * lowercase hex SHA-256 of the trimmed, lowercased email. 64 chars, the Play limit.
+         */
+        fun obfuscatedAccountId(email: String): String {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(email.trim().lowercase().toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { String.format("%02x", it) }
+        }
 
         private const val KEY_IS_PRO = "is_pro_subscriber"
         private const val KEY_SUBSCRIPTION_TIER = "safetylog_active_tier"

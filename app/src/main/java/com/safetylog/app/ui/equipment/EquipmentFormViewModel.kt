@@ -8,6 +8,7 @@ import com.safetylog.app.data.dao.EquipmentDao
 import com.safetylog.app.data.model.EquipmentItem
 import com.safetylog.app.data.reminder.InspectionReminderManager
 import com.safetylog.app.domain.ChecklistRegistry
+import com.safetylog.app.util.ReviewSchedule
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +26,9 @@ data class EquipmentFormUiState(
     val serialNumber: String = "",
     val installDate: String = "",
     val assignedChecklist: String = "Fire Extinguisher",
+    // True once the checklist is a deliberate choice (user-picked or saved on the asset), so
+    // equipment-type edits stop re-suggesting a checklist over it.
+    val isChecklistManuallySelected: Boolean = false,
     val reviewFrequency: String = "Monthly",
     val assignedReviewDate: String = "",
     val assignedReviewTime: String = "09:00 AM",
@@ -39,10 +43,11 @@ data class EquipmentFormUiState(
 class EquipmentFormViewModel(
     private val equipmentId: Long?,
     private val equipmentDao: EquipmentDao,
-    private val reminderManager: InspectionReminderManager? = null
+    private val reminderManager: InspectionReminderManager? = null,
+    private val canMutate: () -> Boolean
 ) : ViewModel() {
 
-    private val dateFormat = SimpleDateFormat("MMM dd, yyyy", Locale.US)
+    private val dateFormat = SimpleDateFormat(ReviewSchedule.DATE_PATTERN, Locale.US)
 
     private val _uiState = MutableStateFlow(
         EquipmentFormUiState(
@@ -57,26 +62,16 @@ class EquipmentFormViewModel(
         }
     }
 
-    private fun calculateDefaultReviewDate(frequency: String): String {
-        val cal = Calendar.getInstance()
-        when (frequency) {
-            "Daily" -> cal.add(Calendar.DAY_OF_YEAR, 1)
-            "Weekly" -> cal.add(Calendar.DAY_OF_YEAR, 7)
-            "Bi-Weekly" -> cal.add(Calendar.DAY_OF_YEAR, 14)
-            "Monthly" -> cal.add(Calendar.DAY_OF_YEAR, 30)
-            "Quarterly" -> cal.add(Calendar.DAY_OF_YEAR, 90)
-            "Semi-Annually" -> cal.add(Calendar.DAY_OF_YEAR, 180)
-            "Annually" -> cal.add(Calendar.DAY_OF_YEAR, 365)
-            else -> cal.add(Calendar.DAY_OF_YEAR, 30)
-        }
-        return dateFormat.format(cal.time)
-    }
+    private fun calculateDefaultReviewDate(frequency: String): String =
+        ReviewSchedule.nextReview(frequency).first
 
     private fun loadExistingEquipment(id: Long) {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
             val item = equipmentDao.getEquipmentById(id)
             if (item != null) {
+                val suggestedChecklist = ChecklistRegistry.getChecklistForType(item.equipmentType).categoryName
+                val loadedChecklist = item.assignedChecklist.ifBlank { suggestedChecklist }
                 _uiState.update {
                     it.copy(
                         id = item.id,
@@ -85,9 +80,10 @@ class EquipmentFormViewModel(
                         equipmentType = item.equipmentType,
                         serialNumber = item.serialNumber,
                         installDate = item.installDate ?: "",
-                        assignedChecklist = item.assignedChecklist.ifBlank {
-                            ChecklistRegistry.getChecklistForType(item.equipmentType).categoryName
-                        },
+                        assignedChecklist = loadedChecklist,
+                        // A saved checklist that differs from the type's suggestion was chosen
+                        // deliberately, so later type edits must not replace it.
+                        isChecklistManuallySelected = !loadedChecklist.equals(suggestedChecklist, ignoreCase = true),
                         reviewFrequency = item.reviewFrequency.ifBlank { "Monthly" },
                         assignedReviewDate = item.assignedReviewDate.ifBlank { calculateDefaultReviewDate("Monthly") },
                         assignedReviewTime = item.assignedReviewTime.ifBlank { "09:00 AM" },
@@ -116,13 +112,18 @@ class EquipmentFormViewModel(
         _uiState.update {
             it.copy(
                 equipmentType = type,
-                assignedChecklist = protocol
+                assignedChecklist = if (it.isChecklistManuallySelected) it.assignedChecklist else protocol
             )
         }
     }
 
     fun onAssignedChecklistChanged(checklistCategory: String) {
-        _uiState.update { it.copy(assignedChecklist = checklistCategory) }
+        _uiState.update {
+            it.copy(
+                assignedChecklist = checklistCategory,
+                isChecklistManuallySelected = true
+            )
+        }
     }
 
     fun onReviewFrequencyChanged(frequency: String) {
@@ -194,6 +195,10 @@ class EquipmentFormViewModel(
     }
 
     fun saveEquipment() {
+        if (!canMutate()) {
+            _uiState.update { it.copy(errorMessage = "You do not have permission to add or edit assets right now. Sign in and try again.") }
+            return
+        }
         val state = _uiState.value
         if (state.tagId.isBlank()) {
             _uiState.update { it.copy(errorMessage = "Tag ID / Asset ID is required (e.g. FE-101)") }
@@ -203,9 +208,16 @@ class EquipmentFormViewModel(
             _uiState.update { it.copy(errorMessage = "Location description is required (e.g. East Hallway)") }
             return
         }
+        val normalizedTag = state.tagId.trim().uppercase()
 
         viewModelScope.launch {
             try {
+                // Tags are unique in the DB; surface a friendly error instead of a constraint crash.
+                val existingWithTag = equipmentDao.getEquipmentByTag(normalizedTag)
+                if (existingWithTag != null && existingWithTag.id != state.id) {
+                    _uiState.update { it.copy(errorMessage = "Tag ID '$normalizedTag' is already registered.") }
+                    return@launch
+                }
                 // Parse nextReviewTimestamp
                 val fullFormat = SimpleDateFormat("MMM dd, yyyy hh:mm a", Locale.US)
                 val timestamp = try {
@@ -217,7 +229,7 @@ class EquipmentFormViewModel(
 
                 val item = EquipmentItem(
                     id = state.id,
-                    tagId = state.tagId.trim().uppercase(),
+                    tagId = normalizedTag,
                     locationDescription = state.locationDescription.trim(),
                     equipmentType = state.equipmentType.trim(),
                     serialNumber = state.serialNumber.trim(),
@@ -244,11 +256,12 @@ class EquipmentFormViewModel(
     class Factory(
         private val equipmentId: Long?,
         private val equipmentDao: EquipmentDao,
-        private val reminderManager: InspectionReminderManager? = null
+        private val reminderManager: InspectionReminderManager? = null,
+        private val canMutate: () -> Boolean
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return EquipmentFormViewModel(equipmentId, equipmentDao, reminderManager) as T
+            return EquipmentFormViewModel(equipmentId, equipmentDao, reminderManager, canMutate) as T
         }
     }
 }

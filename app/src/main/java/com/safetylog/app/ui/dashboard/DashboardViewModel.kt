@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.safetylog.app.data.BillingRepository
 import com.safetylog.app.data.auth.ApiResult
 import com.safetylog.app.data.auth.AuthRepository
+import com.safetylog.app.data.auth.AuthorizationPolicy
 import com.safetylog.app.data.auth.CompanyOAuthConfig
 import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.SubscriptionTier
@@ -248,7 +249,9 @@ class DashboardViewModel(
             equipmentList = core.summaries,
             searchQuery = core.query,
             activeFilter = core.filter,
-            isProUser = effective != SubscriptionTier.FREE,
+            // Paid *subscription* in good standing only; AD_FREE removes ads but never
+            // unlocks Pro quotas, matching BillingRepository.isProUser.
+            isProUser = AuthorizationPolicy.isProTier(effective),
             subscriptionTier = tier,
             effectiveTier = effective,
             paymentStatus = payStatus,
@@ -289,6 +292,15 @@ class DashboardViewModel(
                 }
             }
         }
+        // Seat count is server-authoritative: keep the local billing seat limit in step
+        // with the signed snapshot so a 10-seat organization is not capped at the local 5.
+        viewModelScope.launch {
+            authorizationRepository.snapshot.collect { signed ->
+                if (ServerAuthorization.isConfigured && signed != null) {
+                    billingRepository.syncSeatsFromAuthority(signed.seats)
+                }
+            }
+        }
     }
 
     /**
@@ -304,6 +316,16 @@ class DashboardViewModel(
             online = networkMonitor?.isOnline?.value != false,
             localFallbackAllowed = authorizationRepository.allowsLocalFallback
         )
+    }
+
+    /** Public read of the privileged-mutation gate for shared form view models. */
+    fun canMutateNow(): Boolean = canMutate()
+
+    /** Push the current signed snapshot's seat count into billing before seat-limited edits. */
+    private fun syncSeatsFromSnapshot() {
+        if (!ServerAuthorization.isConfigured) return
+        val signed = authorizationRepository.snapshot.value ?: return
+        billingRepository.syncSeatsFromAuthority(signed.seats)
     }
 
     fun onSearchQueryChanged(newQuery: String) {
@@ -400,7 +422,13 @@ class DashboardViewModel(
         if (currentTier == SubscriptionTier.ENTERPRISE && !currentRole.canManageBilling) {
             return false
         }
-        val launched = billingRepository.launchBillingFlow(activity, tier, seats)
+        val accountEmail = authRepository.currentUser.value?.email ?: uiState.value.authUser?.email
+        val launched = billingRepository.launchBillingFlow(
+            activity = activity,
+            tier = tier,
+            enterpriseSeats = seats,
+            obfuscatedAccountId = accountEmail?.let(BillingRepository::obfuscatedAccountId)
+        )
         if (!launched && TestControls.isEnabled) {
             // In dev / test fallback, update role for enterprise simulation
             if (tier == SubscriptionTier.ENTERPRISE && currentRole != UserRole.OWNER) {
@@ -458,6 +486,7 @@ class DashboardViewModel(
         if (role == UserRole.ACCOUNT_ADMIN && !currentRole.canChangeAdminPermissions) {
             return Result.failure(IllegalStateException("Managers cannot assign the Account Admin role. Only Account Admins and the Owner can grant administrative permissions."))
         }
+        syncSeatsFromSnapshot()
         val previous = billingRepository.teamMembers.value
         val result = billingRepository.addTeamMember(email, name, role)
         if (result.isFailure) return result
@@ -493,6 +522,7 @@ class DashboardViewModel(
         if (role == UserRole.ACCOUNT_ADMIN && !currentRole.canChangeAdminPermissions) {
             return Result.failure(IllegalStateException("Managers cannot promote members to Account Admin."))
         }
+        syncSeatsFromSnapshot()
         val previous = billingRepository.teamMembers.value
         val result = billingRepository.updateTeamMember(id, email, name, role, isActive)
         if (result.isFailure) return result

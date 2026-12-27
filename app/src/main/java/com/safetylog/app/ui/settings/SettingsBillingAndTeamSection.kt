@@ -582,14 +582,14 @@ internal fun SettingsTeamRosterCard(
 
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         if (canEditThisMember) {
-                                            IconButton(onClick = { onEditMember(member) }, modifier = Modifier.size(36.dp)) {
-                                                Icon(Icons.Default.Edit, contentDescription = "Edit Member", tint = TechBlue, modifier = Modifier.size(18.dp))
+                                            IconButton(onClick = { onEditMember(member) }, modifier = Modifier.size(48.dp)) {
+                                                Icon(Icons.Default.Edit, contentDescription = "Edit Member", tint = TechBlue, modifier = Modifier.size(20.dp))
                                             }
                                         }
 
                                         if (canRemoveThisMember) {
-                                            IconButton(onClick = { onRemoveMember(member) }, modifier = Modifier.size(36.dp)) {
-                                                Icon(Icons.Default.DeleteOutline, contentDescription = "Remove Member", tint = StatusDeficient, modifier = Modifier.size(18.dp))
+                                            IconButton(onClick = { onRemoveMember(member) }, modifier = Modifier.size(48.dp)) {
+                                                Icon(Icons.Default.DeleteOutline, contentDescription = "Remove Member", tint = StatusDeficient, modifier = Modifier.size(20.dp))
                                             }
                                         }
                                     }

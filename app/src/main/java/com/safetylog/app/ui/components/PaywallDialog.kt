@@ -50,6 +50,7 @@ fun PaywallBottomSheet(
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val activity = context as? android.app.Activity
+    val isReleaseMode = !TestControls.isEnabled
     var selectedTier by remember(currentTier) { mutableStateOf(if (currentTier != SubscriptionTier.FREE) currentTier else SubscriptionTier.INDIVIDUAL_PRO) }
     var enterpriseSeats by remember(initialEnterpriseSeats) { mutableIntStateOf(initialEnterpriseSeats) }
     var showCancelConfirmDialog by remember { mutableStateOf(false) }
@@ -98,7 +99,7 @@ fun PaywallBottomSheet(
             Text(
                 text = "Self-service subscriptions. Unlock Company OAuth, multi-seat team sync, or personal sharing. All paid options remove banner ads.",
                 style = MaterialTheme.typography.bodySmall,
-                color = Slate500,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
             )
@@ -163,7 +164,7 @@ fun PaywallBottomSheet(
                             )
                         }
                         Text(
-                            text = "Payment could not be delivered. Company OAuth, Team Sync, and unlimited audits are locked to Free use.",
+                            text = "Payment could not be delivered. Company OAuth, Team Sync, and Pro features are locked to Free use.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -230,7 +231,7 @@ fun PaywallBottomSheet(
                     price = "Free",
                     frequency = "Banner Ad-Supported",
                     bullet1 = "Up to 5 monthly equipment inspection logs with bottom banner sponsorship",
-                    bullet2 = "Offline Room database & hardware AES-256 inspector credentials",
+                    bullet2 = "Offline Room storage & Android Keystore-backed inspector credentials",
                     onClick = { selectedTier = SubscriptionTier.FREE }
                 )
 
@@ -245,7 +246,7 @@ fun PaywallBottomSheet(
                     price = "$2.99",
                     frequency = "One-Time Flat Rate",
                     bullet1 = "Removes all banner ads across the entire app permanently",
-                    bullet2 = "Unlimited offline inspection logs for single technician",
+                    bullet2 = "Offline Room storage & Android Keystore-backed credentials (5 monthly logs)",
                     onClick = { selectedTier = SubscriptionTier.AD_FREE }
                 )
 
@@ -261,7 +262,7 @@ fun PaywallBottomSheet(
                     price = "$0.99",
                     frequency = "per month",
                     bullet1 = "Removes all banner ads + share inspection logs & PDF vaults across accounts",
-                    bullet2 = "Personal OAuth identity linking (Google / Microsoft) & audit signatures",
+                    bullet2 = "Personal OAuth identity linking (Google) & audit signatures",
                     onClick = { selectedTier = SubscriptionTier.INDIVIDUAL_PRO }
                 )
 
@@ -344,11 +345,12 @@ fun PaywallBottomSheet(
                 onClick = {
                     if (isBillingAllowed) {
                         onSelectTier(selectedTier, enterpriseSeats)
-                        if (onLaunchBilling != null && activity != null) {
+                        // Standard Free is a downgrade/close, never a Play checkout.
+                        if (selectedTier != SubscriptionTier.FREE &&
+                            onLaunchBilling != null && activity != null
+                        ) {
                             onLaunchBilling(activity, selectedTier, enterpriseSeats)
                         }
-                        // Selecting the free plan is a downgrade/cancel, not an upgrade:
-                        // calling onUpgradeClicked here silently reactivated the subscription.
                         // In release builds with real Play Billing, the purchase callback (not this
                         // synchronous call) is what grants the upgraded entitlement.
                         if (selectedTier != SubscriptionTier.FREE &&
@@ -395,8 +397,12 @@ fun PaywallBottomSheet(
                 )
             }
 
-            // Self-Service Cancel / Revert to Free Option (Only Account Admins & Owner when in Enterprise)
-            if (isBillingAllowed && currentTier != SubscriptionTier.FREE && paymentStatus.isGoodStanding) {
+            // Self-Service Cancel / Revert to Free Option (Only Account Admins & Owner when in Enterprise).
+            // Ad-Free is a one-time purchase with no Play subscription to cancel, so outside opt-in
+            // test builds only recurring subscription tiers expose this action.
+            if (isBillingAllowed && currentTier != SubscriptionTier.FREE && paymentStatus.isGoodStanding &&
+                (!isReleaseMode || currentTier != SubscriptionTier.AD_FREE)
+            ) {
                 Spacer(modifier = Modifier.height(8.dp))
                 OutlinedButton(
                     onClick = { showCancelConfirmDialog = true },
@@ -477,7 +483,7 @@ fun PaywallBottomSheet(
             TextButton(onClick = onDismissRequest) {
                 Text(
                     text = "Close",
-                    color = Slate500,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontWeight = FontWeight.SemiBold
                 )
             }
@@ -491,17 +497,27 @@ fun PaywallBottomSheet(
             onDismissRequest = { showCancelConfirmDialog = false },
             title = { Text("Cancel Subscription?", fontWeight = FontWeight.Bold) },
             text = {
-                Text("If you cancel your subscription, your account will immediately revert to Free tier. Company OAuth, Team Sync, and unlimited audits will be locked until payment is renewed.")
+                Text(
+                    if (isReleaseMode) {
+                        SUBSCRIPTION_MANAGED_BY_PLAY_COPY
+                    } else {
+                        "If you cancel your subscription, your account will immediately revert to Free tier. Company OAuth, Team Sync, and Pro features will be locked until payment is renewed."
+                    }
+                )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        onCancelSubscription()
+                        if (isReleaseMode) {
+                            openPlaySubscriptions(context)
+                        } else {
+                            onCancelSubscription()
+                        }
                         showCancelConfirmDialog = false
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = StatusDeficient)
                 ) {
-                    Text("Confirm Cancellation")
+                    Text(if (isReleaseMode) "Open Google Play" else "Confirm Cancellation")
                 }
             },
             dismissButton = {

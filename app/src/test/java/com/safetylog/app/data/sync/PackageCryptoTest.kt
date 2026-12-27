@@ -51,6 +51,23 @@ class PackageCryptoTest {
     }
 
     @Test
+    fun unsupportedEnvelopeVersionIsRejected() {
+        val envelope = JSONObject(PackageCrypto.encrypt("sensitive audit data", "right-passphrase"))
+        envelope.put("version", PackageCrypto.ENVELOPE_VERSION - 1)
+        assertThrows(IllegalArgumentException::class.java) {
+            PackageCrypto.decrypt(envelope.toString(), "right-passphrase")
+        }
+        envelope.put("version", PackageCrypto.ENVELOPE_VERSION + 1)
+        assertThrows(IllegalArgumentException::class.java) {
+            PackageCrypto.decrypt(envelope.toString(), "right-passphrase")
+        }
+        envelope.remove("version")
+        assertThrows(IllegalArgumentException::class.java) {
+            PackageCrypto.decrypt(envelope.toString(), "right-passphrase")
+        }
+    }
+
+    @Test
     fun legacyDeviceBoundPayloadIsNotMistakenForEnvelope() {
         assertFalse(PackageCrypto.isEnvelope("aXYxMjM0NTY3ODkwMTI=:Y2lwaGVydGV4dA=="))
         assertTrue(PackageCrypto.isEnvelope("  {\"format\":\"safetylog-envelope\"}"))

@@ -18,6 +18,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -234,7 +236,7 @@ internal fun InspectionAssetHeaderSection(
                 )
                 Text(
                     text = if (isPassed) {
-                        "All 5 life-safety verifications satisfy ${checklist.categoryName} standards."
+                        "All 5 inspection checks passed for ${checklist.categoryName}."
                     } else {
                         "Deficiencies detected. Corrective remarks required."
                     },
@@ -444,10 +446,11 @@ internal fun ChecklistVerificationCard(
 
             Spacer(modifier = Modifier.width(10.dp))
 
-            // Pass/Fail Pill Switch
+            // Pass/Fail Pill Switch — carries the checklist item name for TalkBack.
             Switch(
                 checked = isChecked,
                 onCheckedChange = onCheckedChange,
+                modifier = Modifier.semantics { contentDescription = title },
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = Color.White,
                     checkedTrackColor = StatusPassed,

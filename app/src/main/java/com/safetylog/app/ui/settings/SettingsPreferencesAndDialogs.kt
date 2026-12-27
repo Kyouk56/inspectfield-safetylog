@@ -38,9 +38,12 @@ import androidx.compose.ui.unit.sp
 import com.safetylog.app.data.auth.TeamMember
 import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.data.sync.TeamSyncEngine
+import com.safetylog.app.ui.components.SUBSCRIPTION_MANAGED_BY_PLAY_COPY
+import com.safetylog.app.ui.components.openPlaySubscriptions
 import com.safetylog.app.ui.dashboard.DashboardUiState
 import com.safetylog.app.ui.dashboard.DashboardViewModel
 import com.safetylog.app.ui.theme.*
+import com.safetylog.app.util.TestControls
 import kotlinx.coroutines.launch
 
 @Composable
@@ -386,7 +389,7 @@ internal fun SettingsComplianceAndAboutCard(
                 text = "• NFPA 10: Standard for Portable Fire Extinguishers (2022 Edition)\n" +
                        "• OSHA 29 CFR 1910.157: Portable Fire Suppression Equipment\n" +
                        "• AHA & ILCOR Guidelines: Automated External Defibrillators\n" +
-                       "• Non-Repudiation: SHA-256 Digital Certificate Binding",
+                       "• Local Audit Records: records and hand-drawn signature images are stored on this device",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 lineHeight = 18.sp
@@ -406,7 +409,7 @@ internal fun SettingsComplianceAndAboutCard(
                 )
             }
             Text(
-                text = "SafetyLog Enterprise • Version ${com.safetylog.app.BuildConfig.VERSION_NAME} (Build ${com.safetylog.app.BuildConfig.VERSION_CODE}) • Hardware Signed",
+                text = "InspectField SafetyLog • Version ${com.safetylog.app.BuildConfig.VERSION_NAME} (Build ${com.safetylog.app.BuildConfig.VERSION_CODE})",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -456,26 +459,35 @@ internal fun SettingsActionDialogs(
 
     // Cancel Subscription Confirmation Dialog
     if (showCancelConfirmDialog) {
+        val isReleaseMode = !TestControls.isEnabled
         AlertDialog(
             onDismissRequest = onDismissCancelConfirmDialog,
             icon = { Icon(Icons.Default.WarningAmber, contentDescription = null, tint = StatusDeficient) },
             title = { Text("Cancel Subscription?", fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    text = "Are you sure you want to cancel your ${uiState.subscriptionTier.title}? Your account will immediately revert to the Free tier (5 inspections/month limit, banner ads active, cross-account sharing and company OAuth locked).",
+                    text = if (isReleaseMode) {
+                        SUBSCRIPTION_MANAGED_BY_PLAY_COPY
+                    } else {
+                        "Are you sure you want to cancel your ${uiState.subscriptionTier.title}? Your account will immediately revert to the Free tier (5 inspections/month limit, banner ads active, cross-account sharing and company OAuth locked)."
+                    },
                     style = MaterialTheme.typography.bodyMedium
                 )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        dashboardViewModel.cancelSubscription()
+                        if (isReleaseMode) {
+                            openPlaySubscriptions(context)
+                        } else {
+                            dashboardViewModel.cancelSubscription()
+                            Toast.makeText(context, "Subscription cancelled. Account reverted to Free.", Toast.LENGTH_LONG).show()
+                        }
                         onDismissCancelConfirmDialog()
-                        Toast.makeText(context, "Subscription cancelled. Account reverted to Free.", Toast.LENGTH_LONG).show()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = StatusDeficient)
                 ) {
-                    Text("Confirm Cancellation")
+                    Text(if (isReleaseMode) "Open Google Play" else "Confirm Cancellation")
                 }
             },
             dismissButton = {

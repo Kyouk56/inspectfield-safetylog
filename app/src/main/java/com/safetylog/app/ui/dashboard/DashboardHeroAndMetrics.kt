@@ -38,6 +38,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.SubscriptionTier
+import com.safetylog.app.ui.components.ComplianceLabels
 import com.safetylog.app.ui.theme.*
 
 @Composable
@@ -90,7 +91,7 @@ internal fun SubscriptionDelinquencyBanner(
             }
             Text(
                 text = if (paymentStatus == PaymentStatus.PAYMENT_FAILED)
-                    "Payment could not be delivered for your ${subscriptionTier.title}. Unlimited audits, cross-account sharing, and Company OAuth are locked down to Free use (5 audits/month with banner ads)."
+                    "Payment could not be delivered for your ${subscriptionTier.title}. Pro features (cross-account sharing and Company OAuth) are locked down to Free use (5 audits/month with banner ads)."
                 else
                     "Your recurring ${subscriptionTier.title} was cancelled. Features are running on Free use (5 inspections/month with banner ads).",
                 style = MaterialTheme.typography.bodySmall,
@@ -134,9 +135,10 @@ internal fun ExecutiveComplianceHeroCard(
     isDark: Boolean,
     onVaultClick: () -> Unit = {}
 ) {
-    val complianceRate = if (total > 0) ((passed.toFloat() / total.toFloat()) * 100).toInt() else 100
+    val summary = ComplianceLabels.hero(total, passed)
+    val ratePercent = (summary.progress * 100).toInt()
     val animatedProgress by animateFloatAsState(
-        targetValue = if (total > 0) passed.toFloat() / total.toFloat() else 1f,
+        targetValue = summary.progress,
         animationSpec = tween(durationMillis = 1000),
         label = "gaugeProgress"
     )
@@ -211,10 +213,10 @@ internal fun ExecutiveComplianceHeroCard(
                     modifier = Modifier.size(76.dp).weight(1f).padding(end = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    val gaugeColor = when {
-                        complianceRate >= 90 -> StatusPassed
-                        complianceRate >= 60 -> SafetyAmber
-                        else -> StatusDeficient
+                    val gaugeColor = when (summary.tone) {
+                        ComplianceLabels.Tone.NEUTRAL -> Slate600
+                        ComplianceLabels.Tone.PASSED -> StatusPassed
+                        ComplianceLabels.Tone.DEFICIENT -> if (ratePercent >= 60) SafetyAmber else StatusDeficient
                     }
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val strokeWidth = 7.dp.toPx()
@@ -248,7 +250,7 @@ internal fun ExecutiveComplianceHeroCard(
 
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            text = "$complianceRate%",
+                            text = summary.rateText,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Black,
                             color = Color.White,
@@ -257,10 +259,14 @@ internal fun ExecutiveComplianceHeroCard(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (complianceRate >= 90) "AUDIT READY" else "DEFICIENT",
+                            text = summary.label,
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
-                            color = if (complianceRate >= 90) StatusPassedLight else StatusDeficientLight,
+                            color = when (summary.tone) {
+                                ComplianceLabels.Tone.PASSED -> StatusPassedLight
+                                ComplianceLabels.Tone.DEFICIENT -> StatusDeficientLight
+                                ComplianceLabels.Tone.NEUTRAL -> Slate400
+                            },
                             fontSize = 7.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -449,7 +455,7 @@ internal fun LicenseQuotaCard(
                             } else {
                                 when (subscriptionTier) {
                                     SubscriptionTier.FREE -> "$inspectionsThisMonth of $freeLimit free used"
-                                    SubscriptionTier.AD_FREE -> "Ad-Free License • Unlimited"
+                                    SubscriptionTier.AD_FREE -> "Ad-Free License • $inspectionsThisMonth of $freeLimit used"
                                     SubscriptionTier.INDIVIDUAL_PRO -> "Individual Pro • Unlimited"
                                     SubscriptionTier.ENTERPRISE -> "Enterprise • $enterpriseSeats seats"
                                 }

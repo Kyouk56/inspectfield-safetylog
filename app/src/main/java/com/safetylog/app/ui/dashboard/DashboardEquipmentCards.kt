@@ -423,7 +423,7 @@ internal fun EmptyAssetsStateCard(
                 text = if (isSearching) {
                     "Try revising your search keyword or selected filter status."
                 } else {
-                    "Your compliance vault starts 100% clean with zero mock data. Register your facility's fire extinguishers, AEDs, and life-safety equipment."
+                    "Your compliance vault starts empty. Register your facility's fire extinguishers, AEDs, and life-safety equipment."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

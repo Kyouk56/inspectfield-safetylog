@@ -26,4 +26,52 @@ object AuthorizationPolicy {
         if (!hasSignedSnapshot) return false
         return !snapshotExpired
     }
+
+    /**
+     * The signed snapshot that may drive an *enforced* entitlement decision: it must be
+     * configured, present and unexpired. Read-only UI may render from an expired cached
+     * snapshot, but quota/sharing enforcement never uses one.
+     */
+    fun unexpiredAuthoritativeSnapshot(
+        serverConfigured: Boolean,
+        snapshot: AuthorizationSnapshot?
+    ): AuthorizationSnapshot? = snapshot?.takeIf { serverConfigured && !it.isExpired }
+
+    /** Pro tiers only: AD_FREE is a lifetime ad-removal license, never Pro quota. */
+    fun isProTier(tier: SubscriptionTier): Boolean =
+        tier == SubscriptionTier.INDIVIDUAL_PRO || tier == SubscriptionTier.ENTERPRISE
+
+    /**
+     * Authoritative Pro entitlement for quota enforcement. Falls back to the locally
+     * derived flag only when no unexpired signed snapshot is available.
+     */
+    fun isProEntitlement(
+        serverConfigured: Boolean,
+        snapshot: AuthorizationSnapshot?,
+        localIsPro: Boolean
+    ): Boolean {
+        val authoritative = unexpiredAuthoritativeSnapshot(serverConfigured, snapshot)
+        return if (authoritative != null) isProTier(authoritative.effectiveTier) else localIsPro
+    }
+
+    /** Authoritative cross-account sharing / webhook / Drive dispatch entitlement. */
+    fun allowsSharingEntitlement(
+        serverConfigured: Boolean,
+        snapshot: AuthorizationSnapshot?,
+        localAllowsSharing: Boolean
+    ): Boolean {
+        val authoritative = unexpiredAuthoritativeSnapshot(serverConfigured, snapshot)
+        return if (authoritative != null) authoritative.effectiveTier.allowsSharing else localAllowsSharing
+    }
+
+    /**
+     * Role for read-only screens: the cached signed snapshot wins whenever the server is
+     * configured (including expired snapshots, matching the dashboard's read-only rule);
+     * otherwise the locally authenticated user's role, defaulting to USER.
+     */
+    fun resolveReadOnlyRole(
+        serverConfigured: Boolean,
+        snapshot: AuthorizationSnapshot?,
+        localRole: UserRole?
+    ): UserRole = if (serverConfigured && snapshot != null) snapshot.role else localRole ?: UserRole.USER
 }

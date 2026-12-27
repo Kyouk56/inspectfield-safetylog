@@ -17,6 +17,18 @@ fun signingSecret(name: String): String? =
         ?: System.getenv(name)
         ?: signingSecrets.getProperty(name)
 
+fun buildProperty(name: String): String? =
+    project.findProperty(name) as? String ?: System.getenv(name)
+
+// Google's public AdMob test IDs. Debug builds fall back to them; release builds must not.
+val googleTestAdMobAppId = "ca-app-pub-3940256099942544~3347511713"
+val googleTestAdMobBannerId = "ca-app-pub-3940256099942544/6300978111"
+
+val admobAppId = buildProperty("SAFETYLOG_ADMOB_APP_ID") ?: googleTestAdMobAppId
+val admobBannerId = buildProperty("SAFETYLOG_ADMOB_BANNER_ID") ?: googleTestAdMobBannerId
+val apiBaseUrl = buildProperty("AUTH_API_BASE_URL") ?: ""
+val authPublicKey = buildProperty("AUTH_PUBLIC_KEY_SPKI_BASE64") ?: ""
+
 android {
     namespace = "com.safetylog.app"
     compileSdk {
@@ -33,14 +45,7 @@ android {
         versionName = "1.0.21"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        val admobAppId = project.findProperty("SAFETYLOG_ADMOB_APP_ID") as? String
-            ?: System.getenv("SAFETYLOG_ADMOB_APP_ID")
-            ?: "ca-app-pub-3940256099942544~3347511713"
         manifestPlaceholders["admobAppId"] = admobAppId
-
-        val admobBannerId = project.findProperty("SAFETYLOG_ADMOB_BANNER_ID") as? String
-            ?: System.getenv("SAFETYLOG_ADMOB_BANNER_ID")
-            ?: "ca-app-pub-3940256099942544/6300978111"
         buildConfigField("String", "ADMOB_BANNER_ID", "\"$admobBannerId\"")
 
         // Developer/test controls (sandbox auth, role & paid-tier simulation) are
@@ -53,12 +58,6 @@ android {
 
         // Server-authoritative authorization. Release builds must supply both values;
         // without them privileged actions fail closed (inspections remain fully offline).
-        val apiBaseUrl = project.findProperty("AUTH_API_BASE_URL") as? String
-            ?: System.getenv("AUTH_API_BASE_URL")
-            ?: ""
-        val authPublicKey = project.findProperty("AUTH_PUBLIC_KEY_SPKI_BASE64") as? String
-            ?: System.getenv("AUTH_PUBLIC_KEY_SPKI_BASE64")
-            ?: ""
         buildConfigField("String", "AUTH_API_BASE_URL", "\"$apiBaseUrl\"")
         buildConfigField("String", "AUTH_PUBLIC_KEY_SPKI_BASE64", "\"$authPublicKey\"")
     }
@@ -121,6 +120,41 @@ android {
 // Room schema export for migration validation (D-20).
 ksp {
     arg("room.schemaLocation", "${project.projectDir}/schemas")
+}
+
+// Release builds must ship real production configuration: a missing auth server or
+// Google's AdMob test IDs would silently produce a non-functional or policy-violating
+// release. Debug builds keep the fallbacks above so local development still works.
+val validateReleaseConfig = tasks.register("validateReleaseConfig") {
+    group = "verification"
+    description = "Fails release packaging when production auth/ad configuration is missing or still the Google test IDs."
+    val apiBase = apiBaseUrl
+    val authKey = authPublicKey
+    val appId = admobAppId
+    val bannerId = admobBannerId
+    doLast {
+        val problems = buildList {
+            if (apiBase.isBlank()) add("AUTH_API_BASE_URL is blank (set the Gradle property or env var).")
+            if (authKey.isBlank()) add("AUTH_PUBLIC_KEY_SPKI_BASE64 is blank (set the Gradle property or env var).")
+            if (appId.isBlank()) {
+                add("SAFETYLOG_ADMOB_APP_ID is blank.")
+            } else if (appId == googleTestAdMobAppId) {
+                add("SAFETYLOG_ADMOB_APP_ID is still Google's test ID ($googleTestAdMobAppId).")
+            }
+            if (bannerId.isBlank()) {
+                add("SAFETYLOG_ADMOB_BANNER_ID is blank.")
+            } else if (bannerId == googleTestAdMobBannerId) {
+                add("SAFETYLOG_ADMOB_BANNER_ID is still Google's test ID ($googleTestAdMobBannerId).")
+            }
+        }
+        if (problems.isNotEmpty()) {
+            throw GradleException("Release configuration is incomplete:\n - " + problems.joinToString("\n - "))
+        }
+    }
+}
+
+tasks.matching { it.name == "assembleRelease" || it.name == "bundleRelease" }.configureEach {
+    dependsOn(validateReleaseConfig)
 }
 
 dependencies {

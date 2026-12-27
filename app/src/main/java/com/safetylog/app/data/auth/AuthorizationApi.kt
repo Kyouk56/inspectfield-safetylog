@@ -25,13 +25,20 @@ interface AuthorizationTransport {
 }
 
 /** Minimal HttpURLConnection transport; avoids adding an HTTP dependency to the app. */
-class HttpAuthorizationTransport(private val baseUrl: String) : AuthorizationTransport {
+class HttpAuthorizationTransport(baseUrl: String) : AuthorizationTransport {
+    private val baseUrl: String = baseUrl.trim().trimEnd('/')
+
+    /**
+     * Whether the configured base URL is acceptable (HTTPS, or explicit loopback for local
+     * development). Computed here so construction never throws: this object is built eagerly
+     * at app start and a bad config must surface as an [ApiResult], not crash a coroutine.
+     */
+    val isSecureBaseUrl: Boolean = isAllowedAuthorizationUrl(this.baseUrl)
+
     override suspend fun request(method: String, path: String, body: String?, bearer: String?): TransportResponse =
         withContext(Dispatchers.IO) {
-            val fullUrl = baseUrl.trimEnd('/') + path
-            require(fullUrl.startsWith("https://", ignoreCase = true) || fullUrl.startsWith("http://localhost", ignoreCase = true) || fullUrl.startsWith("http://127.0.0.1", ignoreCase = true)) {
-                "Authorization transport requires HTTPS"
-            }
+            if (!isSecureBaseUrl) throw IllegalArgumentException("Authorization transport requires HTTPS")
+            val fullUrl = baseUrl + path
             val connection = URL(fullUrl).openConnection() as HttpURLConnection
             try {
                 connection.instanceFollowRedirects = false
@@ -53,6 +60,27 @@ class HttpAuthorizationTransport(private val baseUrl: String) : AuthorizationTra
                 connection.disconnect()
             }
         }
+
+    companion object {
+        /** HTTPS only; plain HTTP is tolerated solely for loopback development hosts. */
+        internal fun isAllowedAuthorizationUrl(url: String): Boolean {
+            val trimmed = url.trim()
+            if (trimmed.isEmpty()) return false
+            return try {
+                val uri = java.net.URI(trimmed)
+                val scheme = uri.scheme?.lowercase() ?: return false
+                val host = (uri.host ?: return false).lowercase().removePrefix("[").removeSuffix("]")
+                if (host.isBlank()) return false
+                when (scheme) {
+                    "https" -> true
+                    "http" -> host == "localhost" || host == "127.0.0.1" || host == "::1"
+                    else -> false
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
 }
 
 /** Typed client for the SafetyLog authorization worker. Never parses client-provided roles. */
@@ -106,6 +134,10 @@ class AuthorizationApi(private val transport: AuthorizationTransport) {
             transport.request(method, path, body, bearer)
         } catch (e: IOException) {
             return ApiResult.NetworkError(e)
+        } catch (e: IllegalArgumentException) {
+            // The transport rejected its own configuration (e.g. non-HTTPS base URL).
+            // Surface it as a result instead of letting it escape into the caller's coroutine.
+            return ApiResult.InvalidResponse(e.message ?: "Invalid authorization transport configuration")
         }
         return snapshotFrom(response)
     }

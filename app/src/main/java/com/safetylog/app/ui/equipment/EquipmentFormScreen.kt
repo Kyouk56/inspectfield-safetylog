@@ -44,7 +44,9 @@ import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.domain.ChecklistRegistry
 import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.SafetyBannerAd
+import com.safetylog.app.ui.components.rememberAuthoritativeRole
 import com.safetylog.app.ui.theme.*
+import com.safetylog.app.util.TestControls
 import kotlinx.coroutines.flow.flowOf
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -70,7 +72,7 @@ fun EquipmentFormScreen(
         resolvedAuthRepository?.currentUser ?: flowOf<AuthUser?>(null)
     }
     val currentUser by currentUserFlow.collectAsStateWithLifecycle(initialValue = null)
-    val userRole = currentUser?.role ?: UserRole.USER
+    val userRole = rememberAuthoritativeRole(currentUser?.role)
     val snackbarHostState = remember { SnackbarHostState() }
     val haptic = LocalHapticFeedback.current
 
@@ -447,9 +449,13 @@ fun EquipmentFormScreen(
             paymentStatus = paymentStatus,
             initialEnterpriseSeats = enterpriseSeats,
             onSelectTier = { tier, seats ->
-                billingRepository.setTier(tier)
-                if (tier == SubscriptionTier.ENTERPRISE) {
-                    billingRepository.setEnterpriseSeats(seats)
+                // Direct tier grants are test-build simulations only; release purchases go
+                // through Play Billing (onLaunchBilling) and server verification.
+                if (TestControls.isEnabled) {
+                    billingRepository.setTier(tier)
+                    if (tier == SubscriptionTier.ENTERPRISE) {
+                        billingRepository.setEnterpriseSeats(seats)
+                    }
                 }
                 showPaywall = false
             },
@@ -457,10 +463,10 @@ fun EquipmentFormScreen(
                 billingRepository.launchBillingFlow(act, tier, seats)
                 showPaywall = false
             },
-            onCancelSubscription = { billingRepository.cancelSubscription() },
+            onCancelSubscription = { if (TestControls.isEnabled) billingRepository.cancelSubscription() },
             onReactivateSubscription = { billingRepository.reactivateSubscription() },
-            onSimulatePaymentFailed = { billingRepository.markPaymentFailed() },
-            onSimulatePaymentSuccess = { billingRepository.reactivateSubscription() }
+            onSimulatePaymentFailed = { if (TestControls.isEnabled) billingRepository.markPaymentFailed() },
+            onSimulatePaymentSuccess = { if (TestControls.isEnabled) billingRepository.reactivateSubscription() }
         )
     }
 }

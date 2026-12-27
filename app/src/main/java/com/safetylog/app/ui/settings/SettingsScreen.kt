@@ -44,6 +44,7 @@ import com.safetylog.app.data.auth.SubscriptionTier
 import com.safetylog.app.data.auth.TeamMember
 import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.data.sync.TeamSyncEngine
+import com.safetylog.app.ui.components.CHECKING_PLAY_SUBSCRIPTION_TOAST
 import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.PrivacyPolicyDialog
 import com.safetylog.app.ui.components.SafetyBannerAd
@@ -340,7 +341,7 @@ fun SettingsScreen(
 
                         Text(
                             text = if (uiState.paymentStatus == PaymentStatus.PAYMENT_FAILED) {
-                                "Payment could not be delivered for your ${uiState.subscriptionTier.title}. All recurring privileges (Company OAuth, Cross-Account Team Sync, and unlimited inspections) are immediately locked down to Free use (5 audits/month with banner ads)."
+                                "Payment could not be delivered for your ${uiState.subscriptionTier.title}. All recurring privileges (Company OAuth, Cross-Account Team Sync, and Pro features) are immediately locked down to Free use (5 audits/month with banner ads)."
                             } else {
                                 "Your recurring ${uiState.subscriptionTier.title} was cancelled. Functions have reverted to the Free tier (5 inspections/month with banner ads)."
                             },
@@ -359,7 +360,7 @@ fun SettingsScreen(
                                     onClick = {
                                         if (uiState.paymentStatus == PaymentStatus.PAYMENT_FAILED) {
                                             dashboardViewModel.reactivateSubscription()
-                                            Toast.makeText(context, "Payment re-processed. Subscription restored!", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(context, CHECKING_PLAY_SUBSCRIPTION_TOAST, Toast.LENGTH_SHORT).show()
                                         } else {
                                             showPaywall = true
                                         }
@@ -558,7 +559,7 @@ fun SettingsScreen(
             onDismissRequest = { showPaywall = false },
             currentTier = uiState.subscriptionTier,
             paymentStatus = uiState.paymentStatus,
-            userRole = uiState.userRole,
+            userRole = uiState.authoritativeRole,
             initialEnterpriseSeats = uiState.enterpriseSeats,
             onSelectTier = { tier, seats ->
                 dashboardViewModel.setSubscriptionTier(tier, seats)

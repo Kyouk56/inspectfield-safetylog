@@ -114,6 +114,79 @@ class ServerAuthorizationTest {
     }
 
     @Test
+    fun missingOrUnparsablePaymentStatusFailsClosedToCancelled() {
+        val withoutStatus = JSONObject(claims()).apply { remove("paymentStatus") }.toString()
+        val missing = AuthorizationSnapshot.parseAndVerify(sign(withoutStatus), publicKeyBase64)
+        assertNotNull(missing)
+        assertEquals(PaymentStatus.CANCELLED, missing!!.paymentStatus)
+
+        val bogusStatus = JSONObject(claims()).put("paymentStatus", "DEFINITELY_ACTIVE").toString()
+        val bogus = AuthorizationSnapshot.parseAndVerify(sign(bogusStatus), publicKeyBase64)
+        assertNotNull(bogus)
+        assertEquals(PaymentStatus.CANCELLED, bogus!!.paymentStatus)
+    }
+
+    @Test
+    fun authoritativeEntitlementHelpersPreferUnexpiredSignedSnapshot() {
+        val enterprise = { offset: Long ->
+            JSONObject(claims(expOffset = offset))
+                .put("tier", "ENTERPRISE")
+                .put("effectiveTier", "ENTERPRISE")
+                .toString()
+        }
+        val active = AuthorizationSnapshot.parseAndVerify(sign(enterprise(900)), publicKeyBase64)!!
+        val expired = AuthorizationSnapshot.parseAndVerify(sign(enterprise(-30)), publicKeyBase64)!!
+
+        // Server configured + unexpired snapshot: the snapshot wins over local flags.
+        assertTrue(AuthorizationPolicy.isProEntitlement(true, active, localIsPro = false))
+        assertTrue(AuthorizationPolicy.allowsSharingEntitlement(true, active, localAllowsSharing = false))
+
+        // Expired snapshot never enforces; local flags are the fallback.
+        assertFalse(AuthorizationPolicy.isProEntitlement(true, expired, localIsPro = false))
+        assertTrue(AuthorizationPolicy.isProEntitlement(true, expired, localIsPro = true))
+        assertFalse(AuthorizationPolicy.allowsSharingEntitlement(true, expired, localAllowsSharing = false))
+
+        // Server not configured: local flags only, even when a snapshot is cached.
+        assertFalse(AuthorizationPolicy.isProEntitlement(false, active, localIsPro = false))
+        assertTrue(AuthorizationPolicy.isProEntitlement(false, active, localIsPro = true))
+        assertFalse(AuthorizationPolicy.isProEntitlement(false, null, localIsPro = false))
+
+        // AD_FREE removes ads but is not a Pro tier and grants no sharing.
+        val adFree = JSONObject(claims()).put("tier", "AD_FREE").put("effectiveTier", "AD_FREE").toString()
+        val adFreeSnapshot = AuthorizationSnapshot.parseAndVerify(sign(adFree), publicKeyBase64)!!
+        assertFalse(AuthorizationPolicy.isProEntitlement(true, adFreeSnapshot, localIsPro = true))
+        assertFalse(AuthorizationPolicy.allowsSharingEntitlement(true, adFreeSnapshot, localAllowsSharing = true))
+    }
+
+    @Test
+    fun readOnlyRoleComesFromSignedSnapshotElseLocalUser() {
+        val manager = AuthorizationSnapshot.parseAndVerify(sign(claims(role = "MANAGER")), publicKeyBase64)!!
+        val expired = AuthorizationSnapshot.parseAndVerify(sign(claims(role = "MANAGER", expOffset = -30)), publicKeyBase64)!!
+
+        assertEquals(UserRole.MANAGER, AuthorizationPolicy.resolveReadOnlyRole(true, manager, UserRole.USER))
+        // Cached (even expired) snapshot still drives read-only role, matching the dashboard.
+        assertEquals(UserRole.MANAGER, AuthorizationPolicy.resolveReadOnlyRole(true, expired, UserRole.USER))
+        // No server: local signed-in role, otherwise USER.
+        assertEquals(UserRole.ACCOUNT_ADMIN, AuthorizationPolicy.resolveReadOnlyRole(false, manager, UserRole.ACCOUNT_ADMIN))
+        assertEquals(UserRole.USER, AuthorizationPolicy.resolveReadOnlyRole(false, null, null))
+    }
+
+    @Test
+    fun nonHttpsTransportConfigYieldsInvalidResponseInsteadOfThrowing() = runBlocking {
+        val insecure = HttpAuthorizationTransport("http://evil.example.com")
+        assertFalse(insecure.isSecureBaseUrl)
+        val result = AuthorizationApi(insecure).refresh("token")
+        assertTrue(result is ApiResult.InvalidResponse)
+
+        assertTrue(HttpAuthorizationTransport("https://auth.example.com").isSecureBaseUrl)
+        assertTrue(HttpAuthorizationTransport("http://localhost:8787").isSecureBaseUrl)
+        assertTrue(HttpAuthorizationTransport("http://127.0.0.1:8787").isSecureBaseUrl)
+        assertFalse(HttpAuthorizationTransport("").isSecureBaseUrl)
+        assertFalse(HttpAuthorizationTransport("http://localhost.evil.com").isSecureBaseUrl)
+        assertFalse(HttpAuthorizationTransport("http://10.0.0.8:8787").isSecureBaseUrl)
+    }
+
+    @Test
     fun failClosedPolicyRequiresConfigSnapshotAndConnectivity() {
         assertTrue(AuthorizationPolicy.privilegedActionAllowed(false, false, true, false, true))
         assertFalse(AuthorizationPolicy.privilegedActionAllowed(false, false, true, false, false))

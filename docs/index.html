@@ -216,11 +216,11 @@
             <p class="subtitle">InspectField SafetyLog • Commercial Life-Safety Compliance</p>
             <div class="meta-tags">
                 <span class="badge active">Local-First Architecture</span>
-                <span class="badge active">Hardware Keystore AES-256</span>
+                <span class="badge active">Android Keystore AES-256</span>
                 <span class="badge">Publisher: Hex Engine Labs</span>
                 <span class="badge">Application ID: com.safetylog.inspection.app</span>
                 <span class="badge">Effective Date: October 22, 2026</span>
-                <span class="badge">Last Updated: October 29, 2026</span>
+                <span class="badge">Last Updated: December 27, 2026</span>
                 <span class="badge active">Version: 1.0.6 (Build 9)</span>
             </div>
         </div>
@@ -231,7 +231,7 @@
         <section class="card">
             <h2>1. Overview & Local-First Philosophy</h2>
             <p><strong>InspectField SafetyLog</strong> ("the Application") is an offline-capable, local-first commercial life safety compliance utility built for fire safety inspectors, facility managers, and safety compliance officers.</p>
-            <p>We believe that your facility's safety records belong exclusively to you. By default, <strong>all inspection logs, equipment registries, technician digital signatures, defect tags, and audit histories are stored directly on your local device</strong> using an encrypted SQLite Room database and hardware-isolated Android Keystore memory. We do not sell, rent, or monetize your personal or inspection data.</p>
+            <p>We believe that your facility's safety records belong exclusively to you. By default, <strong>all inspection logs, equipment registries, technician digital signatures, defect tags, and audit histories are stored directly on your local device</strong> using an encrypted SQLite Room database and Android Keystore-backed encryption. We do not sell, rent, or monetize your personal or inspection data.</p>
         </section>
 
         <section class="card">
@@ -240,8 +240,8 @@
             <ul>
                 <li><strong>Equipment Asset Metadata:</strong> Tag IDs, serial numbers, equipment types (ABC Dry Chemical, CO2, Class K, AED, Eye Wash), physical location descriptions, and periodic inspection frequency protocols (NFPA 10, NFPA 25, NFPA 72, OSHA 1910.151).</li>
                 <li><strong>Inspection Checklists & Records:</strong> Passed/Deficient verification responses, pressure gauge readings, tamper seal observations, defect descriptions, and timestamps.</li>
-                <li><strong>Digital Technician Signatures:</strong> Touch-drawn digital inspector signatures collected on-device and bound into certified compliance reports.</li>
-                <li><strong>Inspector Profile Metadata:</strong> Inspector name, company affiliation, certification license numbers (e.g., NICET, State Fire Marshal), and contact information for certified PDF compliance certificates.</li>
+                <li><strong>Digital Technician Signatures:</strong> Touch-drawn digital inspector signatures captured on-device and attached to locally generated PDF reports.</li>
+                <li><strong>Inspector Profile Metadata:</strong> Inspector name, company affiliation, certification license numbers (e.g., NICET, State Fire Marshal), and contact information for generated PDF inspection reports.</li>
             </ul>
         </section>
 
@@ -249,8 +249,8 @@
             <h2>3. Android Device Permissions & Data Usage</h2>
             <p>To deliver commercial inspection workflows and maintain compliance schedules, the Application requests the following Android permissions:</p>
             
-            <h3>A. Camera (<code>android.permission.CAMERA</code>)</h3>
-            <p>Used exclusively when you choose to take a photo of an equipment asset or document a physical defect during an inspection. Photos are stored locally on your device or in designated application directories. The camera is never accessed in the background, and photos are never uploaded to advertising networks.</p>
+            <h3>A. Photos (System File Picker, No Camera Permission)</h3>
+            <p>The Application does not request <code>android.permission.CAMERA</code>. Photos are attached only when you choose an existing image through the Android system file picker and are copied into local app storage. Photos are never uploaded to advertising networks.</p>
 
             <h3>B. Notifications (<code>android.permission.POST_NOTIFICATIONS</code>)</h3>
             <p>Used solely to display high-importance scheduled inspection due-date reminders that you configure. The Application does not send marketing, promotional, or remote push tracking notifications.</p>
@@ -266,9 +266,9 @@
         </section>
 
         <section class="card">
-            <h2>4. Cryptographic Security & Hardware Keystore</h2>
+            <h2>4. Cryptographic Security & Android Keystore</h2>
             <ul>
-                <li><strong>Android Keystore MasterKey:</strong> Authentication tokens, session hashes, and sensitive secrets are encrypted using AES-256-GCM cipher keys backed by hardware Trusted Execution Environments (TEE) or StrongBox Hardware Security Modules (HSM) where available on your device.</li>
+                <li><strong>Android Keystore MasterKey:</strong> Authentication tokens, session hashes, and sensitive secrets are encrypted using AES-256-GCM keys held in the Android Keystore. On devices with a hardware keystore (TEE or StrongBox HSM) the keys stay in hardware and are not exportable; on devices without one, including many emulators, the Android Keystore software implementation protects them.</li>
                 <li><strong>Crash Log Vault:</strong> Application crash logs and diagnostic traces are encrypted and stored in a private local vault (<code>CrashLogVault</code>). Cloud telemetry dispatch is strictly <strong>opt-in</strong> and disabled by default. You can inspect or clear crash traces at any time in Settings.</li>
             </ul>
         </section>
@@ -278,7 +278,7 @@
             
             <h3>A. Google Mobile Ads (AdMob)</h3>
             <p><strong>Free-Tier Users:</strong> The standard free tier includes non-intrusive banner advertisements served via the Google Mobile Ads SDK. Google AdMob may collect and process device identifiers (such as the Google Advertising ID), IP addresses, and diagnostic signals in accordance with <a href="https://policies.google.com/privacy" target="_blank" rel="noopener noreferrer">Google's Privacy Policy</a>.</p>
-            <p><strong>Ad-Free & Paid Subscribers:</strong> Upgrading to the Ad-Free Pass ($2.99), Individual Pro ($0.99/mo), or Enterprise ($0.50/seat/mo) completely and permanently disables all AdMob banner instances and network requests.</p>
+            <p><strong>Ad-Free & Paid Subscribers:</strong> On paid tiers (Ad-Free Pass $2.99, Individual Pro $0.99/mo, Enterprise $0.50/seat/mo) the app does not display banner ads, does not initialize the Google Mobile Ads SDK and does not request ad placements. Third-party ad mediation adapter libraries (Meta Audience Network and Unity Ads adapters) are packaged in the application but are not used to request ads on paid tiers.</p>
 
             <h3>B. Google Play In-App Billing</h3>
             <p>Subscription and in-app purchase transactions are processed securely through Google Play In-App Billing. InspectField SafetyLog does not collect, receive, or store your credit card or financial account numbers. All financial transactions are subject to the <a href="https://play.google.com/intl/en_us/about/play-terms/" target="_blank" rel="noopener noreferrer">Google Play Terms of Service</a>.</p>
@@ -293,7 +293,7 @@
 
             <h3>A. How to Request Account & Data Deletion</h3>
             <ul>
-                <li><strong>In-App Immediate Purge:</strong> Open <em>Settings &gt; Storage &amp; Privacy Vault</em> and select <strong>"Clear All Local Data &amp; Reset Identity Vault"</strong>. This permanently purges all local databases, cached credentials, and inspector profiles from your device's hardware-isolated storage. To revoke OAuth session keys, tap <strong>"Sign Out &amp; Revoke Credentials"</strong> under Profile.</li>
+                <li><strong>In-App Immediate Purge:</strong> Open <em>Settings &gt; Storage &amp; Privacy Vault</em> and select <strong>"Clear All Local Data &amp; Reset Identity Vault"</strong>. This permanently purges all local databases, cached credentials, and inspector profiles from your device's local storage. To revoke OAuth session keys, tap <strong>"Sign Out &amp; Revoke Credentials"</strong> under Profile.</li>
                 <li><strong>External / Web Deletion Request (Without App Installed):</strong> If you do not have the application installed, you can submit an account and data deletion request directly by emailing our compliance team at <a href="mailto:hexenginelabs@gmail.com">hexenginelabs@gmail.com</a> with the subject <em>"InspectField Account Deletion Request"</em>. Specify the Google account email or company domain associated with your login. Requests are confirmed within 48 hours and processed within 7 business days.</li>
             </ul>
 
@@ -304,7 +304,7 @@
             </ul>
 
             <h3>C. Data Portability</h3>
-            <p>Prior to deletion, you may export your complete historical compliance audits and equipment logs in PDF or CSV format directly from the Reports tab.</p>
+            <p>Prior to deletion, you may export your historical inspection records and equipment logs in standard PDF format directly from the Reports tab.</p>
         </section>
 
         <section class="card">

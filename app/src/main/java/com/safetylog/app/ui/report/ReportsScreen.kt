@@ -39,9 +39,12 @@ import com.safetylog.app.data.auth.AuthUser
 import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.SubscriptionTier
 import com.safetylog.app.data.auth.UserRole
+import com.safetylog.app.ui.components.ComplianceLabels
 import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.SafetyBannerAd
+import com.safetylog.app.ui.components.rememberAuthoritativeRole
 import com.safetylog.app.ui.theme.*
+import com.safetylog.app.util.TestControls
 import kotlinx.coroutines.flow.flowOf
 import java.io.File
 import java.text.SimpleDateFormat
@@ -71,7 +74,7 @@ fun ReportsScreen(
         resolvedAuthRepository?.currentUser ?: flowOf<AuthUser?>(null)
     }
     val currentUser by currentUserFlow.collectAsStateWithLifecycle(initialValue = null)
-    val userRole = currentUser?.role ?: UserRole.USER
+    val userRole = rememberAuthoritativeRole(currentUser?.role)
     val snackbarHostState = remember { SnackbarHostState() }
     val isDark = MaterialTheme.colorScheme.background == DarkSurfaceBase
 
@@ -90,8 +93,8 @@ fun ReportsScreen(
             TopAppBar(
                 title = {
                     Column {
-                        Text("Compliance Reports & Exports", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("Certified PDF Audit Documentation", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("Inspection Reports & Exports", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("Generate & Share PDF Audit Records", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 },
                 navigationIcon = {
@@ -202,21 +205,34 @@ fun ReportsScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f).padding(end = 8.dp)
                             )
-                            val rate = if (uiState.totalInspections > 0) {
-                                ((uiState.passedCount.toFloat() / uiState.totalInspections) * 100).toInt()
-                            } else 100
+                            val badge = ComplianceLabels.periodBadge(uiState.totalInspections, uiState.passedCount)
+                            val badgeContainer = when (badge.tone) {
+                                ComplianceLabels.Tone.PASSED -> StatusPassedContainerDark
+                                ComplianceLabels.Tone.DEFICIENT -> StatusDeficientContainerDark
+                                ComplianceLabels.Tone.NEUTRAL -> Slate800
+                            }
+                            val badgeBorder = when (badge.tone) {
+                                ComplianceLabels.Tone.PASSED -> StatusPassedBorderDark
+                                ComplianceLabels.Tone.DEFICIENT -> StatusDeficientBorderDark
+                                ComplianceLabels.Tone.NEUTRAL -> Slate600
+                            }
+                            val badgeText = when (badge.tone) {
+                                ComplianceLabels.Tone.PASSED -> StatusPassedTextDark
+                                ComplianceLabels.Tone.DEFICIENT -> StatusDeficientTextDark
+                                ComplianceLabels.Tone.NEUTRAL -> Slate300
+                            }
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(16.dp))
-                                    .background(if (rate >= 90) StatusPassedContainerDark else StatusDeficientContainerDark)
-                                    .border(1.dp, if (rate >= 90) StatusPassedBorderDark else StatusDeficientBorderDark, RoundedCornerShape(16.dp))
+                                    .background(badgeContainer)
+                                    .border(1.dp, badgeBorder, RoundedCornerShape(16.dp))
                                     .padding(horizontal = 8.dp, vertical = 3.dp)
                             ) {
                                 Text(
-                                    text = "$rate% COMPLIANT",
+                                    text = badge.rateText,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (rate >= 90) StatusPassedTextDark else StatusDeficientTextDark,
+                                    color = badgeText,
                                     fontSize = 9.sp,
                                     maxLines = 1,
                                     softWrap = false,
@@ -291,7 +307,7 @@ fun ReportsScreen(
                             Spacer(modifier = Modifier.width(12.dp))
                             Column {
                                 val company = uiState.profile?.companyName?.takeIf { it.isNotBlank() } ?: "Commercial Safety Compliance"
-                                val inspector = uiState.profile?.inspectorName?.takeIf { it.isNotBlank() } ?: "Certified Technician"
+                                val inspector = uiState.profile?.inspectorName?.takeIf { it.isNotBlank() } ?: "Not specified"
                                 val cert = uiState.profile?.certificationNumber?.takeIf { it.isNotBlank() } ?: "N/A"
                                 Text(
                                     text = company,
@@ -359,7 +375,7 @@ fun ReportsScreen(
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column {
                                     Text(
-                                        text = "Compliance PDF Ready",
+                                        text = "Inspection PDF Ready",
                                         fontWeight = FontWeight.Bold,
                                         style = MaterialTheme.typography.titleMedium,
                                         color = statusTheme.text
@@ -607,9 +623,13 @@ fun ReportsScreen(
             paymentStatus = paymentStatus,
             initialEnterpriseSeats = enterpriseSeats,
             onSelectTier = { tier, seats ->
-                billingRepository.setTier(tier)
-                if (tier == SubscriptionTier.ENTERPRISE) {
-                    billingRepository.setEnterpriseSeats(seats)
+                // Direct tier grants are test-build simulations only; release purchases go
+                // through Play Billing (onLaunchBilling) and server verification.
+                if (TestControls.isEnabled) {
+                    billingRepository.setTier(tier)
+                    if (tier == SubscriptionTier.ENTERPRISE) {
+                        billingRepository.setEnterpriseSeats(seats)
+                    }
                 }
                 showPaywall = false
             },
@@ -617,10 +637,10 @@ fun ReportsScreen(
                 billingRepository.launchBillingFlow(act, tier, seats)
                 showPaywall = false
             },
-            onCancelSubscription = { billingRepository.cancelSubscription() },
+            onCancelSubscription = { if (TestControls.isEnabled) billingRepository.cancelSubscription() },
             onReactivateSubscription = { billingRepository.reactivateSubscription() },
-            onSimulatePaymentFailed = { billingRepository.markPaymentFailed() },
-            onSimulatePaymentSuccess = { billingRepository.reactivateSubscription() }
+            onSimulatePaymentFailed = { if (TestControls.isEnabled) billingRepository.markPaymentFailed() },
+            onSimulatePaymentSuccess = { if (TestControls.isEnabled) billingRepository.reactivateSubscription() }
         )
     }
 }
@@ -633,12 +653,12 @@ private fun sharePdf(context: Context, pdfFile: File) {
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
             type = "application/pdf"
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "Commercial Safety Compliance Inspection Report")
-            putExtra(Intent.EXTRA_TEXT, "Attached is the official signed safety compliance inspection report.")
+            putExtra(Intent.EXTRA_SUBJECT, "SafetyLog Inspection Report")
+            putExtra(Intent.EXTRA_TEXT, "Attached is a signed inspection report generated by SafetyLog.")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
 
-        val chooser = Intent.createChooser(sendIntent, "Share Safety Compliance Report")
+        val chooser = Intent.createChooser(sendIntent, "Share Inspection Report")
         chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(chooser)
     } catch (e: Exception) {

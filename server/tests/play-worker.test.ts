@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { verifyPlayPurchase } from "../src/play";
+import { resetPlayAccessTokenCache, verifyPlayPurchase } from "../src/play";
 
 function makeServiceAccount(): string {
   const pair = generateKeyPairSync("rsa", {
@@ -77,5 +77,286 @@ test("Play subscriptionsv2 accepts matching productId in lineItems", async () =>
     assert.equal(result.tier, "INDIVIDUAL_PRO");
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+interface PlayMockOptions {
+  purchase: Record<string, unknown>;
+  /** Optional per-call Play API response override (index = 0-based Play API call number). */
+  playResponses?: Array<{ status: number; body?: unknown }>;
+  tokens?: string[];
+}
+
+function mockPlay(options: PlayMockOptions): { tokenCalls: number; playAuth: string[]; restore: () => void } {
+  const originalFetch = globalThis.fetch;
+  const tokens = options.tokens ?? ["tok-a"];
+  const state = { tokenCalls: 0, playAuth: [] as string[] };
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes("oauth2.googleapis.com/token")) {
+      const token = tokens[Math.min(state.tokenCalls, tokens.length - 1)]!;
+      state.tokenCalls += 1;
+      return new Response(JSON.stringify({ access_token: token, expires_in: 3600 }), { status: 200 });
+    }
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    state.playAuth.push(headers["Authorization"] ?? "");
+    const override = options.playResponses?.[state.playAuth.length - 1];
+    if (override) {
+      const body = override.body ?? (override.status === 200 ? options.purchase : {});
+      return new Response(JSON.stringify(body), { status: override.status });
+    }
+    return new Response(JSON.stringify(options.purchase), { status: 200 });
+  }) as typeof fetch;
+  return {
+    get tokenCalls() { return state.tokenCalls; },
+    get playAuth() { return state.playAuth; },
+    restore: () => { globalThis.fetch = originalFetch; },
+  };
+}
+
+test("Play subscriptionsv2 maps ACTIVE and IN_GRACE_PERIOD and reads the matching line item expiry", async () => {
+  resetPlayAccessTokenCache();
+  const expiryActive = "2027-03-01T12:00:00.000Z";
+  const mock = mockPlay({
+    purchase: {
+      subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+      lineItems: [
+        { productId: "some_other_sku", expiryTime: "2099-01-01T00:00:00.000Z" },
+        { productId: "safetylog_pro_monthly_99", expiryTime: expiryActive },
+        { productId: "safetylog_pro_monthly_99", expiryTime: "2026-01-01T00:00:00.000Z" },
+        { productId: "safetylog_pro_monthly_99", expiryTime: "not-a-date" },
+      ],
+    },
+  });
+  try {
+    const active = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-active", "safetylog_pro_monthly_99");
+    assert.equal(active.entitled, true);
+    assert.equal(active.tier, "INDIVIDUAL_PRO");
+    assert.equal(active.paymentStatus, "ACTIVE");
+    assert.equal(active.expiresAtMs, Date.parse(expiryActive));
+
+    const graceMock = mockPlay({
+      purchase: {
+        subscriptionState: "SUBSCRIPTION_STATE_IN_GRACE_PERIOD",
+        lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: expiryActive }],
+      },
+    });
+    try {
+      const grace = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-grace", "safetylog_pro_monthly_99");
+      assert.equal(grace.entitled, true);
+      assert.equal(grace.paymentStatus, "GRACE_PERIOD");
+      assert.equal(grace.expiresAtMs, Date.parse(expiryActive));
+    } finally {
+      graceMock.restore();
+    }
+
+    const endedMock = mockPlay({
+      purchase: {
+        subscriptionState: "SUBSCRIPTION_STATE_EXPIRED",
+        lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2020-01-01T00:00:00.000Z" }],
+      },
+    });
+    try {
+      const ended = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-ended", "safetylog_pro_monthly_99");
+      assert.equal(ended.entitled, false);
+      assert.match(ended.reason ?? "", /not active/i);
+    } finally {
+      endedMock.restore();
+    }
+
+    // A line item without a usable expiryTime leaves expiresAtMs undefined rather than NaN.
+    const noExpiryMock = mockPlay({
+      purchase: {
+        subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+        lineItems: [{ productId: "safetylog_pro_monthly_99" }],
+      },
+    });
+    try {
+      const noExpiry = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-no-expiry", "safetylog_pro_monthly_99");
+      assert.equal(noExpiry.entitled, true);
+      assert.equal(noExpiry.expiresAtMs, undefined);
+    } finally {
+      noExpiryMock.restore();
+    }
+  } finally {
+    mock.restore();
+  }
+});
+
+test("Play subscriptionsv2 keeps a CANCELED subscription entitled until the line item expires", async () => {
+  resetPlayAccessTokenCache();
+  const futureExpiry = "2099-01-01T00:00:00.000Z";
+  const mock = mockPlay({
+    purchase: {
+      subscriptionState: "SUBSCRIPTION_STATE_CANCELED",
+      lineItems: [
+        { productId: "some_other_sku", expiryTime: "2099-06-01T00:00:00.000Z" },
+        { productId: "safetylog_pro_monthly_99", expiryTime: futureExpiry },
+      ],
+    },
+  });
+  try {
+    // Auto-renew off but not expired: Play still entitles the user until expiryTime.
+    const canceled = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-canceled", "safetylog_pro_monthly_99");
+    assert.equal(canceled.entitled, true);
+    assert.equal(canceled.tier, "INDIVIDUAL_PRO");
+    assert.equal(canceled.paymentStatus, "ACTIVE");
+    assert.equal(canceled.expiresAtMs, Date.parse(futureExpiry));
+
+    const pastMock = mockPlay({
+      purchase: {
+        subscriptionState: "SUBSCRIPTION_STATE_CANCELED",
+        lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2020-01-01T00:00:00.000Z" }],
+      },
+    });
+    try {
+      const lapsed = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-canceled-lapsed", "safetylog_pro_monthly_99");
+      assert.equal(lapsed.entitled, false);
+      assert.match(lapsed.reason ?? "", /not active/i);
+    } finally {
+      pastMock.restore();
+    }
+
+    // A CANCELED subscription whose line item carries no usable expiry cannot be shown entitled.
+    const noExpiryMock = mockPlay({
+      purchase: {
+        subscriptionState: "SUBSCRIPTION_STATE_CANCELED",
+        lineItems: [{ productId: "safetylog_pro_monthly_99" }],
+      },
+    });
+    try {
+      const noExpiry = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-canceled-no-expiry", "safetylog_pro_monthly_99");
+      assert.equal(noExpiry.entitled, false);
+    } finally {
+      noExpiryMock.restore();
+    }
+
+    // ON_HOLD and PAUSED subscriptions stay non-entitled.
+    for (const state of ["SUBSCRIPTION_STATE_ON_HOLD", "SUBSCRIPTION_STATE_PAUSED"]) {
+      const holdMock = mockPlay({
+        purchase: {
+          subscriptionState: state,
+          lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: futureExpiry }],
+        },
+      });
+      try {
+        const held = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-hold", "safetylog_pro_monthly_99");
+        assert.equal(held.entitled, false, `${state} must not be entitled`);
+      } finally {
+        holdMock.restore();
+      }
+    }
+  } finally {
+    mock.restore();
+  }
+});
+
+test("Play verification rejects an obfuscatedAccountId that does not match the caller", async () => {
+  resetPlayAccessTokenCache();
+  const expected = "a".repeat(64);
+  const mock = mockPlay({
+    purchase: {
+      subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+      lineItems: [{ productId: "safetylog_pro_monthly_99" }],
+      externalAccountIdentifiers: { obfuscatedExternalAccountId: "b".repeat(64) },
+    },
+  });
+  try {
+    const mismatch = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-1", "safetylog_pro_monthly_99", expected);
+    assert.equal(mismatch.entitled, false);
+    assert.equal(mismatch.reason, "Account mismatch");
+    assert.equal(mismatch.accountMismatch, true);
+  } finally {
+    mock.restore();
+  }
+
+  const matchMock = mockPlay({
+    purchase: {
+      subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+      lineItems: [{ productId: "safetylog_pro_monthly_99" }],
+      externalAccountIdentifiers: { obfuscatedExternalAccountId: expected },
+    },
+  });
+  try {
+    const matched = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-2", "safetylog_pro_monthly_99", expected);
+    assert.equal(matched.entitled, true);
+    assert.equal(matched.tier, "INDIVIDUAL_PRO");
+  } finally {
+    matchMock.restore();
+  }
+
+  // Legacy purchases without an account identifier are still accepted.
+  const legacyMock = mockPlay({
+    purchase: {
+      subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+      lineItems: [{ productId: "safetylog_pro_monthly_99" }],
+    },
+  });
+  try {
+    const legacy = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-3", "safetylog_pro_monthly_99", expected);
+    assert.equal(legacy.entitled, true);
+  } finally {
+    legacyMock.restore();
+  }
+
+  // One-time products read the top-level obfuscatedExternalAccountId.
+  const productMock = mockPlay({
+    purchase: { purchaseState: 0, obfuscatedExternalAccountId: "c".repeat(64) },
+  });
+  try {
+    const mismatch = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-4", "safetylog_adfree_299", expected);
+    assert.equal(mismatch.entitled, false);
+    assert.equal(mismatch.reason, "Account mismatch");
+    const unbound = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-4", "safetylog_adfree_299");
+    assert.equal(unbound.entitled, true, "no expected account id skips the check");
+  } finally {
+    productMock.restore();
+  }
+});
+
+test("Play 401 on a cached access token clears it and retries once with a fresh token", async () => {
+  resetPlayAccessTokenCache();
+  const mock = mockPlay({
+    purchase: {
+      subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+      lineItems: [{ productId: "safetylog_pro_monthly_99" }],
+    },
+    playResponses: [
+      { status: 200 },
+      { status: 401 },
+      { status: 200 },
+    ],
+    tokens: ["stale-token", "fresh-token"],
+  });
+  try {
+    const first = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-1", "safetylog_pro_monthly_99");
+    assert.equal(first.entitled, true);
+    assert.equal(mock.tokenCalls, 1);
+
+    const second = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-2", "safetylog_pro_monthly_99");
+    assert.equal(second.entitled, true);
+    assert.equal(mock.tokenCalls, 2, "401 on the cached token triggers one fresh token request");
+    assert.deepEqual(mock.playAuth, ["Bearer stale-token", "Bearer stale-token", "Bearer fresh-token"]);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("Play 401 on a freshly issued token is not retried", async () => {
+  resetPlayAccessTokenCache();
+  const mock = mockPlay({
+    purchase: {},
+    playResponses: [{ status: 401 }, { status: 200 }],
+    tokens: ["fresh-token"],
+  });
+  try {
+    await assert.rejects(
+      () => verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-1", "safetylog_pro_monthly_99"),
+      /Play Developer API request failed \(401\)/
+    );
+    assert.equal(mock.tokenCalls, 1);
+    assert.equal(mock.playAuth.length, 1);
+  } finally {
+    mock.restore();
   }
 });

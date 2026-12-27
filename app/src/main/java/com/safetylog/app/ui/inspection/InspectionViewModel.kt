@@ -4,6 +4,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.safetylog.app.data.BillingRepository
+import com.safetylog.app.data.auth.AuthRepository
+import com.safetylog.app.data.auth.AuthorizationPolicy
+import com.safetylog.app.data.auth.AuthorizationRepository
 import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.SubscriptionTier
 import com.safetylog.app.data.auth.UserRole
@@ -14,19 +17,21 @@ import com.safetylog.app.data.model.InspectionRecord
 import com.safetylog.app.data.reminder.InspectionReminderManager
 import com.safetylog.app.data.sync.TeamSyncEngine
 import com.safetylog.app.domain.EntitlementManager
+import com.safetylog.app.util.ReviewSchedule
+import com.safetylog.app.util.ServerAuthorization
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
-import java.util.Calendar
-import java.util.Locale
 
 @androidx.compose.runtime.Immutable
 data class InspectionUiState(
     val equipment: EquipmentItem? = null,
-    val isPressureOk: Boolean = true,
-    val isHoseIntact: Boolean = true,
-    val isPinSealed: Boolean = true,
-    val isSignagePresent: Boolean = true,
-    val isAccessUnobstructed: Boolean = true,
+    // Checks start unverified: a fresh audit must never be pre-certified as PASSED, so the
+    // inspector has to confirm each check (or use "Pass All") before it counts.
+    val isPressureOk: Boolean = false,
+    val isHoseIntact: Boolean = false,
+    val isPinSealed: Boolean = false,
+    val isSignagePresent: Boolean = false,
+    val isAccessUnobstructed: Boolean = false,
     val notes: String = "",
     val photoUri: String? = null,
     val signaturePath: String? = null,
@@ -49,6 +54,25 @@ data class InspectionUiState(
 
     val isAllChecksPassed: Boolean
         get() = overallStatus == "PASSED"
+
+    /**
+     * Compliance gate evaluated before persisting. Anything short of every check explicitly
+     * passed is a DEFICIENT record, which requires observed remarks; the technician signature
+     * is always mandatory.
+     */
+    fun saveCheck(signaturePath: String?): InspectionSaveCheck = when {
+        !isAllChecksPassed && notes.isBlank() ->
+            InspectionSaveCheck.Blocked("Deficiency detected: observations/remarks are required for audit compliance.")
+        signaturePath.isNullOrBlank() ->
+            InspectionSaveCheck.Blocked("Please capture and confirm technician signature before saving.")
+        else -> InspectionSaveCheck.Ready(signaturePath)
+    }
+}
+
+/** Outcome of [InspectionUiState.saveCheck]: either a blocking message or a confirmed signature. */
+sealed interface InspectionSaveCheck {
+    data class Blocked(val message: String) : InspectionSaveCheck
+    data class Ready(val signaturePath: String) : InspectionSaveCheck
 }
 
 class InspectionViewModel(
@@ -57,6 +81,8 @@ class InspectionViewModel(
     private val inspectionDao: InspectionDao,
     private val entitlementManager: EntitlementManager,
     private val billingRepository: BillingRepository,
+    private val authRepository: AuthRepository,
+    private val authorizationRepository: AuthorizationRepository,
     private val teamSyncEngine: TeamSyncEngine? = null,
     private val reminderManager: InspectionReminderManager? = null
 ) : ViewModel() {
@@ -66,6 +92,19 @@ class InspectionViewModel(
 
     init {
         loadEquipment()
+        // The paywall's role gating reads userRole: the signed snapshot wins when the
+        // server is configured, otherwise the signed-in user's role, defaulting to USER.
+        viewModelScope.launch {
+            combine(authRepository.currentUser, authorizationRepository.snapshot) { user, signed ->
+                AuthorizationPolicy.resolveReadOnlyRole(
+                    serverConfigured = ServerAuthorization.isConfigured,
+                    snapshot = signed,
+                    localRole = user?.role
+                )
+            }.collect { role ->
+                _uiState.update { it.copy(userRole = role) }
+            }
+        }
         viewModelScope.launch {
             billingRepository.isAdFree.collect { adFree ->
                 _uiState.update { it.copy(isAdFree = adFree) }
@@ -156,41 +195,32 @@ class InspectionViewModel(
         _uiState.update { it.copy(errorMessage = null) }
     }
 
-    private fun calculateNextReviewDate(frequency: String): Pair<String, Long> {
-        val cal = Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"))
-        when (frequency) {
-            "Daily" -> cal.add(Calendar.DAY_OF_YEAR, 1)
-            "Weekly" -> cal.add(Calendar.DAY_OF_YEAR, 7)
-            "Bi-Weekly" -> cal.add(Calendar.DAY_OF_YEAR, 14)
-            "Monthly" -> cal.add(Calendar.DAY_OF_YEAR, 30)
-            "Quarterly" -> cal.add(Calendar.DAY_OF_YEAR, 90)
-            "Semi-Annually" -> cal.add(Calendar.DAY_OF_YEAR, 180)
-            "Annually" -> cal.add(Calendar.DAY_OF_YEAR, 365)
-            else -> cal.add(Calendar.DAY_OF_YEAR, 30)
-        }
-        val sdf = java.text.SimpleDateFormat("MMM dd, yyyy", java.util.Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
-        val dateStr = sdf.format(cal.time)
-        return Pair(dateStr, cal.timeInMillis)
-    }
+    private fun calculateNextReviewDate(frequency: String): Pair<String, Long> =
+        ReviewSchedule.nextReview(frequency)
 
     fun saveInspection(forcedSignaturePath: String? = null) {
         val currentState = _uiState.value
         val sigPath = forcedSignaturePath ?: currentState.signaturePath
 
-        if (!currentState.isAllChecksPassed && currentState.notes.isBlank()) {
-            _uiState.update { it.copy(errorMessage = "Deficiency detected: observations/remarks are required for audit compliance.") }
-            return
-        }
-
-        if (sigPath.isNullOrBlank()) {
-            _uiState.update { it.copy(errorMessage = "Please capture and confirm technician signature before saving.") }
-            return
+        val signaturePath = when (val check = currentState.saveCheck(sigPath)) {
+            is InspectionSaveCheck.Blocked -> {
+                _uiState.update { it.copy(errorMessage = check.message) }
+                return
+            }
+            is InspectionSaveCheck.Ready -> check.signaturePath
         }
 
         viewModelScope.launch {
             try {
                 _uiState.update { it.copy(isSaving = true) }
-                val isPro = billingRepository.isProUser.value
+                // The unexpired signed snapshot is authoritative when a server is configured;
+                // local billing state is only a fallback.
+                val snapshot = authorizationRepository.snapshot.value
+                val isPro = AuthorizationPolicy.isProEntitlement(
+                    serverConfigured = ServerAuthorization.isConfigured,
+                    snapshot = snapshot,
+                    localIsPro = billingRepository.isProUser.value
+                )
 
                 val currentEq = currentState.equipment
                 val protocol = if (!currentEq?.assignedChecklist.isNullOrBlank()) {
@@ -210,7 +240,7 @@ class InspectionViewModel(
                     overallStatus = currentState.overallStatus,
                     notes = currentState.notes.takeIf { it.isNotBlank() },
                     photoUri = currentState.photoUri,
-                    signaturePath = sigPath,
+                    signaturePath = signaturePath,
                     checklistName = protocol.categoryName,
                     checklistSummary = if (currentState.isAllChecksPassed) {
                         "${listOf(currentState.isPressureOk, currentState.isHoseIntact, currentState.isPinSealed, currentState.isSignagePresent, currentState.isAccessUnobstructed).count { it }}/5 ${protocol.categoryName} checks verified passed"
@@ -238,7 +268,12 @@ class InspectionViewModel(
                 }
 
                 // Enterprise Zero-Cost Dispatch: Trigger corporate webhook and cloud drive backup if active and enabled
-                if (billingRepository.canShareBetweenAccounts.value) {
+                val canDispatch = AuthorizationPolicy.allowsSharingEntitlement(
+                    serverConfigured = ServerAuthorization.isConfigured,
+                    snapshot = snapshot,
+                    localAllowsSharing = billingRepository.canShareBetweenAccounts.value
+                )
+                if (canDispatch) {
                     val companyConfig = billingRepository.companyOAuthConfig.value
                     if (companyConfig.webhookAutoDispatch && companyConfig.webhookUrl.isNotBlank()) {
                         try {
@@ -289,6 +324,13 @@ class InspectionViewModel(
     }
 
     fun launchBillingFlow(activity: android.app.Activity, tier: com.safetylog.app.data.auth.SubscriptionTier = com.safetylog.app.data.auth.SubscriptionTier.INDIVIDUAL_PRO, seats: Int = 1) {
+        if (!launchesPlayBillingFlow(tier)) {
+            // Standard Free is a downgrade/close path, not a Play checkout: apply it locally
+            // and close the paywall without asking Play or reporting "Billing is unavailable".
+            billingRepository.setTier(SubscriptionTier.FREE)
+            _uiState.update { it.copy(showPaywall = false) }
+            return
+        }
         val success = billingRepository.launchBillingFlow(activity, tier, seats)
         if (success) {
             _uiState.update { it.copy(showPaywall = false) }
@@ -321,6 +363,8 @@ class InspectionViewModel(
         private val inspectionDao: InspectionDao,
         private val entitlementManager: EntitlementManager,
         private val billingRepository: BillingRepository,
+        private val authRepository: AuthRepository,
+        private val authorizationRepository: AuthorizationRepository,
         private val teamSyncEngine: TeamSyncEngine? = null,
         private val reminderManager: InspectionReminderManager? = null
     ) : ViewModelProvider.Factory {
@@ -332,9 +376,17 @@ class InspectionViewModel(
                 inspectionDao = inspectionDao,
                 entitlementManager = entitlementManager,
                 billingRepository = billingRepository,
+                authRepository = authRepository,
+                authorizationRepository = authorizationRepository,
                 teamSyncEngine = teamSyncEngine,
                 reminderManager = reminderManager
             ) as T
         }
+    }
+
+    companion object {
+        /** Standard Free has no Play product to buy; it is only a downgrade/close path. */
+        internal fun launchesPlayBillingFlow(tier: SubscriptionTier): Boolean =
+            tier != SubscriptionTier.FREE
     }
 }

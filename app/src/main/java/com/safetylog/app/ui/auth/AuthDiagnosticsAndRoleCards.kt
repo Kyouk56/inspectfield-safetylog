@@ -75,7 +75,7 @@ internal fun KeystoreDiagnosticsCard(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = uiState.keystoreDiagnostics?.securityLevel ?: "Hardware TEE / MasterKey Enclave",
+                            text = uiState.keystoreDiagnostics?.securityLevel ?: "Android Keystore",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -110,10 +110,10 @@ internal fun KeystoreDiagnosticsCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                SecurityMetricItem(label = "Cipher Engine", value = "AES-256-GCM", subValue = "Hardware Authenticated", modifier = Modifier.weight(1f))
+                SecurityMetricItem(label = "Cipher Engine", value = "AES-256-GCM", subValue = "Keystore Authenticated", modifier = Modifier.weight(1f))
                 SecurityMetricItem(
                     label = "Key Protection",
-                    value = uiState.keystoreDiagnostics?.securityLevel?.split(" ")?.firstOrNull() ?: "TEE / Hardware",
+                    value = uiState.keystoreDiagnostics?.securityLevel?.split(" ")?.firstOrNull() ?: "Keystore",
                     subValue = "Non-Exportable",
                     modifier = Modifier.weight(1f)
                 )
@@ -137,7 +137,7 @@ internal fun KeystoreDiagnosticsCard(
                                 Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = StatusPassed, modifier = Modifier.size(14.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = if (diag.isFunctional) "Hardware Self-Test: PASSED (100% Match)" else "Self-Test Alert",
+                                    text = if (diag.isFunctional) "Keystore Self-Test: PASSED" else "Self-Test Alert",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = if (diag.isFunctional) StatusPassed else StatusDeficient
@@ -172,7 +172,7 @@ internal fun KeystoreDiagnosticsCard(
                 if (uiState.isRunningDiagnostics) {
                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.primary)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Verifying Hardware Cryptography...", fontSize = 11.sp)
+                    Text("Verifying Keystore Encryption...", fontSize = 11.sp)
                 } else {
                     Icon(Icons.Default.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(8.dp))
@@ -243,7 +243,7 @@ internal fun GoogleOAuthClientIdDialog(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     text = if (TestControls.isEnabled)
-                        "To enable official Google Sign-In with real Google accounts on your device, create an OAuth 2.0 Web Client ID in Google Cloud Console and paste it below."
+                        "To enable Google Sign-In with real Google accounts on your device, create an OAuth 2.0 Web Client ID in Google Cloud Console and paste it below."
                     else
                         "Enter the Google OAuth Web Client ID provided by your administrator to enable Google Sign-In.",
                     style = MaterialTheme.typography.bodySmall,

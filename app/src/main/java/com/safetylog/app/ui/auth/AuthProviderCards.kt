@@ -109,7 +109,12 @@ internal fun ActiveSessionCard(
             // Session details
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 SessionDetailRow(Icons.Default.AccessTime, "Last Authentication", dateFormat.format(Date(user.lastLoginEpochMs.takeIf { it > 0 } ?: System.currentTimeMillis())))
-                SessionDetailRow(Icons.Default.HourglassTop, "Session Security Expiry", dateFormat.format(Date(user.tokenExpiryEpochMs)))
+                val expiryLabel = if (user.tokenExpiryEpochMs > 0L) {
+                    dateFormat.format(Date(user.tokenExpiryEpochMs))
+                } else {
+                    "No scheduled expiry"
+                }
+                SessionDetailRow(Icons.Default.HourglassTop, "Session Security Expiry", expiryLabel)
                 // Never display raw ID-token material: it is a bearer credential and is
                 // trivially capturable via screenshot/screen recording.
                 SessionDetailRow(Icons.Default.Fingerprint, "Encrypted Token Status", "Vault Token Active (AES-256)")
@@ -208,7 +213,7 @@ internal fun SignInHeroCard(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Authenticate with your Google, Microsoft, or corporate SSO account to verify your inspection audit logs with cryptographic non-repudiation.",
+                    text = "Authenticate with your Google account (or corporate SSO) to link your inspection audit logs to your verified identity.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -231,13 +236,13 @@ internal fun SignInHeroCard(
                         modifier = Modifier
                             .size(8.dp)
                             .clip(CircleShape)
-                            .background(if (uiState.isSandboxMode) SafetyOrange else if (!serverClientId.isNullOrBlank()) Color(0xFF10B981) else SafetyOrange)
+                            .background(if (TestControls.isEnabled && uiState.isSandboxMode) SafetyOrange else if (!serverClientId.isNullOrBlank()) Color(0xFF10B981) else SafetyOrange)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (uiState.isSandboxMode) "Offline Sandbox Active" else if (!serverClientId.isNullOrBlank()) "Live Google OAuth Ready" else "Google Sign-In not configured",
+                        text = if (TestControls.isEnabled && uiState.isSandboxMode) "Offline Sandbox Active" else if (!serverClientId.isNullOrBlank()) "Live Google OAuth Ready" else "Google Sign-In not configured",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (uiState.isSandboxMode) SafetyOrange else if (!serverClientId.isNullOrBlank()) Color(0xFF059669) else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (TestControls.isEnabled && uiState.isSandboxMode) SafetyOrange else if (!serverClientId.isNullOrBlank()) Color(0xFF059669) else MaterialTheme.colorScheme.onSurfaceVariant,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -306,7 +311,7 @@ internal fun SignInHeroCard(
                             value = emailInputAddress,
                             onValueChange = onEmailAddressChange,
                             label = { Text("Work Email Address") },
-                            placeholder = { Text("e.g. jdesrosiers88@gmail.com") },
+                            placeholder = { Text("e.g. inspector@company.com") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp)
@@ -330,7 +335,7 @@ internal fun SignInHeroCard(
                         Button(
                             onClick = {
                                 viewModel.signInWithEmail(
-                                    name = emailInputName.ifBlank { "Certified Safety Inspector" },
+                                    name = emailInputName.ifBlank { "Safety Inspector" },
                                     email = emailInputAddress.ifBlank { "inspector@safetylog.app" },
                                     password = emailInputPassword
                                 )
@@ -361,11 +366,14 @@ internal fun SignInHeroCard(
                 }
             }
 
-            // Secondary Action: Sign in with Microsoft
-            MicrosoftSignInButton(
-                isLoading = uiState.isLoading,
-                onClick = { viewModel.signInWithMicrosoft() }
-            )
+            // Secondary Action: Sign in with Microsoft (test builds only; the
+            // Microsoft flow always errors outside opt-in test controls).
+            if (TestControls.isEnabled) {
+                MicrosoftSignInButton(
+                    isLoading = uiState.isLoading,
+                    onClick = { viewModel.signInWithMicrosoft() }
+                )
+            }
 
             // Tertiary Action: Corporate SAML/OIDC SSO (Gated to Enterprise Plan)
             CorporateSsoSection(
@@ -464,6 +472,38 @@ internal fun CorporateSsoSection(
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White
+                    )
+                }
+            }
+        }
+    } else if (!TestControls.isEnabled) {
+        // Enterprise SSO sign-in is set up by the organization's identity administrator;
+        // the local SSO form/buttons below always fail outside opt-in test builds.
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        ) {
+            Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.CorporateFare,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column {
+                    Text(
+                        text = "Corporate Single Sign-On",
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Enterprise single sign-on is managed by your organization's identity administrator. Contact your Account Admin to configure SAML/OIDC.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }

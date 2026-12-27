@@ -69,8 +69,9 @@ data class AuthorizationSnapshot(
                     tier = SubscriptionTier.valueOf(payload.getString("tier")),
                     effectiveTier = runCatching { SubscriptionTier.valueOf(payload.getString("effectiveTier")) }
                         .getOrDefault(SubscriptionTier.FREE),
+                    // Missing/unparsable payment status fails closed (CANCELLED), never ACTIVE.
                     paymentStatus = runCatching { PaymentStatus.valueOf(payload.getString("paymentStatus")) }
-                        .getOrDefault(PaymentStatus.ACTIVE),
+                        .getOrDefault(PaymentStatus.CANCELLED),
                     seats = payload.optInt("seats", 1).coerceAtLeast(1),
                     team = team,
                     expiresAtEpochSeconds = payload.getLong("exp")

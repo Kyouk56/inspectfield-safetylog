@@ -8,6 +8,9 @@ import { UserRole, USER_ROLES } from "./types";
 
 const PBKDF2_ITERATIONS = 100_000;
 const SALT_BYTES = 16;
+// Fixed public dummy salt/hash so an unknown email still costs one PBKDF2 derivation (no enumeration).
+const DUMMY_SALT_B64 = "c2FmZXR5bG9nLWR1bW15LXNhbHQ"; // "safetylog-dummy-salt"
+const DUMMY_HASH_B64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; // 32 zero bytes
 
 export interface CredentialRecord {
   salt: string;
@@ -43,17 +46,34 @@ export async function getCredential(kv: KVNamespace, email: string): Promise<Cre
   }
 }
 
+function constantTimeEquals(a: string, b: string): boolean {
+  const left = base64UrlToBytes(a);
+  const right = base64UrlToBytes(b);
+  if (left.length !== right.length) return false;
+  let diff = 0;
+  for (let i = 0; i < left.length; i++) diff |= left[i]! ^ right[i]!;
+  return diff === 0;
+}
+
 export async function verifyPassword(record: CredentialRecord, password: string): Promise<boolean> {
   try {
     const expected = await deriveHash(password, base64UrlToBytes(record.salt));
-    const a = base64UrlToBytes(expected);
-    const b = base64UrlToBytes(record.hash);
-    if (a.length !== b.length) return false;
-    let diff = 0;
-    for (let i = 0; i < a.length; i++) diff |= a[i]! ^ b[i]!;
-    return diff === 0;
+    return constantTimeEquals(expected, record.hash);
   } catch {
     return false;
+  }
+}
+
+/**
+ * Burn the same PBKDF2 work as a real password check when no credential exists,
+ * so sign-in timing/work cannot reveal whether an email is registered.
+ */
+export async function burnPasswordVerification(password: string): Promise<void> {
+  try {
+    const expected = await deriveHash(password, base64UrlToBytes(DUMMY_SALT_B64));
+    void constantTimeEquals(expected, DUMMY_HASH_B64); // result is intentionally discarded
+  } catch {
+    // The dummy comparison can never succeed; a derivation failure must not surface as a 500.
   }
 }
 

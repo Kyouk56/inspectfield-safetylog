@@ -35,10 +35,17 @@ import com.safetylog.app.ui.theme.*
 import java.io.File
 import java.io.FileOutputStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.*
+
+private fun formatAuditTimestamp(nowMillis: Long = System.currentTimeMillis()): String {
+    val d = SimpleDateFormat("EEEE, MMMM dd, yyyy", Locale.US).format(Date(nowMillis))
+    val t = SimpleDateFormat("hh:mm a", Locale.US).format(Date(nowMillis))
+    return "$d • $t"
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -99,10 +106,12 @@ fun InspectionFormScreen(
         }
     }
 
-    val currentDateTimeStr = remember {
-        val d = SimpleDateFormat("EEEE, MMMM dd, yyyy", Locale.US).format(Date())
-        val t = SimpleDateFormat("hh:mm a", Locale.US).format(Date())
-        "$d • $t"
+    // Refresh every 30s so a form left open does not show a stale audit time.
+    val currentDateTimeStr by produceState(initialValue = formatAuditTimestamp()) {
+        while (true) {
+            delay(30_000)
+            value = formatAuditTimestamp()
+        }
     }
 
     val checklist = remember(uiState.equipment) {
@@ -398,7 +407,8 @@ fun InspectionFormScreen(
 
             // Embedded Signature Pad
             SignaturePad(
-                onSignatureCaptured = viewModel::onSignatureCaptured
+                onSignatureCaptured = viewModel::onSignatureCaptured,
+                existingSignaturePath = uiState.signaturePath
             )
 
             // Save Inspection Button with Date Stamped Callout

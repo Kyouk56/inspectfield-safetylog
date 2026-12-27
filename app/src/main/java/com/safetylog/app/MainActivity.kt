@@ -207,7 +207,8 @@ fun SafetyLogNavGraph(
                 factory = EquipmentFormViewModel.Factory(
                     equipmentId = null,
                     equipmentDao = app.database.equipmentDao(),
-                    reminderManager = app.reminderManager
+                    reminderManager = app.reminderManager,
+                    canMutate = { sharedDashboardViewModel.canMutateNow() }
                 )
             )
             EquipmentFormScreen(
@@ -228,7 +229,8 @@ fun SafetyLogNavGraph(
                 factory = EquipmentFormViewModel.Factory(
                     equipmentId = id,
                     equipmentDao = app.database.equipmentDao(),
-                    reminderManager = app.reminderManager
+                    reminderManager = app.reminderManager,
+                    canMutate = { sharedDashboardViewModel.canMutateNow() }
                 )
             )
             EquipmentFormScreen(
@@ -252,6 +254,8 @@ fun SafetyLogNavGraph(
                     inspectionDao = app.database.inspectionDao(),
                     entitlementManager = app.entitlementManager,
                     billingRepository = app.billingRepository,
+                    authRepository = app.authRepository,
+                    authorizationRepository = app.authorizationRepository,
                     teamSyncEngine = app.teamSyncEngine,
                     reminderManager = app.reminderManager
                 )

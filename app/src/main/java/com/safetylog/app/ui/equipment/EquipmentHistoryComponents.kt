@@ -54,10 +54,10 @@ internal fun shareInspectionPdf(context: Context, file: File, tagId: String?) {
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "application/pdf"
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "Certified Life-Safety Audit Log - $tagId")
+            putExtra(Intent.EXTRA_SUBJECT, "Inspection Report - $tagId")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(intent, "Sync / Send Log to Google Drive"))
+        context.startActivity(Intent.createChooser(intent, "Share or Save Inspection Report"))
     } catch (e: Exception) {
         Toast.makeText(context, "Unable to share: ${e.message}", Toast.LENGTH_SHORT).show()
     }
@@ -453,7 +453,7 @@ internal fun AuditLogHistoryCard(
                             fontSize = 9.sp
                         )
                         Text(
-                            text = "Cryptographically archived",
+                            text = "Recorded signature",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontSize = 10.sp

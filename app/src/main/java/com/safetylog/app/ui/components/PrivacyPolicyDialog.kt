@@ -108,33 +108,27 @@ fun PrivacyPolicyDialog(
                     )
 
                     PrivacySectionCard(
-                        icon = Icons.Default.CameraAlt,
-                        title = "2. Camera Access (Inspection Photos Only)",
-                        description = "The Camera permission is used solely when you choose to photograph an equipment asset or defect. Photos remain stored locally or in app-designated storage and are never uploaded to advertising networks."
-                    )
-
-                    PrivacySectionCard(
                         icon = Icons.Default.Alarm,
-                        title = "3. Notifications & Compliance Alarms",
-                        description = "Notification and Exact Alarm permissions are used strictly to alert you when periodic safety inspections (NFPA 10 30-day, NFPA 25 quarterly, OSHA 1910.151) are due. The app never sends marketing or promotional push notifications."
+                        title = "2. Notifications, Photos & Compliance Alarms",
+                        description = "Notification and Exact Alarm permissions are used strictly to alert you when periodic safety inspections (NFPA 10 30-day, NFPA 25 quarterly, OSHA 1910.151) are due. Photos are attached through the system file picker and stay on this device; the app does not request camera permission. The app never sends marketing or promotional push notifications."
                     )
 
                     PrivacySectionCard(
                         icon = Icons.Default.Key,
-                        title = "4. Hardware Keystore Encryption",
-                        description = "Session tokens, cryptographic hashes, and diagnostics are encrypted using AES-256-GCM cipher keys backed by hardware Android Keystore (StrongBox HSM / TEE) memory."
+                        title = "3. Android Keystore Encryption",
+                        description = "Session tokens, cryptographic hashes, and diagnostics are encrypted using AES-256-GCM keys held in the Android Keystore. On devices with a hardware keystore (TEE or StrongBox) the keys stay in hardware; on devices without one, including many emulators, the Android Keystore software implementation protects them."
                     )
 
                     PrivacySectionCard(
                         icon = Icons.Default.AdUnits,
-                        title = "5. Advertising (AdMob on Free Tier Only)",
-                        description = "The free tier displays standard banner ads served by Google AdMob, which may collect standard device identifiers. Upgrading to Ad-Free ($2.99), Pro ($0.99/mo), or Enterprise ($0.50/seat/mo) completely disables all advertising SDK requests."
+                        title = "4. Advertising (AdMob on Free Tier Only)",
+                        description = "The free tier displays standard banner ads served by Google AdMob, which may collect standard device identifiers. On paid tiers (Ad-Free, Individual Pro, Enterprise) the app does not show banner ads, does not initialize the Google Mobile Ads SDK and does not request ad placements. Third-party ad mediation adapter libraries are packaged in the app but are not used to request ads on paid tiers."
                     )
 
                     PrivacySectionCard(
                         icon = Icons.Default.PictureAsPdf,
-                        title = "6. Data Portability & Rights",
-                        description = "You can export all records into certified US Letter PDF format anytime. Decommissioning assets permanently erases their records from your local storage."
+                        title = "5. Data Portability & Rights",
+                        description = "You can export your records into standard US Letter PDF format anytime. Decommissioning an asset permanently deletes that asset and all of its inspection records and signatures from your local storage."
                     )
                 }
 

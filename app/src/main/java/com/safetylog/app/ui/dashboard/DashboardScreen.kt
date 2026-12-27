@@ -576,7 +576,7 @@ fun DashboardScreen(
             onDismissRequest = { showPaywall = false },
             currentTier = uiState.subscriptionTier,
             paymentStatus = uiState.paymentStatus,
-            userRole = uiState.userRole,
+            userRole = uiState.authoritativeRole,
             initialEnterpriseSeats = uiState.enterpriseSeats,
             onSelectTier = { tier, seats ->
                 viewModel.setSubscriptionTier(tier, seats)

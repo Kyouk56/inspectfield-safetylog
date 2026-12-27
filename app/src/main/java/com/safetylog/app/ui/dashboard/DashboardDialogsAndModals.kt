@@ -212,7 +212,7 @@ internal fun AssetActionBottomSheet(
             // Option: View Inspection Logs (Available to all roles including Viewer)
             AssetOperationCard(
                 title = "View Inspection Logs & Export",
-                subtitle = "Export or sync certified PDF audit logs to Google Drive",
+                subtitle = "Export or share PDF audit logs",
                 icon = Icons.Default.History,
                 iconTint = MaterialTheme.colorScheme.primary,
                 onClick = onViewLogs
@@ -242,7 +242,7 @@ internal fun AssetActionBottomSheet(
             if (userRole.canDeleteAssets) {
                 AssetOperationCard(
                     title = "Decommission Asset",
-                    subtitle = "Permanently remove from active facility registry",
+                    subtitle = "Permanently delete from registry with its inspection logs",
                     icon = Icons.Default.Delete,
                     iconTint = StatusDeficient,
                     iconContainerColor = StatusDeficientContainer,
@@ -332,7 +332,7 @@ internal fun DecommissionEquipmentDialog(
         },
         title = { Text("Decommission Equipment") },
         text = {
-            Text("Are you sure you want to permanently remove ${equipment.tagId} (${equipment.equipmentType}) from the compliance registry? All associated inspection records will remain in historical audit logs.")
+            Text("Are you sure you want to permanently delete ${equipment.tagId} (${equipment.equipmentType})? The asset and all of its inspection records and signatures will be permanently deleted. This cannot be undone.")
         },
         confirmButton = {
             Button(
@@ -376,7 +376,7 @@ internal fun NetworkStatusDialog(
                 text = if (isOnline)
                     "Device is securely connected to the internet. Real-time REST endpoints, webhooks, and Google Cloud Identity verification are operational."
                 else
-                    "Device is running in disconnected air-gapped mode. All inspection audits and hardware AES-256 vault writes remain strictly local.",
+                    "Device is running in disconnected offline mode. All inspection audits and encrypted local vault writes remain strictly local.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

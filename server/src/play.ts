@@ -7,6 +7,7 @@ import { SubscriptionTier } from "./types";
 const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 const PLAY_API = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications";
 const PUBLISHER_SCOPE = "https://www.googleapis.com/auth/androidpublisher";
+const USER_AGENT = "safetylog-auth-worker/1.0";
 
 // Keep in sync with BillingRepository.SKU_* constants.
 const SUBSCRIPTION_SKUS: Record<string, SubscriptionTier> = {
@@ -17,6 +18,8 @@ const PRODUCT_SKUS: Record<string, SubscriptionTier> = {
   safetylog_adfree_299: "AD_FREE",
 };
 
+export type PlayPaymentStatus = "ACTIVE" | "GRACE_PERIOD";
+
 interface ServiceAccount {
   client_email: string;
   private_key: string;
@@ -26,16 +29,29 @@ export interface PurchaseVerification {
   entitled: boolean;
   tier: SubscriptionTier | null;
   reason?: string;
+  /** Mapped Play subscription state ("ACTIVE" or "GRACE_PERIOD"); unset for one-time products. */
+  paymentStatus?: PlayPaymentStatus;
+  /** Epoch ms from the matching line item's expiryTime; unset when Play did not supply a valid one. */
+  expiresAtMs?: number;
+  accountMismatch?: boolean;
 }
 
 let cachedAccessToken: { email: string; token: string; expiresAt: number } | null = null;
 
-async function serviceAccountAccessToken(sa: ServiceAccount): Promise<string> {
+/** Test hook: drop the cached service-account access token. */
+export function resetPlayAccessTokenCache(): void {
+  cachedAccessToken = null;
+}
+
+async function serviceAccountAccessToken(sa: ServiceAccount): Promise<{ token: string; cached: boolean }> {
   if (!sa || typeof sa.client_email !== "string" || !sa.client_email.trim() ||
       typeof sa.private_key !== "string" || !sa.private_key.trim()) {
     throw new Error("Invalid service account configuration");
   }
-  if (cachedAccessToken && cachedAccessToken.email === sa.client_email.trim().toLowerCase() && cachedAccessToken.expiresAt > Date.now() + 60_000) return cachedAccessToken.token;
+  const email = sa.client_email.trim().toLowerCase();
+  if (cachedAccessToken && cachedAccessToken.email === email && cachedAccessToken.expiresAt > Date.now() + 60_000) {
+    return { token: cachedAccessToken.token, cached: true };
+  }
 
   const key = await crypto.subtle.importKey(
     "pkcs8",
@@ -69,18 +85,67 @@ async function serviceAccountAccessToken(sa: ServiceAccount): Promise<string> {
   if (!data.access_token) throw new Error("Google OAuth response contained no access token");
 
   cachedAccessToken = {
-    email: sa.client_email.trim().toLowerCase(),
+    email,
     token: data.access_token,
     expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
   };
-  return cachedAccessToken.token;
+  return { token: cachedAccessToken.token, cached: false };
+}
+
+async function playGet(url: string, sa: ServiceAccount): Promise<Response> {
+  const first = await serviceAccountAccessToken(sa);
+  let response = await fetch(url, {
+    headers: { Authorization: `Bearer ${first.token}`, "User-Agent": USER_AGENT },
+  });
+  if (response.status === 401 && first.cached) {
+    // A cached token can be revoked before its local expiry; drop it and retry once.
+    cachedAccessToken = null;
+    const refreshed = await serviceAccountAccessToken(sa);
+    response = await fetch(url, {
+      headers: { Authorization: `Bearer ${refreshed.token}`, "User-Agent": USER_AGENT },
+    });
+  }
+  return response;
+}
+
+/**
+ * Maps a Play subscriptionsv2 state to our payment status. CANCELED only means auto-renew is off:
+ * Play keeps the subscription entitled until the matching line item's expiryTime.
+ */
+function playPaymentStatus(
+  subscriptionState: string | undefined,
+  expiresAtMs: number | undefined
+): PlayPaymentStatus | undefined {
+  if (subscriptionState === "SUBSCRIPTION_STATE_ACTIVE") return "ACTIVE";
+  if (subscriptionState === "SUBSCRIPTION_STATE_IN_GRACE_PERIOD") return "GRACE_PERIOD";
+  if (subscriptionState === "SUBSCRIPTION_STATE_CANCELED" && expiresAtMs !== undefined && expiresAtMs > Date.now()) {
+    return "ACTIVE";
+  }
+  return undefined;
+}
+
+function accountIdMismatch(actual: unknown, expectedAccountId: string | undefined): boolean {
+  if (typeof actual !== "string" || actual.trim().length === 0) return false; // legacy purchases carry no id
+  if (!expectedAccountId) return false;
+  return actual.trim().toLowerCase() !== expectedAccountId.trim().toLowerCase();
+}
+
+function latestExpiryMs(lineItems: Array<{ expiryTime?: string }>): number | undefined {
+  let latest: number | undefined;
+  for (const item of lineItems) {
+    const parsed = typeof item.expiryTime === "string" ? Date.parse(item.expiryTime) : NaN;
+    if (!Number.isFinite(parsed) || parsed <= 0) continue;
+    if (latest === undefined || parsed > latest) latest = parsed;
+  }
+  return latest;
 }
 
 export async function verifyPlayPurchase(
   serviceAccountJson: string | undefined,
   androidPackage: string,
   purchaseToken: string,
-  productId: string
+  productId: string,
+  expectedAccountId?: string
 ): Promise<PurchaseVerification> {
   if (!serviceAccountJson) return { entitled: false, tier: null, reason: "Play verification is not configured" };
 
@@ -100,36 +165,44 @@ export async function verifyPlayPurchase(
     return { entitled: false, tier: null, reason: "Invalid service account configuration" };
   }
 
-  const token = await serviceAccountAccessToken(sa);
   const encodedToken = encodeURIComponent(purchaseToken);
   const url = subscriptionTier
     ? `${PLAY_API}/${androidPackage}/purchases/subscriptionsv2/tokens/${encodedToken}`
     : `${PLAY_API}/${androidPackage}/purchases/products/${encodeURIComponent(productId)}/tokens/${encodedToken}`;
 
-  const response = await fetch(url, {
-    headers: { Authorization: `Bearer ${token}`, "User-Agent": "safetylog-auth-worker/1.0" },
-  });
+  const response = await playGet(url, sa);
   if (response.status === 404) return { entitled: false, tier: null, reason: "Purchase not found" };
   if (!response.ok) throw new Error(`Play Developer API request failed (${response.status})`);
 
   const purchase = (await response.json()) as {
     subscriptionState?: string;
     purchaseState?: number;
-    lineItems?: Array<{ productId?: string }>;
+    lineItems?: Array<{ productId?: string; expiryTime?: string }>;
+    externalAccountIdentifiers?: { obfuscatedExternalAccountId?: string };
+    obfuscatedExternalAccountId?: string;
   };
   if (subscriptionTier) {
     const lineItems = Array.isArray(purchase.lineItems) ? purchase.lineItems : [];
-    const hasExpectedProduct = lineItems.some((item) => item?.productId === productId);
-    if (!hasExpectedProduct) {
+    const matching = lineItems.filter((item) => item?.productId === productId);
+    if (matching.length === 0) {
       return { entitled: false, tier: null, reason: "Subscription product mismatch" };
     }
-    const active = purchase.subscriptionState === "SUBSCRIPTION_STATE_ACTIVE" ||
-      purchase.subscriptionState === "SUBSCRIPTION_STATE_IN_GRACE_PERIOD";
-    return active
-      ? { entitled: true, tier: subscriptionTier }
-      : { entitled: false, tier: null, reason: "Subscription is not active" };
+    if (accountIdMismatch(purchase.externalAccountIdentifiers?.obfuscatedExternalAccountId, expectedAccountId)) {
+      return { entitled: false, tier: null, reason: "Account mismatch", accountMismatch: true };
+    }
+    const expiresAtMs = latestExpiryMs(matching);
+    const paymentStatus = playPaymentStatus(purchase.subscriptionState, expiresAtMs);
+    if (!paymentStatus) return { entitled: false, tier: null, reason: "Subscription is not active" };
+    return {
+      entitled: true,
+      tier: subscriptionTier,
+      paymentStatus,
+      expiresAtMs,
+    };
   }
-  return purchase.purchaseState === 0
-    ? { entitled: true, tier: productTier ?? null }
-    : { entitled: false, tier: null, reason: "Product was not purchased" };
+  if (purchase.purchaseState !== 0) return { entitled: false, tier: null, reason: "Product was not purchased" };
+  if (accountIdMismatch(purchase.obfuscatedExternalAccountId, expectedAccountId)) {
+    return { entitled: false, tier: null, reason: "Account mismatch", accountMismatch: true };
+  }
+  return { entitled: true, tier: productTier ?? null, paymentStatus: "ACTIVE" };
 }

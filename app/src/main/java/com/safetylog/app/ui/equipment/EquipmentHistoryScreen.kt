@@ -41,8 +41,10 @@ import com.safetylog.app.data.dao.ProfileDao
 import com.safetylog.app.data.model.EquipmentItem
 import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.SafetyBannerAd
+import com.safetylog.app.ui.components.rememberAuthoritativeRole
 import com.safetylog.app.ui.theme.*
 import com.safetylog.app.util.InspectionPdfGenerator
+import com.safetylog.app.util.TestControls
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -78,7 +80,7 @@ fun EquipmentHistoryScreen(
     val enterpriseSeats by billingRepository.enterpriseSeats.collectAsStateWithLifecycle()
     val paymentStatus by billingRepository.paymentStatus.collectAsStateWithLifecycle()
     val currentUser by authRepository.currentUser.collectAsStateWithLifecycle()
-    val userRole = currentUser?.role ?: UserRole.USER
+    val userRole = rememberAuthoritativeRole(currentUser?.role)
     var showPaywall by remember { mutableStateOf(false) }
 
     var isGeneratingPdf by remember { mutableStateOf(false) }
@@ -305,7 +307,7 @@ fun EquipmentHistoryScreen(
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
-                                        text = "Produce certified signed logs • Save or sync to Google Drive anytime",
+                                        text = "Generate signed PDF logs • Save or sync to Google Drive anytime",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -498,9 +500,13 @@ fun EquipmentHistoryScreen(
             paymentStatus = paymentStatus,
             initialEnterpriseSeats = enterpriseSeats,
             onSelectTier = { tier, seats ->
-                billingRepository.setTier(tier)
-                if (tier == SubscriptionTier.ENTERPRISE) {
-                    billingRepository.setEnterpriseSeats(seats)
+                // Direct tier grants are test-build simulations only; release purchases go
+                // through Play Billing (onLaunchBilling) and server verification.
+                if (TestControls.isEnabled) {
+                    billingRepository.setTier(tier)
+                    if (tier == SubscriptionTier.ENTERPRISE) {
+                        billingRepository.setEnterpriseSeats(seats)
+                    }
                 }
                 showPaywall = false
             },
@@ -509,16 +515,16 @@ fun EquipmentHistoryScreen(
                 showPaywall = false
             },
             onCancelSubscription = {
-                billingRepository.cancelSubscription()
+                if (TestControls.isEnabled) billingRepository.cancelSubscription()
             },
             onReactivateSubscription = {
                 billingRepository.reactivateSubscription()
             },
             onSimulatePaymentFailed = {
-                billingRepository.markPaymentFailed()
+                if (TestControls.isEnabled) billingRepository.markPaymentFailed()
             },
             onSimulatePaymentSuccess = {
-                billingRepository.reactivateSubscription()
+                if (TestControls.isEnabled) billingRepository.reactivateSubscription()
             }
         )
     }

@@ -678,7 +678,7 @@ internal fun SettingsCrashLogVaultCard(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Local hardware-encrypted crash logs",
+                            text = "Local Keystore-encrypted crash logs",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
@@ -759,9 +759,14 @@ internal fun SettingsCrashLogVaultCard(
 
                 OutlinedButton(
                     onClick = {
-                        CrashLogVault.clearVault(context)
-                        onLocalCrashCountChange(CrashLogVault.getCrashCount(context))
-                        Toast.makeText(context, "Incident vault cleared", Toast.LENGTH_SHORT).show()
+                        coroutineScope.launch {
+                            val remaining = withContext(Dispatchers.IO) {
+                                CrashLogVault.clearVault(context)
+                                CrashLogVault.getCrashCount(context)
+                            }
+                            onLocalCrashCountChange(remaining)
+                            Toast.makeText(context, "Incident vault cleared", Toast.LENGTH_SHORT).show()
+                        }
                     },
                     modifier = Modifier.weight(1f).heightIn(min = 40.dp),
                     shape = RoundedCornerShape(10.dp),

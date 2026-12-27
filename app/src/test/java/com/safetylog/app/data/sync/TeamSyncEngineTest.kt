@@ -82,4 +82,23 @@ class TeamSyncEngineTest {
         assertFalse(TeamSyncEngine.isHttpsUrl("sync.example.com/v1"))
         assertFalse(TeamSyncEngine.isHttpsUrl(""))
     }
+
+    @Test
+    fun webhookTargetsCannotReachLoopbackPrivateOrUnspecifiedAddresses() {
+        // IP literals only: no DNS required for these checks.
+        assertFalse(TeamSyncEngine.isHttpsUrl("https://127.0.0.1/hook"))
+        assertFalse(TeamSyncEngine.isHttpsUrl("https://localhost/hook"))
+        assertFalse(TeamSyncEngine.isHttpsUrl("https://[::1]/hook"))
+        assertFalse(TeamSyncEngine.isHttpsUrl("https://10.0.0.5/hook"))
+        assertFalse(TeamSyncEngine.isHttpsUrl("https://172.16.0.1/hook"))
+        assertFalse(TeamSyncEngine.isHttpsUrl("https://192.168.1.20/hook"))
+        assertFalse(TeamSyncEngine.isHttpsUrl("https://169.254.169.254/latest/meta-data"))
+        assertFalse(TeamSyncEngine.isHttpsUrl("https://0.0.0.0/hook"))
+        assertFalse(TeamSyncEngine.isHttpsUrl("https://[::]/hook"))
+        assertFalse(TeamSyncEngine.isHttpsUrl("https://printer.local/hook"))
+        assertFalse(TeamSyncEngine.isHttpsUrl("https://metadata.google.internal/computeMetadata/v1"))
+
+        assertTrue(TeamSyncEngine.isHttpsUrl("https://93.184.216.34/hook"))
+        assertTrue(TeamSyncEngine.isHttpsUrl("https://hooks.example.com/v1/inspections"))
+    }
 }

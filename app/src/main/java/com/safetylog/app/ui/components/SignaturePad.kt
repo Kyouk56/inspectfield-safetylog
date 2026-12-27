@@ -14,6 +14,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -41,14 +42,18 @@ import java.io.FileOutputStream
 @Composable
 fun SignaturePad(
     onSignatureCaptured: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    existingSignaturePath: String? = null
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
     val paths = remember { mutableStateListOf<Path>() }
     var currentPath by remember { mutableStateOf<Path?>(null) }
-    var isConfirmed by remember { mutableStateOf(false) }
+    // Kept across configuration changes so a rotation does not drop the captured state.
+    var isConfirmed by rememberSaveable { mutableStateOf(false) }
+    val hasExistingSignature = !existingSignaturePath.isNullOrBlank()
+    val isCaptured = isConfirmed || hasExistingSignature
     var drawTrigger by remember { mutableLongStateOf(0L) }
     var canvasSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
 
@@ -132,12 +137,12 @@ fun SignaturePad(
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
-                if (isConfirmed) {
+                if (isCaptured) {
                     AssistChip(
                         onClick = {},
                         label = {
                             Text(
-                                "Signed & Certified",
+                                "Signature Captured",
                                 color = if (isDark) StatusPassedTextDark else StatusPassedText,
                                 fontWeight = FontWeight.Bold
                             )
@@ -166,8 +171,8 @@ fun SignaturePad(
                     .clip(RoundedCornerShape(10.dp))
                     .background(padBg)
                     .border(
-                        width = if (isConfirmed) 2.dp else 1.dp,
-                        color = if (isConfirmed) StatusPassed else MaterialTheme.colorScheme.outlineVariant,
+                        width = if (isCaptured) 2.dp else 1.dp,
+                        color = if (isCaptured) StatusPassed else MaterialTheme.colorScheme.outlineVariant,
                         shape = RoundedCornerShape(10.dp)
                     )
             ) {
@@ -211,14 +216,14 @@ fun SignaturePad(
                     }
                 }
 
-                if (paths.isEmpty() && !isConfirmed) {
+                if (paths.isEmpty() && !isCaptured) {
                     Text(
                         text = "Sign here with finger or stylus",
                         style = MaterialTheme.typography.bodyMedium,
                         color = guideColor,
                         modifier = Modifier.align(Alignment.Center)
                     )
-                } else if (paths.isEmpty() && isConfirmed) {
+                } else if (paths.isEmpty() && isCaptured) {
                     Text(
                         text = "Signature Saved",
                         style = MaterialTheme.typography.bodyMedium,
@@ -245,7 +250,7 @@ fun SignaturePad(
                         onSignatureCaptured("")
                     },
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    enabled = paths.isNotEmpty() || isConfirmed,
+                    enabled = paths.isNotEmpty() || isCaptured,
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                     modifier = Modifier.weight(1f)
                 ) {

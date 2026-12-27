@@ -1,4 +1,28 @@
-import { EntitlementClaim, SnapshotPayload, SUBSCRIPTION_TIERS, TeamMemberClaim, USER_ROLES, UserRole } from "./types";
+import {
+  EntitlementClaim,
+  MAX_TEAM_MEMBER_EMAIL_LENGTH,
+  MAX_TEAM_MEMBER_ID_LENGTH,
+  MAX_TEAM_MEMBER_NAME_LENGTH,
+  MAX_TEAM_MEMBERS,
+  PAYMENT_STATUSES,
+  SnapshotPayload,
+  SUBSCRIPTION_TIERS,
+  TeamMemberClaim,
+  USER_ROLES,
+  UserRole,
+} from "./types";
+
+const MAX_ENTITLEMENT_EXPIRY_MS = Date.UTC(2100, 0, 1);
+
+/** Accept only finite positive epoch-ms values and clamp them into a sane range. */
+function sanitizeExpiryMs(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined;
+  return Math.min(MAX_ENTITLEMENT_EXPIRY_MS, Math.max(1, Math.floor(value)));
+}
+
+function isRecurringTier(tier: EntitlementClaim["tier"]): boolean {
+  return tier === "INDIVIDUAL_PRO" || tier === "ENTERPRISE";
+}
 
 /**
  * Authoritative role / entitlement / team registry backed by Workers KV.
@@ -57,15 +81,21 @@ export class Registry {
     try {
       const parsed = JSON.parse(raw) as Partial<EntitlementClaim>;
       const tier = SUBSCRIPTION_TIERS.includes(parsed.tier as never) ? (parsed.tier as EntitlementClaim["tier"]) : "FREE";
-      const recurring = tier === "INDIVIDUAL_PRO" || tier === "ENTERPRISE";
+      const recurring = isRecurringTier(tier);
       const defaultStatus: EntitlementClaim["paymentStatus"] = recurring ? "CANCELLED" : "ACTIVE";
-      return {
+      const paymentStatus = PAYMENT_STATUSES.includes(parsed.paymentStatus as never)
+        ? (parsed.paymentStatus as EntitlementClaim["paymentStatus"])
+        : defaultStatus;
+      const claim: EntitlementClaim = {
         tier,
-        paymentStatus: (parsed.paymentStatus as EntitlementClaim["paymentStatus"]) ?? defaultStatus,
+        paymentStatus,
         seats: typeof parsed.seats === "number" && Number.isFinite(parsed.seats) && parsed.seats > 0
           ? Math.min(100000, Math.max(1, Math.floor(parsed.seats)))
           : 1,
       };
+      const expiresAtMs = sanitizeExpiryMs(parsed.expiresAtMs);
+      if (expiresAtMs !== undefined) claim.expiresAtMs = expiresAtMs;
+      return claim;
     } catch {
       return { tier: "FREE", paymentStatus: "ACTIVE", seats: 1 };
     }
@@ -113,6 +143,10 @@ export class Registry {
     const entitlement = await this.entitlementFor(email);
     const team = await this.getTeam();
     const now = Math.floor(Date.now() / 1000);
+    const statusEntitled = entitlement.paymentStatus === "ACTIVE" || entitlement.paymentStatus === "GRACE_PERIOD";
+    // Never claim paid access past a stored subscription expiry, even if a renewal was missed.
+    const expired = isRecurringTier(entitlement.tier) && statusEntitled &&
+      entitlement.expiresAtMs !== undefined && entitlement.expiresAtMs <= Date.now();
     return {
       v: 1,
       sub: identity.subject,
@@ -120,10 +154,8 @@ export class Registry {
       name: identity.name,
       role,
       tier: entitlement.tier,
-      effectiveTier: entitlement.paymentStatus === "ACTIVE" || entitlement.paymentStatus === "GRACE_PERIOD"
-        ? entitlement.tier
-        : "FREE",
-      paymentStatus: entitlement.paymentStatus,
+      effectiveTier: statusEntitled && !expired ? entitlement.tier : "FREE",
+      paymentStatus: expired ? "CANCELLED" : entitlement.paymentStatus,
       seats: entitlement.seats,
       team,
       iat: now,
@@ -140,10 +172,16 @@ export class Registry {
     const seats = Number.isFinite(entitlement.seats) && entitlement.seats > 0
       ? Math.min(100000, Math.max(1, Math.floor(entitlement.seats)))
       : 1;
-    await this.kv.put(
-      await this.key("entitlement", email),
-      JSON.stringify({ ...entitlement, seats, updatedBy, updatedAt: Date.now() })
-    );
+    const expiresAtMs = sanitizeExpiryMs(entitlement.expiresAtMs);
+    const record: Record<string, unknown> = {
+      tier: entitlement.tier,
+      paymentStatus: entitlement.paymentStatus,
+      seats,
+      updatedBy,
+      updatedAt: Date.now(),
+    };
+    if (expiresAtMs !== undefined) record.expiresAtMs = expiresAtMs;
+    await this.kv.put(await this.key("entitlement", email), JSON.stringify(record));
   }
 
   async setTeam(...args: unknown[]): Promise<void> {
@@ -163,18 +201,24 @@ export class Registry {
     }
 
     if (!Array.isArray(members)) throw new Error("invalid_members");
+    if (members.length > MAX_TEAM_MEMBERS) throw new Error("invalid_team_members");
 
     const normalized: TeamMemberClaim[] = members.map((member) => {
       if (!member || typeof member !== "object" || Array.isArray(member)) throw new Error("invalid_team_member");
       const o = member as Record<string, unknown>;
       if (typeof o.email !== "string" || o.email.trim().length === 0) throw new Error("invalid_team_member_email");
+      if (o.email.trim().length > MAX_TEAM_MEMBER_EMAIL_LENGTH) throw new Error("invalid_team_member_email");
       if (typeof o.role !== "string" || !USER_ROLES.includes(o.role as UserRole)) throw new Error("invalid_team_member_role");
+      const id = typeof o.id === "string" ? o.id : String(o.id ?? "");
+      if (id.length > MAX_TEAM_MEMBER_ID_LENGTH) throw new Error("invalid_team_member");
+      const name = typeof o.name === "string" ? o.name : String(o.name ?? "");
+      if (name.length > MAX_TEAM_MEMBER_NAME_LENGTH) throw new Error("invalid_team_member");
       const added = o.addedEpochMs;
       const addedEpochMs = typeof added === "number" && Number.isFinite(added) ? added : Date.now();
       return {
-        id: typeof o.id === "string" ? o.id : String(o.id ?? ""),
+        id,
         email: o.email.trim(),
-        name: typeof o.name === "string" ? o.name : String(o.name ?? ""),
+        name,
         role: o.role as UserRole,
         isActive: typeof o.isActive === "boolean" ? o.isActive : true,
         addedEpochMs,

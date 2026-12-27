@@ -26,6 +26,7 @@ import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.PrivacyPolicyDialog
 import com.safetylog.app.ui.components.SafetyBannerAd
+import com.safetylog.app.ui.components.rememberAuthoritativeRole
 import com.safetylog.app.ui.theme.*
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -108,7 +109,7 @@ fun AuthScreen(
                             }
                         }
                         Text(
-                            text = "Hardware-Backed AES-256-GCM Session Protection",
+                            text = "Android Keystore-Backed AES-256-GCM Session Protection",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -205,7 +206,7 @@ fun AuthScreen(
     if (showPaywall) {
         PaywallBottomSheet(
             onDismissRequest = { showPaywall = false },
-            userRole = uiState.currentUser?.role ?: UserRole.USER,
+            userRole = rememberAuthoritativeRole(uiState.currentUser?.role),
             currentTier = uiState.subscriptionTier,
             paymentStatus = uiState.paymentStatus,
             initialEnterpriseSeats = uiState.enterpriseSeats,
@@ -284,7 +285,7 @@ internal fun CompliancePrivacyBanner(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "OAuth bearer keys are ciphered on-chip using Android Hardware Keystore. Tokens are never exposed in logs, crash dumps, or unencrypted backups.",
+                    text = "OAuth bearer keys are encrypted using Android Keystore-backed keys. Tokens are never exposed in logs, crash dumps, or unencrypted backups.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 11.sp

@@ -72,11 +72,26 @@ class PlayBillingAndPolicyTest {
 
         assertTrue("Policy must disclose Hex Engine Labs publisher", content.contains("Hex Engine Labs"))
         assertTrue("Policy must disclose hexenginelabs@gmail.com contact", content.contains("hexenginelabs@gmail.com"))
-        assertTrue("Policy must disclose Camera access", content.contains("android.permission.CAMERA"))
+        assertFalse(
+            "Policy must not list a Camera permission section (removed from the manifest)",
+            content.contains("- **Camera (`android.permission.CAMERA`):**")
+        )
+        assertTrue(
+            "Policy must state it does not request camera permission",
+            content.contains("does not request `android.permission.CAMERA`")
+        )
         assertTrue("Policy must disclose Notifications", content.contains("android.permission.POST_NOTIFICATIONS"))
         assertTrue("Policy must disclose Exact Alarms", content.contains("android.permission.SCHEDULE_EXACT_ALARM"))
-        assertTrue("Policy must disclose Hardware Keystore", content.contains("Android Keystore"))
+        assertTrue("Policy must disclose Android Keystore", content.contains("Android Keystore"))
         assertTrue("Policy must disclose AdMob / Advertising", content.contains("Google Mobile Ads (AdMob)"))
+        assertTrue(
+            "Policy must state paid tiers do not initialize the ads SDK",
+            content.contains("does not initialize the Google Mobile Ads SDK")
+        )
+        assertFalse(
+            "Policy must not overclaim that all advertising SDK requests are disabled",
+            content.contains("completely and permanently disables all AdMob")
+        )
         assertTrue("Policy must disclose Google Play Billing", content.contains("Google Play In-App Billing"))
         assertTrue("Policy must disclose Account and Data Deletion", content.contains("Account and Data Deletion"))
         assertTrue("Policy must disclose Clear All Local Data option", content.contains("Clear All Local Data"))
@@ -97,8 +112,23 @@ class PlayBillingAndPolicyTest {
         assertTrue("Hosted HTML must disclose hexenginelabs@gmail.com", htmlContent.contains("hexenginelabs@gmail.com"))
         assertTrue("Hosted HTML must have account-deletion section anchor", htmlContent.contains("id=\"account-deletion\""))
         assertTrue("Hosted HTML must disclose Account and Data Deletion", htmlContent.contains("Account and Data Deletion"))
-        assertTrue("Hosted HTML must disclose Camera permission", htmlContent.contains("android.permission.CAMERA"))
+        assertFalse(
+            "Hosted HTML must not list a Camera permission section (removed from the manifest)",
+            htmlContent.contains("<h3>A. Camera (<code>android.permission.CAMERA</code>)</h3>")
+        )
+        assertTrue(
+            "Hosted HTML must state it does not request camera permission",
+            htmlContent.contains("does not request <code>android.permission.CAMERA</code>")
+        )
         assertTrue("Hosted HTML must disclose Exact Alarms", htmlContent.contains("android.permission.SCHEDULE_EXACT_ALARM"))
+        assertTrue(
+            "Hosted HTML must state paid tiers do not initialize the ads SDK",
+            htmlContent.contains("does not initialize the Google Mobile Ads SDK")
+        )
+        assertFalse(
+            "Hosted HTML must not overclaim that all advertising SDK requests are disabled",
+            htmlContent.contains("completely and permanently disables all AdMob")
+        )
     }
 
     class FakePrefs : SharedPreferences {

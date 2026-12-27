@@ -38,7 +38,9 @@ import com.safetylog.app.data.auth.SubscriptionTier
 import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.SafetyBannerAd
+import com.safetylog.app.ui.components.rememberAuthoritativeRole
 import com.safetylog.app.ui.theme.*
+import com.safetylog.app.util.TestControls
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -78,7 +80,7 @@ fun ProfileScreen(
                 title = {
                     Column {
                         Text("Inspector Credentials", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("Official Certification & Header Data", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("Certification & Report Header Data", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 },
                 navigationIcon = {
@@ -134,14 +136,14 @@ fun ProfileScreen(
                     Spacer(modifier = Modifier.width(14.dp))
                     Column {
                         Text(
-                            text = "Certified Compliance Officer",
+                            text = "Inspector Credential Profile",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "This credential profile is permanently embedded into all exported PDF audit reports and legal certificates.",
+                            text = "This credential profile is embedded into exported PDF inspection reports.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -202,7 +204,7 @@ fun ProfileScreen(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = if (authUser != null) "${authUser.provider.displayName} • AES-256 Active" else "Android Keystore Non-Exportable Tokens",
+                                    text = if (authUser != null) "${authUser.provider.displayName} • AES-256 Active" else "Android Keystore-Backed Token Storage",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -344,7 +346,7 @@ fun ProfileScreen(
                         }
                     } else {
                         Text(
-                            text = "Connect your Google or corporate account to embed cryptographically verified identity signatures into all inspection reports and certificates.",
+                            text = "Connect your Google or corporate account to attach your verified identity to exported inspection reports.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -430,7 +432,7 @@ fun ProfileScreen(
                     OutlinedTextField(
                         value = uiState.contactEmail,
                         onValueChange = viewModel::onEmailChanged,
-                        label = { Text("Official Contact Email") },
+                        label = { Text("Contact Email") },
                         placeholder = { Text("e.g. inspector@safetycorp.com") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
@@ -500,14 +502,18 @@ fun ProfileScreen(
     if (showPaywall && billingRepository != null) {
         PaywallBottomSheet(
             onDismissRequest = { showPaywall = false },
-            userRole = uiState.authUser?.role ?: UserRole.USER,
+            userRole = rememberAuthoritativeRole(uiState.authUser?.role),
             currentTier = currentTier,
             paymentStatus = paymentStatus,
             initialEnterpriseSeats = enterpriseSeats,
             onSelectTier = { tier, seats ->
-                billingRepository.setTier(tier)
-                if (tier == SubscriptionTier.ENTERPRISE) {
-                    billingRepository.setEnterpriseSeats(seats)
+                // Direct tier grants are test-build simulations only; release purchases go
+                // through Play Billing (onLaunchBilling) and server verification.
+                if (TestControls.isEnabled) {
+                    billingRepository.setTier(tier)
+                    if (tier == SubscriptionTier.ENTERPRISE) {
+                        billingRepository.setEnterpriseSeats(seats)
+                    }
                 }
                 showPaywall = false
             },
@@ -515,10 +521,10 @@ fun ProfileScreen(
                 billingRepository.launchBillingFlow(act, tier, seats)
                 showPaywall = false
             },
-            onCancelSubscription = { billingRepository.cancelSubscription() },
+            onCancelSubscription = { if (TestControls.isEnabled) billingRepository.cancelSubscription() },
             onReactivateSubscription = { billingRepository.reactivateSubscription() },
-            onSimulatePaymentFailed = { billingRepository.markPaymentFailed() },
-            onSimulatePaymentSuccess = { billingRepository.reactivateSubscription() }
+            onSimulatePaymentFailed = { if (TestControls.isEnabled) billingRepository.markPaymentFailed() },
+            onSimulatePaymentSuccess = { if (TestControls.isEnabled) billingRepository.reactivateSubscription() }
         )
     }
 }

@@ -45,18 +45,20 @@ and `AUTH_PUBLIC_KEY_SPKI_BASE64` from `gradle.properties` / environment. See
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `GET` | `/health` | none | Liveness |
-| `POST` | `/v1/auth/exchange` | Google ID token in body `{idToken, nonce?}` | Verify identity, return signed snapshot |
+| `POST` | `/v1/auth/exchange` | Google ID token in body `{idToken, nonce}` (nonce required; raw value or its SHA-256 hex) | Verify identity, return signed snapshot |
 | `POST` | `/v1/auth/email` | `{email, password}` | Verify PBKDF2 inspector credential, return signed snapshot |
-| `POST` | `/v1/auth/refresh` | snapshot bearer | Re-check registry, return fresh snapshot |
+| `POST` | `/v1/auth/refresh` | snapshot bearer | Re-check registry, return fresh snapshot (revoked inspector credentials are rejected) |
 | `GET` | `/v1/me` | snapshot bearer | Return decoded authoritative claims |
-| `POST` | `/v1/admin/credential` | OWNER snapshot | `{email, password, role}` — create/update an inspector login (min 8 chars, never OWNER) |
+| `POST` | `/v1/admin/credential` | OWNER snapshot | `{email, password, role}` — create/update an inspector login (min 12 chars, never OWNER) |
 | `DELETE` | `/v1/admin/credential` | OWNER snapshot | `{email}` — revoke an inspector login |
 | `POST` | `/v1/admin/role` | OWNER snapshot | `{email, role}` — OWNER cannot be assigned here |
 | `POST` | `/v1/admin/entitlement` | OWNER / ACCOUNT_ADMIN snapshot | `{email, tier, paymentStatus?, seats?}` |
 | `PUT` | `/v1/admin/team` | OWNER / ACCOUNT_ADMIN / MANAGER snapshot | `{members: [...]}` |
 | `POST` | `/v1/purchases/verify` | snapshot bearer | `{purchaseToken, productId}` → verify with Play, update entitlement |
 
-All authenticated responses are `Cache-Control: no-store`.
+All authenticated responses are `Cache-Control: no-store`. `POST /v1/auth/email` and
+`POST /v1/auth/exchange` are rate limited per client IP (best effort in KV; put a
+Cloudflare WAF rate-limit rule in front as the primary control).
 
 ## Security notes
 
@@ -67,3 +69,11 @@ All authenticated responses are `Cache-Control: no-store`.
 - The OWNER allowlist lives in the `OWNER_EMAILS` Worker variable, not in the app.
 - `GOOGLE_SERVICE_ACCOUNT_JSON` is optional: without it, purchase verification fails
   closed and no paid entitlement can be granted by the app.
+- Purchase tokens are bound to the verifying account in KV. The app sets Play's
+  `obfuscatedAccountId` to `sha256Hex(email.trim().toLowerCase())`; a Play response whose
+  `obfuscatedExternalAccountId` differs is rejected. KV is eventually consistent, so the
+  binding is checked both before and after the Play round-trip, but two simultaneous
+  first-time verifications of the same token can still both pass in different colos.
+- Recurring subscriptions store Play's `expiryTime`; once it passes (or a re-verification
+  reports the subscription is no longer active) the snapshot drops to `effectiveTier: FREE`
+  with `paymentStatus: CANCELLED`.

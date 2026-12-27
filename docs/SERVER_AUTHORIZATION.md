@@ -93,7 +93,7 @@ curl -X POST https://<worker>/v1/admin/entitlement \
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `GET` | `/health` | none | liveness |
-| `POST` | `/v1/auth/exchange` | `{idToken, nonce?}` | verify identity, return signed snapshot |
+| `POST` | `/v1/auth/exchange` | `{idToken, nonce}` (nonce required; raw value or its SHA-256 hex) | verify identity, return signed snapshot |
 | `POST` | `/v1/auth/refresh` | snapshot bearer | re-read registry, issue fresh snapshot |
 | `GET` | `/v1/me` | snapshot bearer | decoded authoritative claims |
 | `POST` | `/v1/admin/role` | OWNER snapshot | assign a non-owner role |
@@ -104,6 +104,20 @@ curl -X POST https://<worker>/v1/admin/entitlement \
 Snapshot claims (v1): `sub`, `email`, `role`, `tier`, `effectiveTier`, `paymentStatus`,
 `seats`, `team[]`, `iat`, `exp`, `jti`. Keep this in sync with
 `AuthorizationSnapshot.kt` and `server/src/types.ts`.
+
+Server-side hardening on these routes (all fail closed):
+
+- `/v1/auth/exchange` rejects a missing/blank `nonce` (400) and accepts the token's nonce
+  claim when it equals the raw nonce or `sha256Hex(nonce)`.
+- `/v1/auth/refresh` rejects a snapshot whose `sub` is `email:<address>` once that inspector
+  credential has been deleted (401 `Credential revoked`), and accepts expired snapshots only
+  within `REFRESH_GRACE_SECONDS` (default 24h).
+- `/v1/auth/email` and `/v1/auth/exchange` are rate limited per client IP
+  (`AUTH_RATE_LIMIT_MAX` / `AUTH_RATE_LIMIT_WINDOW_SECONDS`, 429 + `Retry-After`).
+- `/v1/purchases/verify` expects the app to set Play `BillingFlowParams.setObfuscatedAccountId(sha256Hex(email.trim().toLowerCase()))`;
+  a mismatch with Play's `obfuscatedExternalAccountId` is rejected as `Account mismatch`,
+  recurring subscriptions carry Play's `expiryTime` and `GRACE_PERIOD` state, and paid access
+  is dropped once that expiry passes.
 
 ## Offline behavior
 
@@ -155,14 +169,17 @@ The Worker is live at:
 https://safetylog-auth.safetylog-auth.workers.dev
 ```
 
-- Account: `Jdesrosiers88@gmail.com's Account` (`c9f27dfec359f8d53bc00808986ba4a3`)
-- Worker: `safetylog-auth`, KV namespace `AUTH_REGISTRY` = `e3f48c67176248e29c7404a69f5a989c`
+- Cloudflare account: the project's own Cloudflare account (account id and KV namespace id
+  are deployment configuration — `<cloudflare-account-id>` / `<kv-namespace-id>` — and are
+  not recorded in this document; read them from `npx wrangler whoami` and the KV namespace
+  created in `wrangler.toml`)
+- Worker: `safetylog-auth`, KV namespace binding `AUTH_REGISTRY`
 - Secrets set: `SIGNING_KEY_PKCS8_BASE64`, `SIGNING_KEY_SPKI_BASE64`, `GOOGLE_SERVICE_ACCOUNT_JSON`
 - The matching URL and public key are in the project `gradle.properties`, so app builds
   now enforce server-issued decisions.
 
-The Google service account `safetylog-play-verifier@safety-app-512814.iam.gserviceaccount.com`
-was invited to the Hex Engine Labs Play Console developer account and is listed under
+The Google service account (`<play-verifier>@<gcp-project>.iam.gserviceaccount.com`) was
+invited to the Hex Engine Labs Play Console developer account and is listed under
 **Users and permissions** as **Active / Never expires** (verified 2026-11-18). Play purchase
 verification is now wired end-to-end: the app sends the purchase token to the Worker, the
 Worker verifies it with the Play Developer API using this service account, and reissues a
@@ -175,6 +192,7 @@ Completed: the service account and JSON key were created and the key is stored a
 Worker secret `GOOGLE_SERVICE_ACCOUNT_JSON`. One step remains in your browser:
 
 1. Open <https://play.google.com/console> → **Users and permissions**.
-2. Invite `safetylog-play-verifier@safety-app-512814.iam.gserviceaccount.com` with
-   **View app information** access to the SafetyLog app, and accept the invite if needed.
+2. Invite the Play verifier service account (`<play-verifier>@<gcp-project>.iam.gserviceaccount.com`,
+   the `client_email` in the `GOOGLE_SERVICE_ACCOUNT_JSON` secret) with **View app
+   information** access to the SafetyLog app, and accept the invite if needed.
 3. Never commit the JSON key. If it leaks, rotate it in Google Cloud Console → **Keys**.

@@ -1,8 +1,20 @@
 import { UnauthorizedError, verifyGoogleIdToken } from "./google";
-import { deleteCredential, getCredential, setCredential, updateCredentialRole, verifyPassword } from "./credentials";
+import { burnPasswordVerification, deleteCredential, getCredential, setCredential, updateCredentialRole, verifyPassword } from "./credentials";
 import { Registry } from "./registry";
 import { readSnapshot, issueSnapshot } from "./snapshot";
-import { canManageBilling, canManageTeam, PAYMENT_STATUSES, SnapshotPayload, SUBSCRIPTION_TIERS, USER_ROLES, UserRole } from "./types";
+import {
+  canManageBilling,
+  canManageTeam,
+  MAX_TEAM_MEMBER_EMAIL_LENGTH,
+  MAX_TEAM_MEMBER_ID_LENGTH,
+  MAX_TEAM_MEMBER_NAME_LENGTH,
+  MAX_TEAM_MEMBERS,
+  PAYMENT_STATUSES,
+  SnapshotPayload,
+  SUBSCRIPTION_TIERS,
+  USER_ROLES,
+  UserRole,
+} from "./types";
 import { verifyPlayPurchase } from "./play";
 
 export interface Env {
@@ -16,29 +28,116 @@ export interface Env {
   GOOGLE_SERVICE_ACCOUNT_JSON?: string;
   /** Optional comma-separated list of allowed CORS origins; defaults to "*" for mobile-only clients. */
   ALLOWED_ORIGINS?: string;
+  /** Seconds an expired snapshot can still be exchanged for a fresh one (default 86400, clamp 60..604800). */
+  REFRESH_GRACE_SECONDS?: string;
+  /** Max auth requests per client IP per window (default 20). */
+  AUTH_RATE_LIMIT_MAX?: string;
+  /** Fixed rate-limit window in seconds (default 60, clamp 10..3600). */
+  AUTH_RATE_LIMIT_WINDOW_SECONDS?: string;
 }
 
-const CORS_HEADERS: Record<string, string> = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Authorization, Content-Type",
-  "Content-Type": "application/json; charset=utf-8",
-  "Cache-Control": "no-store",
+const CORS_METHODS = "GET, POST, PUT, DELETE, OPTIONS";
+const CORS_ALLOW_HEADERS = "Authorization, Content-Type";
+const MAX_BODY_BYTES = 65536;
+const MAX_FIELD_LENGTHS: Record<string, number> = {
+  email: 320,
+  password: 1024,
+  idToken: 8192,
+  nonce: 512,
+  purchaseToken: 4096,
+  productId: 64,
+  role: 32,
+  tier: 32,
+  paymentStatus: 32,
 };
+const DEFAULT_REFRESH_GRACE_SECONDS = 86400;
+const DEFAULT_AUTH_RATE_LIMIT_MAX = 20;
+const DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECONDS = 60;
+// Play reasons that mean our own configuration is broken, not that the purchase lapsed.
+const NON_DOWNGRADING_REASONS = new Set([
+  "Unknown product id",
+  "Play verification is not configured",
+  "Malformed service account configuration",
+  "Invalid service account configuration",
+]);
 
-function corsHeaders(env: Env): Record<string, string> {
-  const requested = (env.ALLOWED_ORIGINS ?? "").trim();
-  if (!requested) return CORS_HEADERS;
-  return { ...CORS_HEADERS, "Access-Control-Allow-Origin": (requested.split(",")[0] ?? "*").trim() };
+/** A client-input error that maps to a 400 response with a message. */
+class BadRequestError extends Error {}
+
+function parseAllowedOrigins(raw: string | undefined): string[] {
+  return (raw ?? "").split(",").map((origin) => origin.trim()).filter(Boolean);
 }
 
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: CORS_HEADERS });
+function responseHeaders(env: Env, request: Request): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Access-Control-Allow-Methods": CORS_METHODS,
+    "Access-Control-Allow-Headers": CORS_ALLOW_HEADERS,
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  };
+  const allowed = parseAllowedOrigins(env.ALLOWED_ORIGINS);
+  if (allowed.length === 0) {
+    headers["Access-Control-Allow-Origin"] = "*";
+    return headers;
+  }
+  headers["Vary"] = "Origin";
+  const origin = request.headers.get("Origin");
+  if (origin && allowed.includes(origin)) headers["Access-Control-Allow-Origin"] = origin;
+  return headers;
+}
+
+function json(env: Env, request: Request, body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: responseHeaders(env, request) });
 }
 
 function ttlSeconds(env: Env): number {
   const value = Number(env.SNAPSHOT_TTL_SECONDS ?? "900");
   return Number.isFinite(value) ? Math.min(86400, Math.max(60, Math.floor(value))) : 900;
+}
+
+function refreshGraceSeconds(env: Env): number {
+  const value = Number(env.REFRESH_GRACE_SECONDS ?? String(DEFAULT_REFRESH_GRACE_SECONDS));
+  return Number.isFinite(value) ? Math.min(604800, Math.max(60, Math.floor(value))) : DEFAULT_REFRESH_GRACE_SECONDS;
+}
+
+export interface AuthRateLimitConfig {
+  max: number;
+  windowSeconds: number;
+}
+
+export function authRateLimitConfig(env: Env): AuthRateLimitConfig {
+  const maxValue = Number(env.AUTH_RATE_LIMIT_MAX ?? String(DEFAULT_AUTH_RATE_LIMIT_MAX));
+  const windowValue = Number(env.AUTH_RATE_LIMIT_WINDOW_SECONDS ?? String(DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECONDS));
+  return {
+    max: Number.isFinite(maxValue) ? Math.min(10000, Math.max(1, Math.floor(maxValue))) : DEFAULT_AUTH_RATE_LIMIT_MAX,
+    windowSeconds: Number.isFinite(windowValue)
+      ? Math.min(3600, Math.max(10, Math.floor(windowValue)))
+      : DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECONDS,
+  };
+}
+
+/**
+ * Best-effort fixed-window limiter for the unauthenticated auth routes.
+ * Workers KV is eventually consistent and per-colo, so this only slows brute force;
+ * a Cloudflare WAF rate-limit rule in front of the Worker is the real control.
+ */
+async function enforceAuthRateLimit(env: Env, request: Request, route: string): Promise<Response | null> {
+  const { max, windowSeconds } = authRateLimitConfig(env);
+  const ip = (request.headers.get("CF-Connecting-IP") ?? "").trim() || "unknown";
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const bucket = Math.floor(nowSeconds / windowSeconds);
+  const key = `auth_rate:${route}:${await sha256Hex(ip)}:${bucket}`;
+  const raw = await env.AUTH_REGISTRY.get(key);
+  const current = Number(raw ?? "0");
+  const count = Number.isFinite(current) && current > 0 ? Math.floor(current) : 0;
+  if (count >= max) {
+    const retryAfter = Math.max(1, windowSeconds - (nowSeconds % windowSeconds));
+    const limited = json(env, request, { error: "rate_limited" }, 429);
+    limited.headers.set("Retry-After", String(retryAfter));
+    return limited;
+  }
+  await env.AUTH_REGISTRY.put(key, String(count + 1), { expirationTtl: Math.max(60, windowSeconds) });
+  return null;
 }
 
 function registryFor(env: Env): Registry {
@@ -64,34 +163,51 @@ async function requireSnapshot(
 }
 
 async function readBody(request: Request): Promise<Record<string, unknown>> {
-  try {
-    const body = await request.json();
-    return body && typeof body === "object" ? (body as Record<string, unknown>) : {};
-  } catch {
-    throw new Error("Invalid JSON body");
+  const declared = request.headers.get("Content-Length");
+  if (declared !== null) {
+    const length = Number(declared);
+    if (Number.isFinite(length) && length > MAX_BODY_BYTES) throw new BadRequestError("Request body too large");
   }
+  let raw: string;
+  try {
+    raw = await request.text();
+  } catch {
+    throw new BadRequestError("Invalid JSON body");
+  }
+  if (raw.length > MAX_BODY_BYTES) throw new BadRequestError("Request body too large");
+  let body: unknown;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    throw new BadRequestError("Invalid JSON body");
+  }
+  return body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
 }
 
 function stringField(body: Record<string, unknown>, name: string): string {
   const value = body[name];
   if (typeof value !== "string") throw new Error(`Missing or invalid '${name}'`);
+  const max = MAX_FIELD_LENGTHS[name];
   if (name === "password") {
-    if (value.length === 0) throw new Error(`Missing or invalid '${name}'`);
+    if (value.length === 0 || (max !== undefined && value.length > max)) throw new Error(`Missing or invalid '${name}'`);
     return value;
   }
-  if (value.trim().length === 0) throw new Error(`Missing or invalid '${name}'`);
-  return value.trim();
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || (max !== undefined && trimmed.length > max)) {
+    throw new Error(`Missing or invalid '${name}'`);
+  }
+  return trimmed;
 }
 
 async function exchange(request: Request, env: Env): Promise<Response> {
   const body = await readBody(request);
   const idToken = stringField(body, "idToken");
-  const nonce = typeof body.nonce === "string" && body.nonce.trim() ? body.nonce.trim() : undefined;
+  const nonce = stringField(body, "nonce");
 
   const identity = await verifyGoogleIdToken(idToken, env.WEB_CLIENT_ID, nonce);
   const claims = await registryFor(env).claimsFor(identity, ttlSeconds(env));
   const snapshot = await issueSnapshot(claims, env);
-  return json({ snapshot, expiresAt: claims.exp, email: claims.email, role: claims.role });
+  return json(env, request, { snapshot, expiresAt: claims.exp, email: claims.email, role: claims.role });
 }
 
 async function emailSignIn(request: Request, env: Env): Promise<Response> {
@@ -100,7 +216,12 @@ async function emailSignIn(request: Request, env: Env): Promise<Response> {
   const password = stringField(body, "password");
   const registry = registryFor(env);
   const credential = await getCredential(env.AUTH_REGISTRY, email);
-  if (!credential || !(await verifyPassword(credential, password))) {
+  if (!credential) {
+    // Same PBKDF2 cost as a wrong password so unknown emails are not distinguishable.
+    await burnPasswordVerification(password);
+    throw new UnauthorizedError("Invalid inspector credentials");
+  }
+  if (!(await verifyPassword(credential, password))) {
     throw new UnauthorizedError("Invalid inspector credentials");
   }
   const overrideRole = (registry.isOwner(email) || (await registry.hasRoleEntry(email))) ? null : credential.role;
@@ -109,48 +230,54 @@ async function emailSignIn(request: Request, env: Env): Promise<Response> {
     ttlSeconds(env),
     overrideRole
   );
-  return json({ snapshot: await issueSnapshot(claims, env), expiresAt: claims.exp, email: claims.email, role: claims.role });
+  return json(env, request, { snapshot: await issueSnapshot(claims, env), expiresAt: claims.exp, email: claims.email, role: claims.role });
 }
 
 async function setCredentialForOwner(request: Request, env: Env): Promise<Response> {
   const caller = await requireSnapshot(request, env);
-  if (caller.role !== "OWNER") return json({ error: "owner_only" }, 403);
+  if (caller.role !== "OWNER") return json(env, request, { error: "owner_only" }, 403);
   const body = await readBody(request);
   const email = stringField(body, "email").toLowerCase();
   const password = stringField(body, "password");
-  if (password.length < 12) return json({ error: "password_too_short" }, 400);
+  if (password.length < 12) return json(env, request, { error: "password_too_short" }, 400);
   const role = stringField(body, "role") as UserRole;
-  if (!USER_ROLES.includes(role) || role === "OWNER") return json({ error: "invalid_role" }, 400);
+  if (!USER_ROLES.includes(role) || role === "OWNER") return json(env, request, { error: "invalid_role" }, 400);
   await setCredential(env.AUTH_REGISTRY, email, password, role);
   const registry = registryFor(env);
   await registry.setRole(email, role, caller.email);
-  return json({ ok: true, email, role });
+  return json(env, request, { ok: true, email, role });
 }
 
 async function removeCredentialForOwner(request: Request, env: Env): Promise<Response> {
   const caller = await requireSnapshot(request, env);
-  if (caller.role !== "OWNER") return json({ error: "owner_only" }, 403);
+  if (caller.role !== "OWNER") return json(env, request, { error: "owner_only" }, 403);
   const body = await readBody(request);
   const email = stringField(body, "email").toLowerCase();
   await deleteCredential(env.AUTH_REGISTRY, email);
   await registryFor(env).setRole(email, "USER", caller.email);
-  return json({ ok: true, email });
+  return json(env, request, { ok: true, email });
 }
 
 async function refresh(request: Request, env: Env): Promise<Response> {
   // A signed snapshot is sufficient for refresh; it is re-checked against the
   // authoritative registry on every call. A short grace window lets an app that
   // was briefly offline recover without forcing the user to sign in again.
-  const previous = await requireSnapshot(request, env, 7 * 24 * 3600);
+  const previous = await requireSnapshot(request, env, refreshGraceSeconds(env));
+  if (previous.sub.startsWith("email:")) {
+    // Inspector credentials can be revoked; a deleted login must not refresh.
+    const email = previous.sub.slice("email:".length).trim().toLowerCase();
+    const credential = email ? await getCredential(env.AUTH_REGISTRY, email) : null;
+    if (!credential) throw new UnauthorizedError("Credential revoked");
+  }
   const identity = { email: previous.email, subject: previous.sub, name: previous.name };
   const claims = await registryFor(env).claimsFor(identity, ttlSeconds(env));
   const snapshot = await issueSnapshot(claims, env);
-  return json({ snapshot, expiresAt: claims.exp, role: claims.role, tier: claims.tier });
+  return json(env, request, { snapshot, expiresAt: claims.exp, role: claims.role, tier: claims.tier });
 }
 
 async function me(request: Request, env: Env): Promise<Response> {
   const payload = await requireSnapshot(request, env);
-  return json({
+  return json(env, request, {
     email: payload.email,
     role: payload.role,
     tier: payload.tier,
@@ -163,36 +290,46 @@ async function me(request: Request, env: Env): Promise<Response> {
 
 async function setRole(request: Request, env: Env): Promise<Response> {
   const caller = await requireSnapshot(request, env);
-  if (caller.role !== "OWNER") return json({ error: "owner_only" }, 403);
+  if (caller.role !== "OWNER") return json(env, request, { error: "owner_only" }, 403);
 
   const body = await readBody(request);
   const email = stringField(body, "email");
   const role = stringField(body, "role") as UserRole;
-  if (!USER_ROLES.includes(role) || role === "OWNER") return json({ error: "invalid_role" }, 400);
+  if (!USER_ROLES.includes(role) || role === "OWNER") return json(env, request, { error: "invalid_role" }, 400);
 
   const registry = registryFor(env);
   await registry.setRole(email, role, caller.email);
   await updateCredentialRole(env.AUTH_REGISTRY, email, role);
-  return json({ ok: true, email, role });
+  return json(env, request, { ok: true, email, role });
 }
 
 async function setEntitlement(request: Request, env: Env): Promise<Response> {
   const caller = await requireSnapshot(request, env);
-  if (!canManageBilling(caller.role)) return json({ error: "billing_forbidden" }, 403);
+  if (!canManageBilling(caller.role)) return json(env, request, { error: "billing_forbidden" }, 403);
 
   const body = await readBody(request);
   const email = stringField(body, "email");
+  const registry = registryFor(env);
+  if (caller.role === "ACCOUNT_ADMIN") {
+    // ACCOUNT_ADMIN manages customers, never their own or an OWNER's entitlement.
+    const target = email.trim().toLowerCase();
+    if (target === caller.email.trim().toLowerCase() || registry.isOwner(email)) {
+      return json(env, request, { error: "billing_forbidden" }, 403);
+    }
+  }
   const tier = stringField(body, "tier") as SnapshotPayload["tier"];
-  const paymentStatus = (body.paymentStatus as SnapshotPayload["paymentStatus"]) ?? "ACTIVE";
+  const paymentStatus = (body.paymentStatus === undefined
+    ? "ACTIVE"
+    : stringField(body, "paymentStatus")) as SnapshotPayload["paymentStatus"];
   const seatsRaw = body.seats === undefined ? 1 : body.seats;
-  if (typeof seatsRaw !== "number" || !Number.isFinite(seatsRaw)) return json({ error: "invalid_seats" }, 400);
+  if (typeof seatsRaw !== "number" || !Number.isFinite(seatsRaw)) return json(env, request, { error: "invalid_seats" }, 400);
   const seats = Math.floor(seatsRaw);
-  if (seats < 1 || seats > 100000) return json({ error: "invalid_seats" }, 400);
-  if (!SUBSCRIPTION_TIERS.includes(tier)) return json({ error: "invalid_tier" }, 400);
-  if (!PAYMENT_STATUSES.includes(paymentStatus)) return json({ error: "invalid_payment_status" }, 400);
+  if (seats < 1 || seats > 100000) return json(env, request, { error: "invalid_seats" }, 400);
+  if (!SUBSCRIPTION_TIERS.includes(tier)) return json(env, request, { error: "invalid_tier" }, 400);
+  if (!PAYMENT_STATUSES.includes(paymentStatus)) return json(env, request, { error: "invalid_payment_status" }, 400);
 
-  await registryFor(env).setEntitlement(email, { tier, paymentStatus, seats }, caller.email);
-  return json({ ok: true, email, tier, paymentStatus });
+  await registry.setEntitlement(email, { tier, paymentStatus, seats }, caller.email);
+  return json(env, request, { ok: true, email, tier, paymentStatus });
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -202,35 +339,45 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 async function setTeam(request: Request, env: Env): Promise<Response> {
   const caller = await requireSnapshot(request, env);
-  if (!canManageTeam(caller.role)) return json({ error: "team_forbidden" }, 403);
+  if (!canManageTeam(caller.role)) return json(env, request, { error: "team_forbidden" }, 403);
 
   const body = await readBody(request);
-  if (!Array.isArray(body.members)) return json({ error: "invalid_members" }, 400);
+  if (!Array.isArray(body.members)) return json(env, request, { error: "invalid_members" }, 400);
   const rawMembers = body.members as unknown[];
-  if (rawMembers.some((member) => !isPlainObject(member))) return json({ error: "invalid_members" }, 400);
+  if (rawMembers.length > MAX_TEAM_MEMBERS) return json(env, request, { error: "invalid_members" }, 400);
+  if (rawMembers.some((member) => !isPlainObject(member))) return json(env, request, { error: "invalid_members" }, 400);
 
   const members = rawMembers as SnapshotPayload["team"];
   for (const member of members) {
-    if (typeof member.email !== "string" || member.email.trim().length === 0) return json({ error: "invalid_members" }, 400);
-    if (typeof member.role !== "string" || !USER_ROLES.includes(member.role as UserRole)) return json({ error: "invalid_members" }, 400);
+    if (typeof member.email !== "string" || member.email.trim().length === 0) return json(env, request, { error: "invalid_members" }, 400);
+    if (member.email.trim().length > MAX_TEAM_MEMBER_EMAIL_LENGTH) return json(env, request, { error: "invalid_members" }, 400);
+    if (typeof member.role !== "string" || !USER_ROLES.includes(member.role as UserRole)) return json(env, request, { error: "invalid_members" }, 400);
+    if (member.id !== undefined && member.id !== null &&
+        (typeof member.id !== "string" || member.id.length > MAX_TEAM_MEMBER_ID_LENGTH)) {
+      return json(env, request, { error: "invalid_members" }, 400);
+    }
+    if (member.name !== undefined && member.name !== null &&
+        (typeof member.name !== "string" || member.name.length > MAX_TEAM_MEMBER_NAME_LENGTH)) {
+      return json(env, request, { error: "invalid_members" }, 400);
+    }
   }
-  if (members.some((member) => member.role === "OWNER")) return json({ error: "owner_role_unassignable" }, 400);
+  if (members.some((member) => member.role === "OWNER")) return json(env, request, { error: "owner_role_unassignable" }, 400);
   if (members.some((member) => member.role === "ACCOUNT_ADMIN") && !canManageBilling(caller.role)) {
-    return json({ error: "admin_role_forbidden" }, 403);
+    return json(env, request, { error: "admin_role_forbidden" }, 403);
   }
 
   const registry = registryFor(env);
   try {
     await registry.setTeam(members);
   } catch {
-    return json({ error: "invalid_members" }, 400);
+    return json(env, request, { error: "invalid_members" }, 400);
   }
 
   const claims = await registry.claimsFor(
     { email: caller.email, subject: caller.sub, name: caller.name },
     ttlSeconds(env)
   );
-  return json({ ok: true, count: members.length, snapshot: await issueSnapshot(claims, env) });
+  return json(env, request, { ok: true, count: members.length, snapshot: await issueSnapshot(claims, env) });
 }
 
 async function sha256Hex(value: string): Promise<string> {
@@ -244,23 +391,48 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
   const purchaseToken = stringField(body, "purchaseToken");
   const productId = stringField(body, "productId");
 
+  const callerEmail = caller.email.trim().toLowerCase();
   const tokenHash = await sha256Hex(purchaseToken);
   const bindingKey = `purchase_token:${tokenHash}`;
   const existingBinding = await env.AUTH_REGISTRY.get(bindingKey);
-  if (existingBinding && existingBinding.trim().toLowerCase() !== caller.email.trim().toLowerCase()) {
-    return json({ error: "purchase_token_replay", message: "Purchase token already bound to another account" }, 403);
+  if (existingBinding && existingBinding.trim().toLowerCase() !== callerEmail) {
+    return json(env, request, { error: "purchase_token_replay", message: "Purchase token already bound to another account" }, 403);
   }
 
+  // Android sets Play's obfuscatedAccountId to sha256Hex(lowercased email).
   const result = await verifyPlayPurchase(
     env.GOOGLE_SERVICE_ACCOUNT_JSON,
     env.ANDROID_PACKAGE,
     purchaseToken,
-    productId
+    productId,
+    await sha256Hex(callerEmail)
   );
-  if (!result.entitled || !result.tier) return json({ error: "purchase_not_entitled", reason: result.reason }, 402);
+
+  // KV is eventually consistent: another account may have bound this token while Play was queried.
+  const bindingAfterVerify = await env.AUTH_REGISTRY.get(bindingKey);
+  if (bindingAfterVerify && bindingAfterVerify.trim().toLowerCase() !== callerEmail) {
+    return json(env, request, { error: "purchase_token_replay", message: "Purchase token already bound to another account" }, 403);
+  }
 
   const registry = registryFor(env);
-  const existingEntitlement = await registry.entitlementFor(caller.email);
+  if (!result.entitled || !result.tier) {
+    const boundToCaller = (bindingAfterVerify ?? "").trim().toLowerCase() === callerEmail;
+    if (boundToCaller && !NON_DOWNGRADING_REASONS.has(result.reason ?? "")) {
+      // Re-verifying a lapsed/cancelled subscription revokes paid access instead of leaving stale Pro,
+      // but a stored entitlement whose expiry is still in the future stays entitled (Play can report a
+      // not-entitled state transiently) and is left for the expiry check to settle.
+      const existing = await registry.entitlementFor(callerEmail);
+      const recurring = existing.tier === "INDIVIDUAL_PRO" || existing.tier === "ENTERPRISE";
+      const entitledStored = existing.paymentStatus === "ACTIVE" || existing.paymentStatus === "GRACE_PERIOD";
+      const expiryLapsed = existing.expiresAtMs === undefined || existing.expiresAtMs <= Date.now();
+      if (recurring && entitledStored && expiryLapsed) {
+        await registry.setEntitlement(callerEmail, { tier: "FREE", paymentStatus: "CANCELLED", seats: caller.seats }, "play_store");
+      }
+    }
+    return json(env, request, { error: "purchase_not_entitled", reason: result.reason }, 402);
+  }
+
+  const existingEntitlement = await registry.entitlementFor(callerEmail);
   const blocksOverwrite =
     result.tier === "AD_FREE" &&
     (existingEntitlement.tier === "INDIVIDUAL_PRO" || existingEntitlement.tier === "ENTERPRISE") &&
@@ -268,31 +440,44 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
 
   if (!blocksOverwrite) {
     await registry.setEntitlement(
-      caller.email,
-      { tier: result.tier, paymentStatus: "ACTIVE", seats: caller.seats },
+      callerEmail,
+      {
+        tier: result.tier,
+        paymentStatus: result.paymentStatus ?? "ACTIVE",
+        seats: caller.seats,
+        expiresAtMs: result.expiresAtMs,
+      },
       "play_store"
     );
   }
-  await env.AUTH_REGISTRY.put(bindingKey, caller.email.trim().toLowerCase());
+  await env.AUTH_REGISTRY.put(bindingKey, callerEmail);
 
   const claims = await registry.claimsFor(
     { email: caller.email, subject: caller.sub, name: caller.name },
     ttlSeconds(env)
   );
-  return json({ ok: true, snapshot: await issueSnapshot(claims, env), tier: claims.tier });
+  return json(env, request, { ok: true, snapshot: await issueSnapshot(claims, env), tier: claims.tier });
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(env) });
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: responseHeaders(env, request) });
 
     try {
       const path = new URL(request.url).pathname;
       if (path === "/health" && request.method === "GET") {
-        return json({ ok: true, service: "safetylog-auth", version: 1 });
+        return json(env, request, { ok: true, service: "safetylog-auth", version: 1 });
       }
-      if (path === "/v1/auth/exchange" && request.method === "POST") return await exchange(request, env);
-      if (path === "/v1/auth/email" && request.method === "POST") return await emailSignIn(request, env);
+      if (path === "/v1/auth/exchange" && request.method === "POST") {
+        const limited = await enforceAuthRateLimit(env, request, "exchange");
+        if (limited) return limited;
+        return await exchange(request, env);
+      }
+      if (path === "/v1/auth/email" && request.method === "POST") {
+        const limited = await enforceAuthRateLimit(env, request, "email");
+        if (limited) return limited;
+        return await emailSignIn(request, env);
+      }
       if (path === "/v1/admin/credential" && request.method === "POST") return await setCredentialForOwner(request, env);
       if (path === "/v1/admin/credential" && request.method === "DELETE") return await removeCredentialForOwner(request, env);
       if (path === "/v1/auth/refresh" && request.method === "POST") return await refresh(request, env);
@@ -301,15 +486,16 @@ export default {
       if (path === "/v1/admin/entitlement" && request.method === "POST") return await setEntitlement(request, env);
       if (path === "/v1/admin/team" && request.method === "PUT") return await setTeam(request, env);
       if (path === "/v1/purchases/verify" && request.method === "POST") return await verifyPurchase(request, env);
-      return json({ error: "not_found" }, 404);
+      return json(env, request, { error: "not_found" }, 404);
     } catch (error) {
-      if (error instanceof UnauthorizedError) return json({ error: "unauthorized", message: error.message }, 401);
+      if (error instanceof UnauthorizedError) return json(env, request, { error: "unauthorized", message: error.message }, 401);
+      if (error instanceof BadRequestError) return json(env, request, { error: "bad_request", message: error.message }, 400);
       if (error instanceof Error && error.message.startsWith("Missing or invalid") === true) {
-        return json({ error: "bad_request", message: error.message }, 400);
+        return json(env, request, { error: "bad_request", message: error.message }, 400);
       }
-      if (error instanceof Error && error.message === "Invalid JSON body") return json({ error: "bad_request" }, 400);
+      if (error instanceof Error && error.message === "Invalid JSON body") return json(env, request, { error: "bad_request" }, 400);
       console.error("Unhandled auth worker error", error);
-      return json({ error: "internal_error" }, 500);
+      return json(env, request, { error: "internal_error" }, 500);
     }
   },
 };

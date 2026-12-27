@@ -51,6 +51,7 @@ object PackageCrypto {
     fun decrypt(envelopeJson: String, passphrase: String): String {
         val envelope = JSONObject(envelopeJson)
         require(envelope.optString("format") == "safetylog-envelope") { "Unsupported package format" }
+        require(envelope.optInt("version", -1) == ENVELOPE_VERSION) { "Unsupported package version" }
         val kdf = envelope.getJSONObject("kdf")
         require(kdf.optString("name") == "PBKDF2WithHmacSHA256") { "Unsupported key derivation" }
         val iterations = kdf.getInt("iterations")

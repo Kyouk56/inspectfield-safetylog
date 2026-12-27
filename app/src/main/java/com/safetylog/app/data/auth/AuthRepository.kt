@@ -577,6 +577,9 @@ class AuthRepository(
     }
 
     fun updateUserRole(newRole: UserRole) {
+        // Role switching is a developer/test control; release builds take the role from
+        // the signed authorization snapshot and never mutate it locally.
+        if (!TestControls.isEnabled) return
         val currentEmail = _currentUser.value?.email ?: secureStorage.loadUser()?.email
         val sanitizedRole = AuthorizationConfig.sanitizeRole(newRole, currentEmail)
         secureStorage.setActiveRole(sanitizedRole, currentEmail)

@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.sp
 import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.SubscriptionTier
 import com.safetylog.app.data.auth.UserRole
+import com.safetylog.app.ui.components.CHECKING_PLAY_SUBSCRIPTION_TOAST
 import com.safetylog.app.ui.dashboard.DashboardUiState
 import com.safetylog.app.ui.dashboard.DashboardViewModel
 import com.safetylog.app.ui.theme.*
@@ -328,7 +329,7 @@ internal fun SettingsIdentityVaultCard(
                     Spacer(modifier = Modifier.width(12.dp))
                     Column {
                         Text(
-                            text = "Cryptographic Security Vault",
+                            text = "Encrypted Security Vault",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
@@ -336,7 +337,7 @@ internal fun SettingsIdentityVaultCard(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Hardware-backed AES-256 session encryption",
+                            text = "Android Keystore-backed AES-256 session encryption",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
@@ -363,7 +364,7 @@ internal fun SettingsIdentityVaultCard(
             }
 
             Text(
-                text = "Session bearer keys and OAuth non-repudiation signatures are stored in hardware-isolated Android Keystore memory.",
+                text = "Session bearer keys are stored encrypted using Android Keystore-backed keys.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -591,8 +592,13 @@ internal fun SettingsSubscriptionQuotasCard(
                 }
             }
 
+            val usageLimitLabel = when {
+                uiState.isProUser -> "Unlimited"
+                uiState.isAdFree -> "${uiState.freeLimit} monthly"
+                else -> "${uiState.freeLimit} free"
+            }
             Text(
-                text = "Monthly Audit Usage: ${uiState.inspectionsThisMonth} of ${if (uiState.isProUser) "Unlimited" else "${uiState.freeLimit} free"} completed",
+                text = "Monthly Audit Usage: ${uiState.inspectionsThisMonth} of $usageLimitLabel completed",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -668,7 +674,7 @@ internal fun SettingsSubscriptionQuotasCard(
                     Button(
                         onClick = {
                             dashboardViewModel.reactivateSubscription()
-                            Toast.makeText(context, "Balance cleared. Features unlocked!", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, CHECKING_PLAY_SUBSCRIPTION_TOAST, Toast.LENGTH_SHORT).show()
                         },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                         shape = RoundedCornerShape(10.dp),
@@ -677,7 +683,7 @@ internal fun SettingsSubscriptionQuotasCard(
                         Icon(Icons.Default.CreditCard, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Pay Outstanding Balance & Restore Access",
+                            text = if (TestControls.isEnabled) "Pay Outstanding Balance & Restore Access" else "Check Google Play for Active Subscription",
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp,
                             maxLines = 1,

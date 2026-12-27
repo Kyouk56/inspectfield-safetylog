@@ -22,7 +22,15 @@ export interface EntitlementClaim {
   tier: SubscriptionTier;
   paymentStatus: PaymentStatus;
   seats: number;
+  /** Epoch ms after which a recurring subscription no longer grants paid access. */
+  expiresAtMs?: number;
 }
+
+/** Input caps enforced on the team roster endpoint and registry. */
+export const MAX_TEAM_MEMBERS = 500;
+export const MAX_TEAM_MEMBER_ID_LENGTH = 128;
+export const MAX_TEAM_MEMBER_EMAIL_LENGTH = 320;
+export const MAX_TEAM_MEMBER_NAME_LENGTH = 200;
 
 /** Claims carried inside the signed RS256 snapshot JWT. */
 export interface SnapshotPayload {

@@ -57,7 +57,10 @@ data class DashboardUiState(
     val inspectionsThisMonth: Int = 0,
     val freeLimit: Int = 5,
     val isOnline: Boolean = true,
-    val isLoading: Boolean = true
+    val isLoading: Boolean = true,
+    // Server rejected the cached session (repeated 401s): premium entitlements, sharing
+    // and elevated roles stay locked until the user signs in again.
+    val sessionRejected: Boolean = false
 ) {
     val canPreviewLowerRoles: Boolean = authoritativeRole != UserRole.USER
 
@@ -192,11 +195,14 @@ class DashboardViewModel(
         equipmentCoreFlow,
         entitlementFlow,
         authStateFlow,
-        authorizationRepository.snapshot
-    ) { core, entitlement, auth, signed ->
+        authorizationRepository.snapshot,
+        authorizationRepository.sessionRejected
+    ) { core, entitlement, auth, signed, sessionRejectedRaw ->
         // When configured, the server-signed snapshot is the ONLY source of truth.
-        // Local preferences are ignored entirely rather than merged.
-        val authoritative = ServerAuthorization.isConfigured && signed != null
+        // Local preferences are ignored entirely rather than merged. A rejected session
+        // (repeated 401s) trusts nothing local and locks premium features until re-auth.
+        val serverRejected = ServerAuthorization.isConfigured && sessionRejectedRaw
+        val authoritative = ServerAuthorization.isConfigured && signed != null && !serverRejected
         val tier = if (authoritative) signed.tier else entitlement.subscription.tier
         val effective = if (authoritative) signed.effectiveTier else entitlement.subscription.effective
         val payStatus = if (authoritative) signed.paymentStatus else entitlement.subscription.payStatus
@@ -219,7 +225,10 @@ class DashboardViewModel(
         }
 
         val authoritativeRole = if (!TestControls.isEnabled) {
-            if (authoritative) {
+            if (serverRejected) {
+                // A rejected server session has no role until the user signs in again.
+                UserRole.USER
+            } else if (authoritative) {
                 signed.role
             } else if (authUser == null || ServerAuthorization.isConfigured) {
                 // Never let stale legacy persisted roles elevate an unauthenticated/unverified release user.
@@ -228,7 +237,9 @@ class DashboardViewModel(
                 com.safetylog.app.data.auth.AuthorizationConfig.sanitizeRole(naturalRole, authUser.email)
             }
         } else {
-            if (authoritative) {
+            if (serverRejected) {
+                UserRole.USER
+            } else if (authoritative) {
                 signed.role
             } else {
                 com.safetylog.app.data.auth.AuthorizationConfig.sanitizeRole(naturalRole, authUser?.email)
@@ -250,21 +261,33 @@ class DashboardViewModel(
             searchQuery = core.query,
             activeFilter = core.filter,
             // Paid *subscription* in good standing only; AD_FREE removes ads but never
-            // unlocks Pro quotas, matching BillingRepository.isProUser.
-            isProUser = AuthorizationPolicy.isProTier(effective),
+            // unlocks Pro quotas, matching BillingRepository.isProUser. Routed through the
+            // shared policy so a rejected session grants no Pro from local flags.
+            isProUser = AuthorizationPolicy.isProEntitlement(
+                serverConfigured = ServerAuthorization.isConfigured,
+                snapshot = signed,
+                localIsPro = AuthorizationPolicy.isProTier(entitlement.subscription.effective),
+                sessionRejected = sessionRejectedRaw
+            ),
             subscriptionTier = tier,
             effectiveTier = effective,
             paymentStatus = payStatus,
             // Banner gating uses the same rule as the other screens: a cached signed
-            // snapshot can grant ad-free (expired snapshots included), never hides a local
-            // paid grant, and with no snapshot the local billing flag decides.
+            // snapshot can grant ad-free within the bounded offline grace, never hides a
+            // local paid grant, and with no snapshot the local billing flag decides.
             isAdFree = AuthorizationPolicy.resolveEffectiveAdFree(
                 serverConfigured = ServerAuthorization.isConfigured,
                 snapshot = signed,
-                localAdFree = entitlement.subscription.effective.isAdFree
+                localAdFree = entitlement.subscription.effective.isAdFree,
+                sessionRejected = sessionRejectedRaw
             ),
-            canShareBetweenAccounts = effective.allowsSharing,
-            canUseCompanyOAuth = effective.isEnterprise && payStatus.isGoodStanding,
+            canShareBetweenAccounts = AuthorizationPolicy.allowsSharingEntitlement(
+                serverConfigured = ServerAuthorization.isConfigured,
+                snapshot = signed,
+                localAllowsSharing = entitlement.subscription.effective.allowsSharing,
+                sessionRejected = sessionRejectedRaw
+            ),
+            canUseCompanyOAuth = !serverRejected && effective.isEnterprise && payStatus.isGoodStanding,
             companyOAuthConfig = entitlement.team.companyConfig,
             enterpriseSeats = seats,
             teamMembers = members,
@@ -275,7 +298,8 @@ class DashboardViewModel(
             inspectionsThisMonth = entitlement.team.countThisMonth,
             freeLimit = entitlementManager.FREE_MONTHLY_LIMIT,
             isOnline = auth.online,
-            isLoading = false
+            isLoading = false,
+            sessionRejected = serverRejected
         )
     }.stateIn(
         scope = viewModelScope,

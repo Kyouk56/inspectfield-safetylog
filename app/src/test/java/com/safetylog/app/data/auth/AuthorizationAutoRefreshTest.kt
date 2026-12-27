@@ -6,8 +6,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.util.Base64
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AuthorizationAutoRefreshTest {
@@ -287,6 +295,151 @@ class AuthorizationAutoRefreshTest {
         assertEquals(1_800_000L, AuthorizationRepository.refreshDelayMs(300_000L, 50, 1_800_000L))
         assertEquals("negative failure counts behave like zero", 300_000L, AuthorizationRepository.refreshDelayMs(300_000L, -2, 1_800_000L))
         assertEquals("an interval above the cap is clamped", 500L, AuthorizationRepository.refreshDelayMs(1_000L, 0, 500L))
+    }
+
+    @Test
+    fun sessionRejectedIsSetByLoopRejectionClearsSnapshotAndResetsOnNewSnapshot() = runTest {
+        val token = signedSnapshotToken()
+        var transportResponse = TransportResponse(200, "{\"snapshot\":\"$token\"}")
+        val transport = ScriptedTransport { transportResponse }
+        val store = FakeSnapshotStore()
+        val repository = AuthorizationRepository(
+            api = AuthorizationApi(transport),
+            snapshotStore = store,
+            publicKeySpkiBase64 = snapshotPublicKey
+        )
+
+        // Sign-in stores the snapshot.
+        assertTrue(repository.exchange("google-id-token", "nonce-1") is ApiResult.Success)
+        assertNotNull(repository.snapshot.value)
+        assertFalse(repository.sessionRejected.value)
+        assertEquals(token, store.token)
+
+        // The server starts rejecting the cached snapshot (401).
+        transportResponse = TransportResponse(401, "{\"error\":\"unauthorized\"}")
+        val job = backgroundScope.launch {
+            AuthorizationRepository.runAutoRefreshLoop(
+                intervalMs = 1_000L,
+                hasSnapshot = { repository.snapshot.value != null },
+                refresh = { repository.refresh() },
+                maxBackoffMs = 8_000L,
+                // Same wiring AuthorizationRepository.startAutoRefresh uses.
+                onSessionRejected = { repository.rejectSession() }
+            )
+        }
+        repeat(3) {
+            advanceTimeBy(1_000L)
+            runCurrent()
+        }
+        assertTrue("three consecutive 401s must mark the session rejected", repository.sessionRejected.value)
+        assertNull("the rejected snapshot must be dropped from memory", repository.snapshot.value)
+        assertNull("the rejected snapshot must be dropped from storage", store.token)
+
+        // A new successful sign-in stores a fresh snapshot and clears the rejected state.
+        transportResponse = TransportResponse(200, "{\"snapshot\":\"$token\"}")
+        assertTrue(repository.exchange("google-id-token", "nonce-2") is ApiResult.Success)
+        assertFalse(repository.sessionRejected.value)
+        assertNotNull(repository.snapshot.value)
+        assertEquals(token, store.token)
+        job.cancel()
+    }
+
+    @Test
+    fun rejectedSessionWiringClearsSnapshotAndNewSnapshotGenerationWakesLoop() = runTest {
+        var snapshotPresent = true
+        var sessionRejected = false
+        var serverHealthy = false
+        val generation = MutableStateFlow(0L)
+        var refreshCalls = 0
+        val job = backgroundScope.launch {
+            AuthorizationRepository.runAutoRefreshLoop(
+                intervalMs = 1_000L,
+                hasSnapshot = { snapshotPresent },
+                refresh = {
+                    refreshCalls++
+                    if (serverHealthy) ApiResult.Success(accepted) else ApiResult.HttpError(401, "snapshot expired")
+                },
+                maxBackoffMs = 8_000L,
+                snapshotGeneration = generation,
+                onSessionRejected = {
+                    // Mirrors AuthorizationRepository.rejectSession(): clear + mark rejected.
+                    snapshotPresent = false
+                    sessionRejected = true
+                }
+            )
+        }
+
+        repeat(3) {
+            advanceTimeBy(1_000L)
+            runCurrent()
+        }
+        assertEquals(3, refreshCalls)
+        assertTrue(sessionRejected)
+        assertFalse(snapshotPresent)
+
+        // While no snapshot is cached the loop polls but never refreshes.
+        advanceTimeBy(5_000L)
+        runCurrent()
+        assertEquals(3, refreshCalls)
+
+        // New sign-in: snapshot stored, rejection cleared, generation wakes the backed-off
+        // loop immediately instead of waiting out the interval.
+        serverHealthy = true
+        snapshotPresent = true
+        sessionRejected = false
+        generation.value = 1L
+        runCurrent()
+        assertEquals("generation bump must wake the loop right away", 4, refreshCalls)
+
+        // Success resets the streak and backoff: the next refresh runs at the base interval.
+        advanceTimeBy(999L)
+        runCurrent()
+        assertEquals(4, refreshCalls)
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(5, refreshCalls)
+        job.cancel()
+    }
+
+    private val snapshotKeyPair = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+    private val snapshotPublicKey = Base64.getEncoder().encodeToString(snapshotKeyPair.public.encoded)
+
+    private fun encodeSegment(value: String): String =
+        Base64.getUrlEncoder().withoutPadding().encodeToString(value.toByteArray(Charsets.UTF_8))
+
+    private fun signedSnapshotToken(expOffsetSeconds: Long = 900): String {
+        val nowSeconds = System.currentTimeMillis() / 1000
+        val claims = JSONObject()
+            .put("v", 1)
+            .put("sub", "google-123")
+            .put("email", "inspector@example.com")
+            .put("role", "MANAGER")
+            .put("tier", "INDIVIDUAL_PRO")
+            .put("effectiveTier", "INDIVIDUAL_PRO")
+            .put("paymentStatus", "ACTIVE")
+            .put("seats", 1)
+            .put("iat", nowSeconds)
+            .put("exp", nowSeconds + expOffsetSeconds)
+            .toString()
+        val input = "${encodeSegment("{\"alg\":\"RS256\",\"typ\":\"JWT\"}")}.${encodeSegment(claims)}"
+        val signature = Signature.getInstance("SHA256withRSA").apply {
+            initSign(snapshotKeyPair.private)
+            update(input.toByteArray(Charsets.US_ASCII))
+        }.sign()
+        return "$input.${Base64.getUrlEncoder().withoutPadding().encodeToString(signature)}"
+    }
+
+    private class ScriptedTransport(private val responder: () -> TransportResponse) : AuthorizationTransport {
+        override suspend fun request(method: String, path: String, body: String?, bearer: String?): TransportResponse =
+            responder()
+    }
+
+    private class FakeSnapshotStore(initial: String? = null) : AuthorizationSnapshotStore {
+        var token: String? = initial
+        override fun getSnapshotToken(): String? = token
+        override fun setSnapshotToken(token: String?) {
+            this.token = token
+        }
     }
 
     @Test

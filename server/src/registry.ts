@@ -7,6 +7,7 @@ import {
   PAYMENT_STATUSES,
   SnapshotPayload,
   SUBSCRIPTION_TIERS,
+  SubscriptionTier,
   TeamMemberClaim,
   USER_ROLES,
   UserRole,
@@ -150,19 +151,22 @@ export class Registry {
       entitlement.expiresAtMs !== undefined && entitlement.expiresAtMs <= Date.now();
     // Lifetime AD_FREE ownership is authoritative: it grants AD_FREE whatever the stored status is.
     const adFree = ownsAdFree(entitlement);
+    const effectiveTier: SubscriptionTier = statusEntitled && !expired
+      ? (entitlement.tier === "FREE" && adFree ? "AD_FREE" : entitlement.tier)
+      : (adFree ? "AD_FREE" : "FREE");
     return {
       v: 1,
       sub: identity.subject,
       email,
       name: identity.name,
       role,
-      // A stored FREE tier that owns the lifetime product reports AD_FREE; recurring tiers keep
-      // their stored tier and expose the fallback through effectiveTier.
-      tier: entitlement.tier === "FREE" && adFree ? "AD_FREE" : entitlement.tier,
-      effectiveTier: statusEntitled && !expired
-        ? (entitlement.tier === "FREE" && adFree ? "AD_FREE" : entitlement.tier)
-        : (adFree ? "AD_FREE" : "FREE"),
-      paymentStatus: expired ? "CANCELLED" : entitlement.paymentStatus,
+      // `tier` reports the realized tier (client banners key off it), so a lapsed recurring
+      // subscription that falls back to AD_FREE never reads as a FREE account; a lapsed recurring
+      // tier without the lifetime product keeps its stored tier for display.
+      tier: effectiveTier === "AD_FREE" ? "AD_FREE" : entitlement.tier,
+      effectiveTier,
+      // A lapsed ACTIVE/GRACE_PERIOD expiry reports CANCELLED; a stored PAYMENT_FAILED is kept.
+      paymentStatus: expired && statusEntitled ? "CANCELLED" : entitlement.paymentStatus,
       seats: entitlement.seats,
       team,
       iat: now,

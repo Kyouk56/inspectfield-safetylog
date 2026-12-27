@@ -18,7 +18,7 @@ import {
   isRecurringTier,
   ownsAdFree,
 } from "./types";
-import { PurchaseVerdictCode, PurchaseVerification, verifyPlayPurchase } from "./play";
+import { AD_FREE_PRODUCT_ID, PurchaseVerdictCode, PurchaseVerification, verifyPlayPurchase } from "./play";
 
 export interface Env {
   AUTH_REGISTRY: KVNamespace;
@@ -47,7 +47,7 @@ const utf8Decoder = new TextDecoder();
 const CORS_METHODS = "GET, POST, PUT, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS = "Authorization, Content-Type";
 // Sized so a max roster (500 members at the field caps below) fits even when every field holds
-// 3-byte UTF-8 characters: ~979 KiB worst case, so 1 MiB leaves headroom.
+// 3-byte UTF-8 characters: ~991 KiB worst case, so 1 MiB leaves headroom.
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_FIELD_LENGTHS: Record<string, number> = {
   email: 320,
@@ -74,6 +74,15 @@ const NON_DOWNGRADING_REASONS = new Set([
 ]);
 // Verdicts that mean the bound purchase itself lapsed, so a stored entitlement may be revoked.
 const DOWNGRADING_CODES = new Set<PurchaseVerdictCode>(["not_entitled", "not_found"]);
+// Validation errors registry.setTeam raises for client-supplied input.
+const TEAM_VALIDATION_ERRORS = new Set([
+  "invalid_members",
+  "invalid_team_members",
+  "invalid_team_member",
+  "invalid_team_member_email",
+  "invalid_team_member_role",
+  "owner_role_unassignable",
+]);
 
 /** A client-input error that maps to a 400 response with a message. */
 class BadRequestError extends Error {}
@@ -95,6 +104,8 @@ function responseHeaders(env: Env, request: Request): Record<string, string> {
     return headers;
   }
   headers["Vary"] = "Origin";
+  // Let allowlisted browser clients read the rate-limit retry hint on 429 responses.
+  headers["Access-Control-Expose-Headers"] = "Retry-After";
   const origin = request.headers.get("Origin");
   if (origin && allowed.includes(origin)) headers["Access-Control-Allow-Origin"] = origin;
   return headers;
@@ -400,14 +411,16 @@ async function setEntitlement(request: Request, env: Env): Promise<Response> {
   if (!SUBSCRIPTION_TIERS.includes(tier)) return json(env, request, { error: "invalid_tier" }, 400);
   if (!PAYMENT_STATUSES.includes(paymentStatus)) return json(env, request, { error: "invalid_payment_status" }, 400);
 
-  // Lifetime AD_FREE ownership is not an admin-settable field: an overwrite must not drop it.
   const existing = await registry.entitlementFor(email);
+  // Lifetime AD_FREE ownership is preserved on AD_FREE/recurring writes so a tier change keeps the
+  // perk; an admin write of tier FREE deliberately revokes it (no marker is written).
+  const preserveAdFree = ownsAdFree(existing) && (tier === "AD_FREE" || isRecurringTier(tier));
   // Editing seats/status on the same recurring tier must not silently drop its Play expiry, or the
   // subscription would look perpetual. A tier change clears the stale expiry instead.
   const expiresAtMs = isRecurringTier(tier) && tier === existing.tier ? existing.expiresAtMs : undefined;
   await registry.setEntitlement(
     email,
-    { tier, paymentStatus, seats, expiresAtMs, hasAdFree: ownsAdFree(existing) ? true : undefined },
+    { tier, paymentStatus, seats, expiresAtMs, hasAdFree: preserveAdFree ? true : undefined },
     caller.email
   );
   return json(env, request, { ok: true, email, tier, paymentStatus });
@@ -453,8 +466,13 @@ async function setTeam(request: Request, env: Env): Promise<Response> {
   const registry = registryFor(env);
   try {
     await registry.setTeam(members);
-  } catch {
-    return json(env, request, { error: "invalid_members" }, 400);
+  } catch (error) {
+    // Only registry validation errors are client errors; KV/storage failures must surface as 500.
+    const message = error instanceof Error ? error.message : "";
+    if (TEAM_VALIDATION_ERRORS.has(message)) {
+      return json(env, request, { error: message === "owner_role_unassignable" ? message : "invalid_members" }, 400);
+    }
+    throw error;
   }
 
   const claims = await registry.claimsFor(
@@ -472,7 +490,11 @@ async function sha256Hex(value: string): Promise<string> {
 async function verifyPurchase(request: Request, env: Env): Promise<Response> {
   const caller = await requireSnapshot(request, env);
   const callerEmail = caller.email.trim().toLowerCase();
-  // Cap Play verification per account before any Google call is made.
+  const body = await readBody(request);
+  const purchaseToken = stringField(body, "purchaseToken");
+  const productId = stringField(body, "productId");
+  // Cap Play verification per account before any Google call is made, but after body validation
+  // so malformed requests (400) do not burn the caller's quota.
   const limited = await enforceRateLimit(
     env,
     request,
@@ -481,9 +503,6 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
     purchaseVerifyRateLimitConfig(env)
   );
   if (limited) return limited;
-  const body = await readBody(request);
-  const purchaseToken = stringField(body, "purchaseToken");
-  const productId = stringField(body, "productId");
 
   const tokenHash = await sha256Hex(purchaseToken);
   const bindingKey = `purchase_token:${tokenHash}`;
@@ -519,15 +538,29 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
     }
     const boundToCaller = (bindingAfterVerify ?? "").trim().toLowerCase() === callerEmail;
     if (boundToCaller && DOWNGRADING_CODES.has(result.code)) {
-      // Re-verifying a lapsed/cancelled subscription revokes paid access instead of leaving stale Pro,
+      // Re-verifying a lapsed/cancelled purchase revokes paid access instead of leaving stale Pro,
       // but a stored entitlement whose expiry is still in the future stays entitled (Play can report a
       // not-entitled state transiently) and is left for the expiry check to settle.
       const existing = await registry.entitlementFor(callerEmail);
-      const recurring = existing.tier === "INDIVIDUAL_PRO" || existing.tier === "ENTERPRISE";
+      const recurring = isRecurringTier(existing.tier);
       const entitledStored = existing.paymentStatus === "ACTIVE" || existing.paymentStatus === "GRACE_PERIOD";
-      const expiryLapsed = existing.expiresAtMs === undefined || existing.expiresAtMs <= Date.now();
-      if (recurring && entitledStored && expiryLapsed) {
-        // A lifetime AD_FREE purchase survives a Pro lapse; otherwise fall back to FREE.
+      const expiryInFuture = existing.expiresAtMs !== undefined && existing.expiresAtMs > Date.now();
+      if (productId === AD_FREE_PRODUCT_ID && ownsAdFree(existing)) {
+        // A refunded/revoked lifetime AD_FREE purchase removes lifetime ownership so ad-free is
+        // revocable. A recurring tier still in force survives with only the marker removed;
+        // otherwise the account falls back to FREE. Seats come from the stored record.
+        const keepRecurring = recurring && entitledStored && (expiryInFuture || existing.expiresAtMs === undefined);
+        const revoked = keepRecurring
+          ? {
+              tier: existing.tier,
+              paymentStatus: existing.paymentStatus,
+              seats: existing.seats,
+              expiresAtMs: existing.expiresAtMs,
+            }
+          : { tier: "FREE" as const, paymentStatus: "CANCELLED" as const, seats: existing.seats };
+        await registry.setEntitlement(callerEmail, revoked, "play_store");
+      } else if (recurring && entitledStored && !expiryInFuture) {
+        // A lapsed Pro/Enterprise downgrades; a still-owned lifetime AD_FREE survives the lapse.
         // Seats come from the stored record, not the (up to a TTL old) caller snapshot.
         const downgrade = ownsAdFree(existing)
           ? { tier: "AD_FREE" as const, paymentStatus: "ACTIVE" as const, seats: existing.seats, hasAdFree: true }

@@ -36,7 +36,7 @@ key, so tampering with local preferences can no longer elevate a role or buy a t
 | Owner identity | email string comparison on device | verified Google ID token email vs `OWNER_EMAILS` on server |
 | Privileged mutations | UI / ViewModel checks on local role | additionally require online + valid signed snapshot |
 | Play purchases | trusted locally | purchase token verified via Play Developer API by server |
-| Offline field use | fully local | inspections still fully offline; only privileged changes need a connection |
+| Offline field use | fully local | inspections still fully offline; read-only entitlements honored from the cached snapshot for up to 24h after its expiry, then fall back / re-auth; only privileged changes need connectivity |
 
 If the server is not configured, opt-in test builds (`TestControls.isEnabled`, enabled only for debug builds built with `-PenableTestControls=true` or `SAFETYLOG_ENABLE_TEST_CONTROLS=true`) keep the legacy local behavior. Default debug builds and public release builds with no `AUTH_API_BASE_URL` fail closed:
 the app is usable for inspections but no privileged action is possible.
@@ -62,11 +62,11 @@ Optional Worker `[vars]` tuning (all omitted by default; see `server/wrangler.ex
 | Variable | Default | Effect |
 |---|---|---|
 | `REFRESH_GRACE_SECONDS` | `86400` (24h) | Seconds an expired snapshot can still be exchanged at `/v1/auth/refresh` (clamped 60..604800) |
-| `AUTH_RATE_LIMIT_MAX` | `20` | Max `/v1/auth/email` + `/v1/auth/exchange` requests per client IP per window |
+| `AUTH_RATE_LIMIT_MAX` | `20` | Max `/v1/auth/email` + `/v1/auth/exchange` requests per client IP per window (clamped 1..10000) |
 | `AUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds (clamped 10..3600) |
-| `PURCHASE_VERIFY_RATE_LIMIT_MAX` | `20` | Max `/v1/purchases/verify` requests per account (email hash) per window, checked before Play is called |
+| `PURCHASE_VERIFY_RATE_LIMIT_MAX` | `20` | Max `/v1/purchases/verify` requests per account (email hash) per window, checked after request validation and before Play is called (clamped 1..10000) |
 | `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds for purchase verification (clamped 10..3600) |
-| `ALLOWED_ORIGINS` | unset (`*`) | Optional comma-separated CORS origin allowlist; unset keeps the wildcard for the mobile client |
+| `ALLOWED_ORIGINS` | unset (`*`) | Optional comma-separated CORS origin allowlist; unset keeps the wildcard for the mobile client (when set, responses add `Access-Control-Expose-Headers: Retry-After`) |
 
 Then add to `gradle.properties`, or supply as environment variables / CLI `-P` properties
 (precedence: `-P` > env > `gradle.properties`) for every build that should use
@@ -125,11 +125,16 @@ Server-side hardening on these routes (all fail closed):
   credential has been deleted (401 `Credential revoked`), and accepts expired snapshots only
   within `REFRESH_GRACE_SECONDS` (default 86400 = 24h).
 - `/v1/auth/email` and `/v1/auth/exchange` are rate limited per client IP
-  (`AUTH_RATE_LIMIT_MAX` default 20 / `AUTH_RATE_LIMIT_WINDOW_SECONDS` default 60, 429 + `Retry-After`).
-- `/v1/purchases/verify` is rate limited per account after snapshot auth and before any Play
-  call: the fixed-window bucket is keyed by the SHA-256 of the caller's (lowercased) snapshot
-  email (`PURCHASE_VERIFY_RATE_LIMIT_MAX` default 20 / `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS`
-  default 60, 429 `{error: "rate_limited"}` + `Retry-After`).
+  (`AUTH_RATE_LIMIT_MAX` default 20, clamped 1..10000 / `AUTH_RATE_LIMIT_WINDOW_SECONDS`
+  default 60, clamped 10..3600, 429 + `Retry-After`). When `ALLOWED_ORIGINS` is configured,
+  responses also carry `Access-Control-Expose-Headers: Retry-After` so browser clients can
+  read the retry hint.
+- `/v1/purchases/verify` is rate limited per account after snapshot auth and request-body
+  validation (so malformed `400`s do not burn quota), and before any Play call: the
+  fixed-window bucket is keyed by the SHA-256 of the caller's (lowercased) snapshot
+  email (`PURCHASE_VERIFY_RATE_LIMIT_MAX` default 20, clamped 1..10000 /
+  `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS` default 60, clamped 10..3600, 429
+  `{error: "rate_limited"}` + `Retry-After`).
 - `/v1/purchases/verify` expects the app to set Play `BillingFlowParams.setObfuscatedAccountId(sha256Hex(email.trim().toLowerCase()))`;
   a mismatch with Play's `obfuscatedExternalAccountId` is rejected as `Account mismatch`
   (legacy purchases without an account id are accepted). Recurring subscriptions carry Play's
@@ -145,39 +150,58 @@ Server-side hardening on these routes (all fail closed):
   unavailable"`: unusable private key, Google OAuth token failure, Play 401/403/5xx after the
   single token retry, network error). A `503` — of either kind — never modifies the stored
   entitlement and never binds the token; it is never a `500`. Only `not_entitled`/`not_found`
-  on a bound token with a lapsed stored expiry can downgrade.
+  on a token bound to the caller can modify the stored entitlement: a lapsed recurring tier
+  downgrades and a bound `AD_FREE` token revokes lifetime ownership (see below).
 - Lifetime `AD_FREE` is stored as `hasAdFree` on the entitlement record (not a snapshot claim).
   It survives a later Pro/Enterprise purchase and a Pro lapse/expiry: the downgrade writes
   `AD_FREE/ACTIVE`, and an already-expired stored Pro no longer blocks a new `AD_FREE`
   purchase. Ownership is `hasAdFree === true` or a legacy
   record written as `tier: AD_FREE` before the marker existed (`ownsAdFree()`, `src/types.ts`),
   and `claimsFor` treats it as authoritative whatever the stored status says: a record that
-  owns `AD_FREE` always reports `effectiveTier: AD_FREE`, with `tier: AD_FREE` when the stored
-  tier is `FREE` (a `{tier: FREE, paymentStatus: CANCELLED, hasAdFree: true}` admin write or a
-  `{tier: AD_FREE, paymentStatus: CANCELLED}` record both still snap to `AD_FREE`). An expired
-  recurring record keeps its stored `tier` (`INDIVIDUAL_PRO` / `ENTERPRISE`) and reports
-  `effectiveTier: AD_FREE` with `paymentStatus: CANCELLED` when it owns the lifetime product
-  (`effectiveTier: FREE` otherwise).
+  owns `AD_FREE` always reports `effectiveTier: AD_FREE` and `tier: AD_FREE`, so a lapsed
+  `INDIVIDUAL_PRO` / `ENTERPRISE` that falls back to the lifetime product reports
+  `tier: AD_FREE, effectiveTier: AD_FREE, paymentStatus: CANCELLED` (and a
+  `{tier: FREE, paymentStatus: CANCELLED, hasAdFree: true}` or
+  `{tier: AD_FREE, paymentStatus: CANCELLED}` record snaps to `AD_FREE`). A recurring tier is
+  reported as `tier` only while it is the effective tier; an expired recurring record without
+  the lifetime product keeps its stored `tier` (`INDIVIDUAL_PRO` / `ENTERPRISE`) with
+  `effectiveTier: FREE`. A lapsed expiry masks `paymentStatus` to `CANCELLED` only when the
+  stored status was entitled (`ACTIVE` / `GRACE_PERIOD`); a stored `PAYMENT_FAILED` is reported
+  as-is.
+  Ownership is revocable: re-verifying a bound `AD_FREE` token that Play reports as
+  `not_entitled` / `not_found` (refund or revocation) clears `hasAdFree` — an active/grace
+  recurring tier that has not expired survives with the marker removed, otherwise the record
+  becomes `{tier: FREE, paymentStatus: CANCELLED}` with the stored seat count. A Pro token
+  lapse never clears a still-owned lifetime `AD_FREE` (it downgrades to `AD_FREE`).
   Verifying `AD_FREE` while a recurring tier is in force only records the marker (tier, status,
-  seats and expiry are left alone); `POST /v1/admin/entitlement` preserves the marker when it
-  rewrites a record that owns it, and when it rewrites the same recurring tier it carries the
-  stored `expiresAtMs` forward (a seat/status edit cannot strip a subscription's expiry);
-  changing tier clears the stale expiry. Purchase grants and lapse downgrades use the stored
-  seat count, not the caller snapshot's.
+  seats and expiry are left alone); `POST /v1/admin/entitlement` preserves the marker on
+  `AD_FREE` or recurring writes, and an admin write of `tier: FREE` deliberately revokes
+  lifetime ownership (no marker is stored). When it rewrites the same recurring tier it also
+  carries the stored `expiresAtMs` forward (a seat/status edit cannot strip a subscription's
+  expiry); changing tier clears the stale expiry. Purchase grants and lapse downgrades use the
+  stored seat count, not the caller snapshot's.
 - Request bodies are capped at 1 MiB of UTF-8 bytes (fits a 500-member roster at the field
-  caps, ~979 KiB worst case with 3-byte CJK characters in every field); the count is taken
+  caps, ~991 KiB worst case with 3-byte CJK characters in every field); the count is taken
   while the body streams, so a missing or understated `Content-Length` cannot smuggle a larger
   body, and a body past the cap gets `400 bad_request`. Team member `id`/`name`/`email` values
   with C0 control characters (`\u0000-\u001F`, `\u007F`) or lone UTF-16 surrogates are rejected
   (`400 invalid_members`), so JSON escaping (`\uXXXX`, 6 bytes per unit) can never expand a
   max-length roster past the cap. Numeric env vars that are blank or
-  non-numeric fall back to their defaults.
+  non-numeric fall back to their defaults; rate-limit maxima clamp to 1..10000 and windows to
+  10..3600.
 
 ## Offline behavior
 
-- **Read-only UI** uses the cached signed snapshot even offline, until `exp`.
-- **Privileged mutations** (tier/billing/seats/OAuth settings/team CRUD) are denied when
-  offline or when no valid snapshot exists — `AuthorizationPolicy.privilegedActionAllowed`.
+- **Snapshot TTL** is 15 minutes (`SNAPSHOT_TTL_SECONDS` default 900). `REFRESH_GRACE_SECONDS`
+  (default 86400 = 24h) is the server-side grace: an expired snapshot can still be exchanged
+  at `/v1/auth/refresh` for a fresh one within 24h of its `exp`.
+- **Read-only UI** uses the cached signed snapshot offline while it is unexpired, and — as a
+  bounded client-side offline grace — for up to **24h after `exp`** (`now <= exp + 86400s`).
+  After that offline grace the cached snapshot no longer grants entitlements or ad-free; the
+  app falls back to local state and re-authenticates when back online.
+- **Privileged mutations** (tier/billing/seats/OAuth settings/team CRUD) still require an
+  **unexpired** snapshot and connectivity; the 24h offline grace never applies to them —
+  `AuthorizationPolicy.privilegedActionAllowed`.
 - **Inspections and equipment logging** remain fully offline; the policy is not applied there.
 - On sign-in the app exchanges the Google ID token for a snapshot; if the server is
   unreachable the user is signed in as USER locally (offline inspections still work).

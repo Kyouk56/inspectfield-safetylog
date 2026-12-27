@@ -1,5 +1,6 @@
 package com.safetylog.app.ui.dashboard
 
+import android.widget.Toast
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -29,6 +30,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
@@ -38,9 +40,68 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.SubscriptionTier
+import com.safetylog.app.ui.components.CHECKING_PLAY_SUBSCRIPTION_TOAST
 import com.safetylog.app.ui.components.ComplianceLabels
 import com.safetylog.app.ui.theme.*
 import com.safetylog.app.util.TestControls
+
+/**
+ * Shown once the authorization server has rejected the cached session (repeated 401s):
+ * premium entitlements, sharing and elevated roles stay locked until the user signs in
+ * again, so the app surfaces the state instead of falling back to local paid flags.
+ */
+@Composable
+internal fun SessionExpiredBanner(onSignInAgain: () -> Unit) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(3.dp, RoundedCornerShape(16.dp)),
+        colors = CardDefaults.cardColors(containerColor = StatusDeficient.copy(alpha = 0.12f)),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.5.dp, StatusDeficient)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.Lock,
+                    contentDescription = null,
+                    tint = StatusDeficient,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "SESSION EXPIRED — SIGN IN AGAIN",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = StatusDeficient
+                )
+            }
+            Text(
+                text = "The authorization server rejected this session. Premium features, cross-account sharing and elevated roles stay locked until you sign in again.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Button(
+                onClick = onSignInAgain,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                shape = RoundedCornerShape(8.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = StatusDeficient)
+            ) {
+                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Sign in again",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+            }
+        }
+    }
+}
 
 @Composable
 internal fun SubscriptionDelinquencyBanner(
@@ -49,6 +110,7 @@ internal fun SubscriptionDelinquencyBanner(
     onReactivateSubscription: () -> Unit,
     onShowPaywall: () -> Unit
 ) {
+    val context = LocalContext.current
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -101,6 +163,11 @@ internal fun SubscriptionDelinquencyBanner(
             Button(
                 onClick = {
                     if (paymentStatus == PaymentStatus.PAYMENT_FAILED) {
+                        // Release cannot charge a card in-app: the action re-queries Google
+                        // Play, so the toast tells the payer where the check happens.
+                        if (!TestControls.isEnabled) {
+                            Toast.makeText(context, CHECKING_PLAY_SUBSCRIPTION_TOAST, Toast.LENGTH_SHORT).show()
+                        }
                         onReactivateSubscription()
                     } else {
                         onShowPaywall()

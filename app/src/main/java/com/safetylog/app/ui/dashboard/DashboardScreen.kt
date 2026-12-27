@@ -368,6 +368,13 @@ fun DashboardScreen(
             contentPadding = PaddingValues(start = 12.dp, top = 10.dp, end = 12.dp, bottom = 100.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            // Rejected server session: premium entitlements stay locked until re-auth.
+            if (uiState.sessionRejected) {
+                item {
+                    SessionExpiredBanner(onSignInAgain = viewModel::signOut)
+                }
+            }
+
             // Delinquency / Past-Due / Cancelled Alert Banner
             if (uiState.isSubscriptionDelinquentOrCancelled) {
                 item {

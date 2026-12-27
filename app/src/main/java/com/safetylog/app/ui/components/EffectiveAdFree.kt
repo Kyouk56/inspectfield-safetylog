@@ -13,10 +13,10 @@ import kotlinx.coroutines.flow.flowOf
 
 /**
  * Banner-ad suppression for screens that only hold the local billing flow: a cached signed
- * snapshot's effective tier can grant ad-free (expired snapshots included, so an offline
- * paid user keeps it), a local paid grant is never hidden, and with no snapshot the local
- * ad-free flag decides — all decided by [AuthorizationPolicy.resolveEffectiveAdFree]
- * (shared with the dashboard and inspection screens).
+ * snapshot's effective tier can grant ad-free while it is within the bounded offline grace,
+ * a local paid grant is never hidden, and with no snapshot the local ad-free flag decides —
+ * all decided by [AuthorizationPolicy.resolveEffectiveAdFree] (shared with the dashboard
+ * and inspection screens). A server-rejected session grants no ad-free at all.
  */
 @Composable
 internal fun rememberEffectiveAdFree(localAdFree: Boolean): Boolean {
@@ -27,10 +27,46 @@ internal fun rememberEffectiveAdFree(localAdFree: Boolean): Boolean {
     val snapshotFlow = remember(authorizationRepository) {
         authorizationRepository?.snapshot ?: flowOf<AuthorizationSnapshot?>(null)
     }
+    val rejectedFlow = remember(authorizationRepository) {
+        authorizationRepository?.sessionRejected ?: flowOf(false)
+    }
     val snapshot by snapshotFlow.collectAsStateWithLifecycle(initialValue = authorizationRepository?.snapshot?.value)
+    val sessionRejected by rejectedFlow.collectAsStateWithLifecycle(
+        initialValue = authorizationRepository?.sessionRejected?.value == true
+    )
     return AuthorizationPolicy.resolveEffectiveAdFree(
         serverConfigured = ServerAuthorization.isConfigured,
         snapshot = snapshot,
-        localAdFree = localAdFree
+        localAdFree = localAdFree,
+        sessionRejected = sessionRejected
+    )
+}
+
+/**
+ * Cross-account sharing gating for screens that only hold the local billing flow, using
+ * the same authoritative snapshot rule as the dashboard ([AuthorizationPolicy.allowsSharingEntitlement]);
+ * a server-rejected session grants no sharing until sign-in stores a new snapshot.
+ */
+@Composable
+internal fun rememberAuthoritativeSharing(localAllowsSharing: Boolean): Boolean {
+    val context = LocalContext.current
+    val authorizationRepository = remember(context) {
+        (context.applicationContext as? SafetyLogApp)?.authorizationRepository
+    }
+    val snapshotFlow = remember(authorizationRepository) {
+        authorizationRepository?.snapshot ?: flowOf<AuthorizationSnapshot?>(null)
+    }
+    val rejectedFlow = remember(authorizationRepository) {
+        authorizationRepository?.sessionRejected ?: flowOf(false)
+    }
+    val snapshot by snapshotFlow.collectAsStateWithLifecycle(initialValue = authorizationRepository?.snapshot?.value)
+    val sessionRejected by rejectedFlow.collectAsStateWithLifecycle(
+        initialValue = authorizationRepository?.sessionRejected?.value == true
+    )
+    return AuthorizationPolicy.allowsSharingEntitlement(
+        serverConfigured = ServerAuthorization.isConfigured,
+        snapshot = snapshot,
+        localAllowsSharing = localAllowsSharing,
+        sessionRejected = sessionRejected
     )
 }

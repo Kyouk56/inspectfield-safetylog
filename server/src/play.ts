@@ -14,8 +14,9 @@ const SUBSCRIPTION_SKUS: Record<string, SubscriptionTier> = {
   safetylog_pro_monthly_99: "INDIVIDUAL_PRO",
   safetylog_enterprise_monthly_seat: "ENTERPRISE",
 };
+export const AD_FREE_PRODUCT_ID = "safetylog_adfree_299";
 const PRODUCT_SKUS: Record<string, SubscriptionTier> = {
-  safetylog_adfree_299: "AD_FREE",
+  [AD_FREE_PRODUCT_ID]: "AD_FREE",
 };
 
 export type PlayPaymentStatus = "ACTIVE" | "GRACE_PERIOD";

@@ -11,7 +11,7 @@
 - J1.1 Google sign-in -> server verifies ID token -> snapshot issued; role/tier from KV.
 - J1.2 Email inspector sign-in (PBKDF2) -> snapshot; wrong password rejected.
 - J1.3 Owner creates/revokes inspector credential; role sync.
-- J1.4 Offline refresh within 15-min TTL; expired snapshot rejected; 24h grace refresh (`REFRESH_GRACE_SECONDS` default 86400).
+- J1.4 Offline refresh within 15-min TTL; expired snapshot rejected for privileged mutations; 24h server grace refresh (`REFRESH_GRACE_SECONDS` default 86400) and bounded 24h client offline grace for read-only entitlements after `exp`, then fallback/re-auth.
 - J1.5 Sign-out clears session; no token leak in UI.
 
 ### J2 Equipment CRUD
@@ -48,7 +48,7 @@
 ### J7 Billing
 - J7.1 Play purchase -> entitlement granted only via server verification.
 - J7.2 Lapsed subscription demotes to Free.
-- J7.3 Refunded ad-free license cleared.
+- J7.3 Refunded ad-free license cleared (bound `safetylog_adfree_299` token re-verifying as not entitled revokes lifetime ownership; active Pro kept without the marker).
 - J7.4 Purchase-token replay blocked cross-account.
 
 ### J8 Admin / Roles

@@ -30,13 +30,27 @@ enum class PurchaseVerificationAction {
  *  - 429: rate limited; the answer will come on a later attempt.
  *  - Any other status, InvalidResponse (signed-out payer has no snapshot) or
  *    NetworkError (server unreachable) proves nothing about the purchase.
- * When the server is configured the signed snapshot still overrides the local tier
- * wherever it is consulted, so a kept grant is reconciled by the next refresh/verification.
+ * When the server is configured the signed snapshot overrides the local tier wherever it
+ * is consulted, so a kept grant is not authoritative. No refresh reconciles a purchase
+ * verdict: the app re-requests verification with bounded in-process retries after KEEP,
+ * and a verification that could not start because no snapshot was cached leaves the
+ * purchase pending instead of acknowledging it.
  */
 object PurchaseVerificationPolicy {
 
+    /** Message [com.safetylog.app.data.auth.AuthorizationRepository.verifyPurchase] returns without a snapshot. */
+    const val NO_SNAPSHOT_MESSAGE = "No authorization snapshot"
+
     /** HTTP statuses that are an authoritative refusal of the purchase being verified. */
     private val AUTHORITATIVE_REJECTION_CODES = setOf(402, 403)
+
+    /**
+     * True when verification never reached the server because no signed snapshot was
+     * cached yet (restore not finished, or the payer is signed out). The purchase must
+     * stay unacknowledged and pending for a later retry.
+     */
+    fun isMissingSnapshot(result: ApiResult<*>): Boolean =
+        result is ApiResult.InvalidResponse && result.message == NO_SNAPSHOT_MESSAGE
 
     fun decide(result: ApiResult<*>): PurchaseVerificationAction = when (result) {
         is ApiResult.Success -> PurchaseVerificationAction.VERIFIED

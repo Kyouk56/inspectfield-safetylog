@@ -155,7 +155,7 @@ class ServerAuthorizationTest {
         // ... a free snapshot grants nothing and never hides a local paid grant.
         assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(true, free, localAdFree = false))
         assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, free, localAdFree = true))
-        // Expired snapshots still grant what the server issued (offline paid users keep it) ...
+        // Expired-but-in-grace snapshots still grant what the server issued (offline paid users keep it) ...
         assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(true, expiredFree, localAdFree = false))
         assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, expiredFree, localAdFree = true))
         assertTrue("an expired paid snapshot still grants ad-free offline", AuthorizationPolicy.resolveEffectiveAdFree(true, expiredPro, localAdFree = false))
@@ -208,8 +208,9 @@ class ServerAuthorizationTest {
         assertTrue(AuthorizationPolicy.isProEntitlement(true, active, localIsPro = false))
         assertTrue(AuthorizationPolicy.allowsSharingEntitlement(true, active, localAllowsSharing = false))
 
-        // Expired snapshot keeps enforcing what the server issued, so an offline paid
-        // user keeps Pro quota and sharing and Dashboard/Inspection agree.
+        // An expired snapshot still within the offline grace keeps enforcing what the
+        // server issued, so an offline paid user keeps Pro quota and sharing and
+        // Dashboard/Inspection agree.
         assertTrue(AuthorizationPolicy.isProEntitlement(true, expired, localIsPro = false))
         assertTrue(AuthorizationPolicy.isProEntitlement(true, expired, localIsPro = true))
         assertTrue(AuthorizationPolicy.allowsSharingEntitlement(true, expired, localAllowsSharing = false))
@@ -241,11 +242,90 @@ class ServerAuthorizationTest {
         val expired = AuthorizationSnapshot.parseAndVerify(sign(claims(role = "MANAGER", expOffset = -30)), publicKeyBase64)!!
 
         assertEquals(UserRole.MANAGER, AuthorizationPolicy.resolveReadOnlyRole(true, manager, UserRole.USER))
-        // Cached (even expired) snapshot still drives read-only role, matching the dashboard.
+        // Cached snapshot still drives read-only role while within the offline grace.
         assertEquals(UserRole.MANAGER, AuthorizationPolicy.resolveReadOnlyRole(true, expired, UserRole.USER))
         // No server: local signed-in role, otherwise USER.
         assertEquals(UserRole.ACCOUNT_ADMIN, AuthorizationPolicy.resolveReadOnlyRole(false, manager, UserRole.ACCOUNT_ADMIN))
         assertEquals(UserRole.USER, AuthorizationPolicy.resolveReadOnlyRole(false, null, null))
+    }
+
+    @Test
+    fun offlineGraceIsBoundedToTwentyFourHoursAfterSnapshotExpiry() {
+        assertEquals(24L * 3600, AuthorizationPolicy.OFFLINE_GRACE_SECONDS)
+
+        val enterprise = JSONObject(claims(expOffset = -30))
+            .put("tier", "ENTERPRISE")
+            .put("effectiveTier", "ENTERPRISE")
+            .toString()
+        val expired = AuthorizationSnapshot.parseAndVerify(sign(enterprise), publicKeyBase64)!!
+        val graceEnd = expired.expiresAtEpochSeconds + AuthorizationPolicy.OFFLINE_GRACE_SECONDS
+
+        // At the edge of the grace window the expired snapshot is still authoritative.
+        assertNotNull(AuthorizationPolicy.cachedAuthoritativeSnapshot(true, expired, nowEpochSeconds = graceEnd))
+        assertTrue(AuthorizationPolicy.isProEntitlement(true, expired, localIsPro = false, nowEpochSeconds = graceEnd))
+        assertTrue(AuthorizationPolicy.allowsSharingEntitlement(true, expired, localAllowsSharing = false, nowEpochSeconds = graceEnd))
+        assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, expired, localAdFree = false, nowEpochSeconds = graceEnd))
+        assertEquals(
+            UserRole.MANAGER,
+            AuthorizationPolicy.resolveReadOnlyRole(true, expired, UserRole.USER, nowEpochSeconds = graceEnd)
+        )
+
+        // One second past the grace the snapshot is stale and the local rule decides.
+        val beyond = graceEnd + 1
+        assertNull(AuthorizationPolicy.cachedAuthoritativeSnapshot(true, expired, nowEpochSeconds = beyond))
+        assertFalse(
+            "stale snapshot must not grant Pro after the grace",
+            AuthorizationPolicy.isProEntitlement(true, expired, localIsPro = false, nowEpochSeconds = beyond)
+        )
+        assertFalse(
+            AuthorizationPolicy.allowsSharingEntitlement(true, expired, localAllowsSharing = false, nowEpochSeconds = beyond)
+        )
+        assertFalse(
+            "stale snapshot must not grant ad-free after the grace",
+            AuthorizationPolicy.resolveEffectiveAdFree(true, expired, localAdFree = false, nowEpochSeconds = beyond)
+        )
+        // Local flags are the fallback again, and OR-local still never hides a paid grant.
+        assertTrue(AuthorizationPolicy.isProEntitlement(true, expired, localIsPro = true, nowEpochSeconds = beyond))
+        assertTrue(AuthorizationPolicy.allowsSharingEntitlement(true, expired, localAllowsSharing = true, nowEpochSeconds = beyond))
+        assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, expired, localAdFree = true, nowEpochSeconds = beyond))
+        assertEquals(
+            "local role is the fallback past the grace",
+            UserRole.ACCOUNT_ADMIN,
+            AuthorizationPolicy.resolveReadOnlyRole(true, expired, UserRole.ACCOUNT_ADMIN, nowEpochSeconds = beyond)
+        )
+        assertEquals(
+            "no local role falls back to USER past the grace",
+            UserRole.USER,
+            AuthorizationPolicy.resolveReadOnlyRole(true, expired, null, nowEpochSeconds = beyond)
+        )
+    }
+
+    @Test
+    fun rejectedSessionTrustsNothingLocalUntilANewSnapshot() {
+        val enterprise = AuthorizationSnapshot.parseAndVerify(sign(claims()), publicKeyBase64)!!
+
+        // Sanity: without a rejection the fresh snapshot grants the server decision.
+        assertTrue(AuthorizationPolicy.isProEntitlement(true, enterprise, localIsPro = false))
+        assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, enterprise, localAdFree = false))
+
+        // Rejected session: no Pro/sharing/ad-free and role USER even with local paid flags
+        // and a cached manager snapshot.
+        assertFalse(AuthorizationPolicy.isProEntitlement(true, enterprise, localIsPro = true, sessionRejected = true))
+        assertFalse(AuthorizationPolicy.allowsSharingEntitlement(true, enterprise, localAllowsSharing = true, sessionRejected = true))
+        assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(true, enterprise, localAdFree = true, sessionRejected = true))
+        assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(true, null, localAdFree = true, sessionRejected = true))
+        assertEquals(
+            UserRole.USER,
+            AuthorizationPolicy.resolveReadOnlyRole(true, enterprise, UserRole.ACCOUNT_ADMIN, sessionRejected = true)
+        )
+
+        // Without a configured server the flag is irrelevant: local-only build behavior.
+        assertTrue(AuthorizationPolicy.isProEntitlement(false, enterprise, localIsPro = true, sessionRejected = true))
+        assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(false, enterprise, localAdFree = true, sessionRejected = true))
+        assertEquals(
+            UserRole.MANAGER,
+            AuthorizationPolicy.resolveReadOnlyRole(false, enterprise, UserRole.MANAGER, sessionRejected = true)
+        )
     }
 
     @Test

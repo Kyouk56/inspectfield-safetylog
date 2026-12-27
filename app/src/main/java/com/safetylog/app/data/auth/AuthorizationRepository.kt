@@ -1,5 +1,6 @@
 package com.safetylog.app.data.auth
 
+import com.safetylog.app.util.PurchaseVerificationPolicy
 import com.safetylog.app.util.ServerAuthorization
 import com.safetylog.app.util.TestControls
 import kotlinx.coroutines.CoroutineScope
@@ -13,19 +14,47 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** Persistence seam for the cached signed snapshot token (production: [SecureTokenStorage]). */
+internal interface AuthorizationSnapshotStore {
+    fun getSnapshotToken(): String?
+    fun setSnapshotToken(token: String?)
+}
+
+private class SecureTokenSnapshotStore(private val secureStorage: SecureTokenStorage) : AuthorizationSnapshotStore {
+    override fun getSnapshotToken(): String? = secureStorage.getAuthorizationSnapshot()
+    override fun setSnapshotToken(token: String?) = secureStorage.setAuthorizationSnapshot(token)
+}
+
 /**
  * Owns the server-signed authorization decision. When the server is configured its
- * snapshot overrides every locally derived role / entitlement (a cached snapshot keeps
- * deciding after its TTL expires, so an offline paid user keeps their server-issued tier).
- * Privileged mutations require a fresh server round-trip (fail-closed offline).
+ * snapshot overrides every locally derived role / entitlement within the bounded offline
+ * grace (see [AuthorizationPolicy.OFFLINE_GRACE_SECONDS]), so an offline paid user keeps
+ * their server-issued tier while the refresh loop catches up. When the server keeps
+ * rejecting the cached snapshot (repeated 401s) the session is marked rejected and
+ * nothing local is trusted until a successful sign-in stores a new snapshot. Privileged
+ * mutations require a fresh server round-trip (fail-closed offline).
  */
-class AuthorizationRepository(
+class AuthorizationRepository internal constructor(
     private val api: AuthorizationApi,
-    private val secureStorage: SecureTokenStorage,
+    private val snapshotStore: AuthorizationSnapshotStore,
     private val publicKeySpkiBase64: String = ServerAuthorization.PUBLIC_KEY_SPKI_BASE64
 ) {
+    constructor(
+        api: AuthorizationApi,
+        secureStorage: SecureTokenStorage,
+        publicKeySpkiBase64: String = ServerAuthorization.PUBLIC_KEY_SPKI_BASE64
+    ) : this(api, SecureTokenSnapshotStore(secureStorage), publicKeySpkiBase64)
+
     private val _snapshot = MutableStateFlow<AuthorizationSnapshot?>(null)
     val snapshot: StateFlow<AuthorizationSnapshot?> = _snapshot.asStateFlow()
+
+    /**
+     * True after the server rejected the cached session (repeated 401s on auto-refresh).
+     * Policy helpers and screens must then trust nothing local (no fallback to local paid
+     * flags or roles) until a successful sign-in stores a new snapshot.
+     */
+    private val _sessionRejected = MutableStateFlow(false)
+    val sessionRejected: StateFlow<Boolean> = _sessionRejected.asStateFlow()
 
     /**
      * Bumped every time a NEW signed snapshot is stored (sign-in, exchange, verification,
@@ -48,8 +77,8 @@ class AuthorizationRepository(
                 refresh = { refresh() },
                 snapshotGeneration = snapshotGeneration,
                 // The server kept rejecting the cached snapshot token: drop it (memory and
-                // secure storage) so a revoked/expired session stops granting anything.
-                onSessionRejected = { clear() }
+                // secure storage) and mark the session rejected so nothing local is trusted.
+                onSessionRejected = { rejectSession() }
             )
         }
     }
@@ -68,13 +97,14 @@ class AuthorizationRepository(
         get() = TestControls.isEnabled && !ServerAuthorization.isConfigured
 
     fun restoreCachedSnapshot() {
-        val token = secureStorage.getAuthorizationSnapshot() ?: return
+        val token = snapshotStore.getSnapshotToken() ?: return
         val parsed = AuthorizationSnapshot.parseAndVerify(token, publicKeySpkiBase64)
         if (parsed != null) {
             // Retain even expired snapshots so refresh/grace evaluation can occur.
             _snapshot.value = parsed
+            _sessionRejected.value = false
         } else {
-            secureStorage.setAuthorizationSnapshot(null)
+            snapshotStore.setSnapshotToken(null)
         }
     }
 
@@ -118,7 +148,7 @@ class AuthorizationRepository(
 
     suspend fun verifyPurchase(purchaseToken: String, productId: String): ApiResult<AuthorizationSnapshot> {
         val current = _snapshot.value
-            ?: return ApiResult.InvalidResponse("No authorization snapshot")
+            ?: return ApiResult.InvalidResponse(PurchaseVerificationPolicy.NO_SNAPSHOT_MESSAGE)
         val result = verifyWithSnapshot(purchaseToken, productId, current.token)
         // 401 on a cached snapshot means the snapshot is stale, not that the purchase was
         // refused: refresh once and retry once with the refreshed snapshot (no recursion).
@@ -155,7 +185,19 @@ class AuthorizationRepository(
 
     fun clear() {
         _snapshot.value = null
-        secureStorage.setAuthorizationSnapshot(null)
+        snapshotStore.setSnapshotToken(null)
+        // Keep refreshJob alive so auto-refresh can recover on subsequent sign-in.
+    }
+
+    /**
+     * The server kept rejecting the cached snapshot (repeated 401s): drop it and remember
+     * the session was rejected so policy helpers stop trusting local paid flags/roles
+     * until a successful sign-in stores a new snapshot ([store] clears the flag).
+     */
+    internal fun rejectSession() {
+        _sessionRejected.value = true
+        _snapshot.value = null
+        snapshotStore.setSnapshotToken(null)
         // Keep refreshJob alive so auto-refresh can recover on subsequent sign-in.
     }
 
@@ -262,9 +304,11 @@ class AuthorizationRepository(
     private fun store(token: String): ApiResult<AuthorizationSnapshot> {
         val parsed = AuthorizationSnapshot.parseAndVerify(token, publicKeySpkiBase64)
             ?: return ApiResult.InvalidResponse("Server returned an invalid signed snapshot")
-        secureStorage.setAuthorizationSnapshot(token)
+        snapshotStore.setSnapshotToken(token)
         _snapshot.value = parsed
-        // A newly issued snapshot resets the auto-refresh backoff and wakes a backed-off loop.
+        // A newly issued snapshot clears any session rejection and resets the auto-refresh
+        // backoff and wakes a backed-off loop.
+        _sessionRejected.value = false
         snapshotGeneration.value = snapshotGeneration.value + 1
         return ApiResult.Success(parsed)
     }

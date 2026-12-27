@@ -308,8 +308,8 @@ test("claimsFor demotes an expired Pro with lifetime AD_FREE to AD_FREE instead 
     tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 2, expiresAtMs: Date.now() - 1000, hasAdFree: true,
   }, "owner");
   const expired = await registry.claimsFor(identity, 900);
-  // The stored recurring tier is kept for display; the AD_FREE fallback is the effective tier.
-  assert.equal(expired.tier, "INDIVIDUAL_PRO");
+  // The realized tier is AD_FREE, not the lapsed Pro (client banners key off `tier`).
+  assert.equal(expired.tier, "AD_FREE");
   assert.equal(expired.effectiveTier, "AD_FREE");
   assert.equal(expired.paymentStatus, "CANCELLED");
   assert.equal("hasAdFree" in expired, false, "hasAdFree stays in the registry, not the snapshot");
@@ -359,14 +359,39 @@ test("claimsFor keeps lifetime AD_FREE authoritative whatever the stored tier/st
   assert.equal(plain.effectiveTier, "FREE");
   assert.equal(plain.paymentStatus, "CANCELLED");
 
-  // An expired recurring tier with the lifetime marker keeps its stored tier, effective AD_FREE.
+  // An expired recurring tier with the lifetime marker reports AD_FREE as both tier and effectiveTier.
   await registry.setEntitlement("expiredpro@example.com", {
     tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 2, expiresAtMs: Date.now() - 1000, hasAdFree: true,
   }, "owner");
   const expiredPro = await registry.claimsFor(identityFor("expiredpro@example.com"), 900);
-  assert.equal(expiredPro.tier, "ENTERPRISE");
+  assert.equal(expiredPro.tier, "AD_FREE");
   assert.equal(expiredPro.effectiveTier, "AD_FREE");
   assert.equal(expiredPro.paymentStatus, "CANCELLED");
+});
+
+test("claimsFor masks only an entitled status to CANCELLED on expiry and keeps PAYMENT_FAILED", async () => {
+  const kv = fakeKv();
+  const registry = new Registry(kv, []);
+  const identity = { email: "failed@example.com", subject: "google-sub", name: null };
+
+  // An expiry reached while the stored status is PAYMENT_FAILED keeps that status (it is not masked
+  // to CANCELLED), while ACTIVE/GRACE_PERIOD lapse to CANCELLED.
+  await registry.setEntitlement("failed@example.com", {
+    tier: "INDIVIDUAL_PRO", paymentStatus: "PAYMENT_FAILED", seats: 2, expiresAtMs: Date.now() - 1000,
+  }, "owner");
+  const failedExpired = await registry.claimsFor(identity, 900);
+  assert.equal(failedExpired.tier, "INDIVIDUAL_PRO");
+  assert.equal(failedExpired.effectiveTier, "FREE");
+  assert.equal(failedExpired.paymentStatus, "PAYMENT_FAILED");
+
+  // Before the expiry passes, a stored PAYMENT_FAILED is still not an entitled status but its
+  // stored paymentStatus is reported unchanged.
+  await registry.setEntitlement("failed@example.com", {
+    tier: "INDIVIDUAL_PRO", paymentStatus: "PAYMENT_FAILED", seats: 2, expiresAtMs: Date.now() + 60_000,
+  }, "owner");
+  const failedActive = await registry.claimsFor(identity, 900);
+  assert.equal(failedActive.effectiveTier, "FREE");
+  assert.equal(failedActive.paymentStatus, "PAYMENT_FAILED");
 });
 
 test("registry rejects control characters and lone surrogates in team fields", async () => {

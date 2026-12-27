@@ -439,17 +439,21 @@ class BillingAuthorityTest {
 
     @Test
     fun persistedRejectionsArePrunedPerProductTypeWhenPlayStopsReportingThem() {
+        var now = 1_000_000_000_000L
         val prefs = FakePrefs()
-        val first = BillingRepository(prefs, debugMode = false, deferAcknowledgement = true)
+        val first = BillingRepository(prefs, debugMode = false, deferAcknowledgement = true, nowMs = { now })
         first.onPurchaseVerified = { _, _ -> }
         first.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-sub-rej", isAcknowledged = false)
         first.handleRecognizedPurchase(listOf(BillingRepository.SKU_AD_FREE), "tok-inapp-rej", isAcknowledged = false)
         first.recordVerificationRejection("tok-sub-rej", BillingRepository.SKU_INDIVIDUAL_PRO)
         first.recordVerificationRejection("tok-inapp-rej", BillingRepository.SKU_AD_FREE)
 
-        val restarted = BillingRepository(prefs, debugMode = false, deferAcknowledgement = true)
+        val restarted = BillingRepository(prefs, debugMode = false, deferAcknowledgement = true, nowMs = { now })
         assertTrue(restarted.isRejectedToken("tok-sub-rej"))
         assertTrue(restarted.isRejectedToken("tok-inapp-rej"))
+
+        // A query started well after the rejection (past the staleness guard) may prune.
+        now += 2 * BillingRepository.REJECTED_PRUNE_GUARD_MS
 
         // The subscriptions query no longer reports the rejected subscription; the in-app
         // record must survive a subscriptions-only prune.
@@ -467,6 +471,38 @@ class BillingAuthorityTest {
         restarted.pruneTrackingAfterQuery(restarted.productTypeForSku(BillingRepository.SKU_AD_FREE), emptySet())
         assertFalse(restarted.isRejectedToken("tok-inapp-rej"))
         assertNull("an empty rejection store removes the pref key", prefs.getString("safetylog_rejected_purchase_tokens", null))
+    }
+
+    @Test
+    fun staleQueryResultDoesNotPruneFreshRejection() {
+        var now = 1_000_000_000_000L
+        val prefs = FakePrefs()
+        val repo = BillingRepository(prefs, debugMode = false, deferAcknowledgement = true, nowMs = { now })
+        repo.onPurchaseVerified = { _, _ -> }
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-fresh-reject", isAcknowledged = false)
+
+        // The Play query is issued at T, the verification rejects the token at T+5s, and
+        // the query answer (which predates the rejection) arrives afterwards without it.
+        val queryStartedAt = now
+        now += 5_000L
+        repo.recordVerificationRejection("tok-fresh-reject", BillingRepository.SKU_INDIVIDUAL_PRO)
+
+        repo.pruneTrackingAfterQuery(
+            repo.productTypeForSku(BillingRepository.SKU_INDIVIDUAL_PRO),
+            emptySet(),
+            queryStartedAt
+        )
+        assertTrue("a stale query answer must not prune a freshly persisted rejection", repo.isRejectedToken("tok-fresh-reject"))
+        assertNotNull(prefs.getString("safetylog_rejected_purchase_tokens", null))
+
+        // A later query started past the staleness guard may prune the record.
+        repo.pruneTrackingAfterQuery(
+            repo.productTypeForSku(BillingRepository.SKU_INDIVIDUAL_PRO),
+            emptySet(),
+            now + 2 * BillingRepository.REJECTED_PRUNE_GUARD_MS
+        )
+        assertFalse(repo.isRejectedToken("tok-fresh-reject"))
+        assertNull(prefs.getString("safetylog_rejected_purchase_tokens", null))
     }
 
     @Test
@@ -508,19 +544,79 @@ class BillingAuthorityTest {
     }
 
     @Test
-    fun encryptedPrefsAreClassifiedForDeferredDecryption() {
-        val envelope = "dGVzdEl2MTIzNDU2:c2VjdXJlQ2lwaGVyVGV4dDEyMw=="
-        val plainJson = """[{"id":"m-1","email":"legacy@example.com","name":"Legacy Inspector","role":"MANAGER","addedEpochMs":1700000000000,"isActive":true}]"""
+    fun inconclusiveVerificationSchedulesBoundedRetriesAndStopsAfterBudget() {
+        var now = 1_000_000_000_000L
+        val repo = BillingRepository(FakePrefs(), debugMode = false, deferAcknowledgement = true, nowMs = { now })
+        val verified = mutableListOf<String>()
+        repo.onPurchaseVerified = { _, token -> verified += token }
 
-        // With a vault, an encrypted envelope is deferred (no Keystore on the constructor
-        // thread); plaintext values load synchronously.
-        assertEquals(SensitivePrefRead.Encrypted(envelope), BillingRepository.classifySensitivePref(envelope, vaultAvailable = true))
-        assertEquals(SensitivePrefRead.Plain(plainJson), BillingRepository.classifySensitivePref(plainJson, vaultAvailable = true))
-        assertEquals(SensitivePrefRead.Plain(null), BillingRepository.classifySensitivePref(null, vaultAvailable = true))
-        assertEquals(SensitivePrefRead.Plain(null), BillingRepository.classifySensitivePref("   ", vaultAvailable = true))
-        // Without a vault an envelope cannot be opened: fail closed to empty.
-        assertEquals(SensitivePrefRead.Plain(null), BillingRepository.classifySensitivePref(envelope, vaultAvailable = false))
-        assertEquals(SensitivePrefRead.Plain("plain-secret"), BillingRepository.classifySensitivePref("plain-secret", vaultAvailable = false))
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-retry", isAcknowledged = false)
+        assertEquals(listOf("tok-retry"), verified)
+        assertEquals(setOf("tok-retry"), repo.verificationRequestedTokensSnapshot())
+
+        // Attempt 1 inconclusive -> retry after 30s; the token is released from the in-flight
+        // set so a scheduled retry or a Play re-query can verify it again.
+        assertEquals(30_000L, repo.scheduleVerificationRetry("tok-retry"))
+        assertTrue("released token must not stay blocked for the process lifetime", repo.verificationRequestedTokensSnapshot().isEmpty())
+        assertFalse("retry is not due before its delay", repo.shouldRetryVerification("tok-retry", now))
+        now += 30_000L
+        assertTrue(repo.shouldRetryVerification("tok-retry", now))
+        assertTrue(repo.beginVerificationRetry("tok-retry", now))
+        assertTrue("claimed retry is in flight again", repo.verificationRequestedTokensSnapshot().contains("tok-retry"))
+        assertFalse("a claimed retry cannot be claimed twice", repo.beginVerificationRetry("tok-retry", now))
+
+        // Retry 1 inconclusive -> 2m, retry 2 -> 5m, retry 3 exhausts the budget.
+        assertEquals(120_000L, repo.scheduleVerificationRetry("tok-retry"))
+        now += 120_000L
+        assertTrue(repo.beginVerificationRetry("tok-retry", now))
+        assertEquals(300_000L, repo.scheduleVerificationRetry("tok-retry"))
+        now += 300_000L
+        assertTrue(repo.beginVerificationRetry("tok-retry", now))
+        assertNull("bounded retry budget must stop the loop", repo.scheduleVerificationRetry("tok-retry"))
+        assertFalse(repo.shouldRetryVerification("tok-retry", now + 3_600_000L))
+        assertEquals(30_000L, BillingRepository.verificationRetryDelayMs(1))
+        assertNull(BillingRepository.verificationRetryDelayMs(4))
+    }
+
+    @Test
+    fun playRedeliveryReVerifiesInconclusiveTokenButNeverRejectedOnes() {
+        val repo = BillingRepository(FakePrefs(), debugMode = false, deferAcknowledgement = true)
+        val verified = mutableListOf<String>()
+        repo.onPurchaseVerified = { _, token -> verified += token }
+
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-inconclusive", isAcknowledged = false)
+        assertEquals(1, verified.size)
+
+        // Inconclusive: acknowledged so Play refunds nothing, retry scheduled and token
+        // released; a Play re-query (reactivateSubscription -> queryPurchases) re-verifies.
+        repo.acknowledgePendingPurchase("tok-inconclusive")
+        repo.scheduleVerificationRetry("tok-inconclusive")
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-inconclusive", isAcknowledged = false)
+        assertEquals(listOf("tok-inconclusive", "tok-inconclusive"), verified)
+
+        // An authoritative rejection is terminal: retry state cleared, never retried.
+        repo.recordVerificationRejection("tok-inconclusive", BillingRepository.SKU_INDIVIDUAL_PRO)
+        assertNull(repo.scheduleVerificationRetry("tok-inconclusive"))
+        assertFalse(repo.shouldRetryVerification("tok-inconclusive", Long.MAX_VALUE))
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-inconclusive", isAcknowledged = false)
+        assertEquals("rejected tokens must never be re-verified by Play redelivery", 2, verified.size)
+    }
+
+    @Test
+    fun missingSnapshotReleaseKeepsTokenPendingAndRetryable() {
+        val repo = BillingRepository(FakePrefs(), debugMode = false, deferAcknowledgement = true)
+        val verified = mutableListOf<String>()
+        repo.onPurchaseVerified = { _, token -> verified += token }
+
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-no-snapshot", isAcknowledged = false)
+        // No snapshot available: the app must not acknowledge; it releases the in-flight
+        // claim so the next Play delivery retries verification.
+        repo.releaseVerificationRequest("tok-no-snapshot")
+        assertEquals(setOf("tok-no-snapshot"), repo.pendingAcknowledgementTokens())
+        assertTrue(repo.verificationRequestedTokensSnapshot().isEmpty())
+
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-no-snapshot", isAcknowledged = false)
+        assertEquals(listOf("tok-no-snapshot", "tok-no-snapshot"), verified)
     }
 
     @Test

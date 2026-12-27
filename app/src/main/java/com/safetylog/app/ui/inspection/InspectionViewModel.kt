@@ -92,28 +92,40 @@ class InspectionViewModel(
 
     init {
         loadEquipment()
-        // The paywall's role gating reads userRole: the signed snapshot wins when the
-        // server is configured, otherwise the signed-in user's role, defaulting to USER.
+        // The paywall's role gating reads userRole: the signed snapshot wins while it is
+        // within the bounded offline grace, otherwise the signed-in user's role, defaulting
+        // to USER. A session the server rejected is USER (nothing local is trusted).
         viewModelScope.launch {
-            combine(authRepository.currentUser, authorizationRepository.snapshot) { user, signed ->
+            combine(
+                authRepository.currentUser,
+                authorizationRepository.snapshot,
+                authorizationRepository.sessionRejected
+            ) { user, signed, sessionRejected ->
                 AuthorizationPolicy.resolveReadOnlyRole(
                     serverConfigured = ServerAuthorization.isConfigured,
                     snapshot = signed,
-                    localRole = user?.role
+                    localRole = user?.role,
+                    sessionRejected = sessionRejected
                 )
             }.collect { role ->
                 _uiState.update { it.copy(userRole = role) }
             }
         }
         // Ad-free gating trusts a cached signed snapshot when the server is configured
-        // (so a server-provisioned tier hides ads without a local Play purchase, including
-        // after the snapshot expires offline) while never hiding a local paid grant.
+        // (so a server-provisioned tier hides ads without a local Play purchase) while it
+        // is within the bounded offline grace, never hiding a local paid grant; a rejected
+        // session grants nothing local.
         viewModelScope.launch {
-            combine(billingRepository.isAdFree, authorizationRepository.snapshot) { localAdFree, signed ->
+            combine(
+                billingRepository.isAdFree,
+                authorizationRepository.snapshot,
+                authorizationRepository.sessionRejected
+            ) { localAdFree, signed, sessionRejected ->
                 AuthorizationPolicy.resolveEffectiveAdFree(
                     serverConfigured = ServerAuthorization.isConfigured,
                     snapshot = signed,
-                    localAdFree = localAdFree
+                    localAdFree = localAdFree,
+                    sessionRejected = sessionRejected
                 )
             }.collect { adFree ->
                 _uiState.update { it.copy(isAdFree = adFree) }
@@ -227,13 +239,16 @@ class InspectionViewModel(
             try {
                 _uiState.update { it.copy(isSaving = true) }
                 // The cached signed snapshot is authoritative when a server is configured
-                // (expired snapshots included, matching the dashboard); local billing state
-                // is only a fallback when no snapshot is cached.
+                // and still within the bounded offline grace (matching the dashboard);
+                // local billing state is the fallback once the grace expires or with no
+                // snapshot, and a rejected server session trusts nothing local.
                 val snapshot = authorizationRepository.snapshot.value
+                val sessionRejected = authorizationRepository.sessionRejected.value
                 val isPro = AuthorizationPolicy.isProEntitlement(
                     serverConfigured = ServerAuthorization.isConfigured,
                     snapshot = snapshot,
-                    localIsPro = billingRepository.isProUser.value
+                    localIsPro = billingRepository.isProUser.value,
+                    sessionRejected = sessionRejected
                 )
 
                 val currentEq = currentState.equipment
@@ -285,7 +300,8 @@ class InspectionViewModel(
                 val canDispatch = AuthorizationPolicy.allowsSharingEntitlement(
                     serverConfigured = ServerAuthorization.isConfigured,
                     snapshot = snapshot,
-                    localAllowsSharing = billingRepository.canShareBetweenAccounts.value
+                    localAllowsSharing = billingRepository.canShareBetweenAccounts.value,
+                    sessionRejected = sessionRejected
                 )
                 if (canDispatch) {
                     val companyConfig = billingRepository.companyOAuthConfig.value

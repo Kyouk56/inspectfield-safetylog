@@ -14,8 +14,10 @@ import kotlinx.coroutines.flow.flowOf
 
 /**
  * Resolves the role used for read-only paywall gating on screens that only hold the
- * local auth session: the server-signed snapshot wins when configured, otherwise the
- * signed-in user's role, otherwise USER (matches AuthorizationPolicy.resolveReadOnlyRole).
+ * local auth session: the server-signed snapshot wins while it is within the bounded
+ * offline grace, otherwise the signed-in user's role, otherwise USER — and a session the
+ * server rejected is USER until a new snapshot is stored (matches
+ * AuthorizationPolicy.resolveReadOnlyRole).
  */
 @Composable
 internal fun rememberAuthoritativeRole(localRole: UserRole?): UserRole {
@@ -26,10 +28,17 @@ internal fun rememberAuthoritativeRole(localRole: UserRole?): UserRole {
     val snapshotFlow = remember(authorizationRepository) {
         authorizationRepository?.snapshot ?: flowOf<AuthorizationSnapshot?>(null)
     }
+    val rejectedFlow = remember(authorizationRepository) {
+        authorizationRepository?.sessionRejected ?: flowOf(false)
+    }
     val snapshot by snapshotFlow.collectAsStateWithLifecycle(initialValue = authorizationRepository?.snapshot?.value)
+    val sessionRejected by rejectedFlow.collectAsStateWithLifecycle(
+        initialValue = authorizationRepository?.sessionRejected?.value == true
+    )
     return AuthorizationPolicy.resolveReadOnlyRole(
         serverConfigured = ServerAuthorization.isConfigured,
         snapshot = snapshot,
-        localRole = localRole
+        localRole = localRole,
+        sessionRejected = sessionRejected
     )
 }

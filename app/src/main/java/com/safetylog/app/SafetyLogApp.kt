@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.safetylog.app.data.BillingRepository
 import com.safetylog.app.data.SafetyLogDatabase
@@ -84,17 +85,22 @@ class SafetyLogApp : Application() {
         // Deferred off the main thread so StrongBox/Keystore generation never blocks app startup
         appScope.launch { secureTokenStorage.initVault() }
 
-        // Build the billing repository off the main thread: construction opens the Play
-        // connection (its setup callback runs queryPurchases) and reads prefs, and any
-        // Keystore-encrypted value is decrypted on the repository's own background
-        // coroutine, so startup never blocks the main thread on Android Keystore.
-        appScope.launch { billingRepository }
-
-        // Cached snapshot restore touches Keystore, so it runs off the main thread.
+        // Cached snapshot restore and billing construction both touch Keystore/prefs, so
+        // they run sequentially off the main thread — and in a fixed order: the cached
+        // server-signed authorization decision is restored before the billing repository is
+        // constructed, because its Play connection callback runs queryPurchases and a
+        // purchase verified before the snapshot exists would have no snapshot to
+        // authenticate with. Construction decrypts the Keystore-backed webhook secret /
+        // roster synchronously here (in this background coroutine, never on main).
         appScope.launch {
-            // Restore (and verify) any cached server-signed authorization decision.
             authorizationRepository.restoreCachedSnapshot()
             authorizationRepository.startAutoRefresh(appScope)
+            val billing = billingRepository
+            // Re-run the query once the snapshot is restored: if a Play purchase was
+            // delivered before the restore finished, verification found no snapshot and
+            // left it pending (unacknowledged) instead of acknowledging it — this query
+            // re-delivers and verifies it against the restored snapshot.
+            billing.queryPurchases()
             // The ads SDK is NOT initialized here: SafetyBannerAd initializes it lazily the
             // first time a banner composes for a non-ad-free user, so paid tiers never
             // initialize it and a subscription lapse still gets working ads.
@@ -108,7 +114,10 @@ class SafetyLogApp : Application() {
      * Verifies a Play purchase with the authorization server. Only an authoritative server
      * rejection reverts the local grant and leaves the purchase unacknowledged (Play then
      * auto-refunds it); an accepted or inconclusive answer acknowledges the purchase so the
-     * payer keeps it. In debug/local builds the purchase was already acknowledged, so
+     * payer keeps it. An inconclusive verdict (server down, 401/429, malformed answer, no
+     * snapshot yet) is retried in-process with the repository's bounded retry schedule so
+     * the authoritative snapshot does not stay FREE for the rest of the process. In
+     * debug/local builds the purchase was already acknowledged, so
      * [BillingRepository.acknowledgePendingPurchase] is a no-op (see [PurchaseVerificationPolicy]).
      */
     private suspend fun verifyPlayPurchase(productId: String, purchaseToken: String) {
@@ -116,13 +125,17 @@ class SafetyLogApp : Application() {
             authorizationRepository.verifyPurchase(purchaseToken, productId)
         } catch (e: Exception) {
             // No server decision was reached, so the Play-backed local grant stands and
-            // the purchase must still be acknowledged or Play would refund it.
+            // the purchase must still be acknowledged or Play would refund it. Retry later.
             Log.e("SafetyLogApp", "Purchase verification could not run; keeping local grant", e)
             billingRepository.acknowledgePendingPurchase(purchaseToken)
+            scheduleVerificationRetry(productId, purchaseToken)
             return
         }
         when (PurchaseVerificationPolicy.decide(result)) {
-            PurchaseVerificationAction.VERIFIED -> billingRepository.acknowledgePendingPurchase(purchaseToken)
+            PurchaseVerificationAction.VERIFIED -> {
+                billingRepository.clearVerificationRetryState(purchaseToken)
+                billingRepository.acknowledgePendingPurchase(purchaseToken)
+            }
             PurchaseVerificationAction.REVERT_LOCAL_GRANT -> {
                 Log.w(
                     "SafetyLogApp",
@@ -134,11 +147,38 @@ class SafetyLogApp : Application() {
                 billingRepository.recordVerificationRejection(purchaseToken, productId)
             }
             PurchaseVerificationAction.KEEP_LOCAL_GRANT -> {
+                if (PurchaseVerificationPolicy.isMissingSnapshot(result)) {
+                    // The cached snapshot was not restored (or the payer is signed out):
+                    // no server verdict was reached, so do not acknowledge and do not mark
+                    // verified — leave the token pending for the next Play delivery to retry.
+                    billingRepository.releaseVerificationRequest(purchaseToken)
+                    Log.w(
+                        "SafetyLogApp",
+                        "Purchase verification skipped (${PurchaseVerificationPolicy.reason(result)}); leaving purchase pending"
+                    )
+                    return
+                }
                 Log.w(
                     "SafetyLogApp",
                     "Purchase verification inconclusive (${PurchaseVerificationPolicy.reason(result)}); keeping local grant"
                 )
                 billingRepository.acknowledgePendingPurchase(purchaseToken)
+                scheduleVerificationRetry(productId, purchaseToken)
+            }
+        }
+    }
+
+    /**
+     * Schedules a bounded in-process re-verification after an inconclusive verdict. The
+     * repository owns the retry budget (attempt counter + next-due time), so a permanently
+     * inconclusive server cannot loop forever.
+     */
+    private fun scheduleVerificationRetry(productId: String, purchaseToken: String) {
+        val delayMs = billingRepository.scheduleVerificationRetry(purchaseToken) ?: return
+        appScope.launch {
+            delay(delayMs)
+            if (billingRepository.beginVerificationRetry(purchaseToken)) {
+                verifyPlayPurchase(productId, purchaseToken)
             }
         }
     }

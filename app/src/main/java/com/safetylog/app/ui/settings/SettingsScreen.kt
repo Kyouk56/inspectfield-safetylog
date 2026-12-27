@@ -295,6 +295,59 @@ fun SettingsScreen(
                 .verticalScroll(scrollState),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            // Rejected server session: premium features, sharing and elevated roles stay
+            // locked until the user signs in again (no fallback to local paid flags).
+            if (uiState.sessionRejected) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .shadow(4.dp, RoundedCornerShape(16.dp)),
+                    colors = CardDefaults.cardColors(containerColor = StatusDeficient.copy(alpha = 0.12f)),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.5.dp, StatusDeficient)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = StatusDeficient,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = "SESSION EXPIRED — SIGN IN AGAIN",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = StatusDeficient
+                            )
+                        }
+                        Text(
+                            text = "The authorization server rejected this session. Premium features, cross-account sharing and elevated roles stay locked until you sign in again.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            lineHeight = 18.sp
+                        )
+                        Button(
+                            onClick = {
+                                dashboardViewModel.signOut()
+                                onNavigateToAuth()
+                            },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = StatusDeficient)
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Sign in again", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        }
+                    }
+                }
+            }
+
             // Delinquency / Past-Due / Cancelled Alert Banner
             if (uiState.isSubscriptionDelinquentOrCancelled) {
                 Card(

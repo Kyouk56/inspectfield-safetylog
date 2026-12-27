@@ -123,6 +123,18 @@ class PurchaseVerificationPolicyTest {
     }
 
     @Test
+    fun missingSnapshotIsDetectedSeparatelyFromOtherInvalidResponses() {
+        // A missing snapshot means verification never reached the server: the caller must
+        // leave the purchase pending (no acknowledgement) instead of treating it as a verdict.
+        assertTrue(PurchaseVerificationPolicy.isMissingSnapshot(ApiResult.InvalidResponse("No authorization snapshot")))
+        assertTrue(PurchaseVerificationPolicy.isMissingSnapshot(ApiResult.InvalidResponse(PurchaseVerificationPolicy.NO_SNAPSHOT_MESSAGE)))
+        assertFalse(PurchaseVerificationPolicy.isMissingSnapshot(ApiResult.InvalidResponse("Server returned an invalid signed snapshot")))
+        assertFalse(PurchaseVerificationPolicy.isMissingSnapshot(ApiResult.HttpError(503, "verification_unavailable")))
+        assertFalse(PurchaseVerificationPolicy.isMissingSnapshot(ApiResult.NetworkError(IOException("connect timed out"))))
+        assertFalse(PurchaseVerificationPolicy.isMissingSnapshot(ApiResult.Success("signed.snapshot.value")))
+    }
+
+    @Test
     fun reasonIsLogSafeAndCarriesNoSecrets() {
         val reason = PurchaseVerificationPolicy.reason(ApiResult.HttpError(402, "purchase_not_entitled"))
         assertTrue(reason.contains("402"))

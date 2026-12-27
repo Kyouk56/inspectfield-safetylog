@@ -60,9 +60,9 @@ Worker `[vars]` (see `wrangler.example.toml`):
 | `OWNER_EMAILS` | — | Comma-separated verified emails allowed to hold OWNER |
 | `SNAPSHOT_TTL_SECONDS` | `900` | Snapshot lifetime (clamped 60..86400) |
 | `REFRESH_GRACE_SECONDS` | `86400` (24h) | How long an expired snapshot may still be refreshed (clamped 60..604800) |
-| `AUTH_RATE_LIMIT_MAX` | `20` | Best-effort per-IP request cap on `/v1/auth/email` and `/v1/auth/exchange` |
+| `AUTH_RATE_LIMIT_MAX` | `20` | Best-effort per-IP request cap on `/v1/auth/email` and `/v1/auth/exchange` (clamped 1..10000) |
 | `AUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds (clamped 10..3600) |
-| `PURCHASE_VERIFY_RATE_LIMIT_MAX` | `20` | Best-effort per-account request cap on `/v1/purchases/verify` (keyed by email hash, checked before Play is called) |
+| `PURCHASE_VERIFY_RATE_LIMIT_MAX` | `20` | Best-effort per-account request cap on `/v1/purchases/verify` (keyed by email hash, checked after request validation and before Play is called; clamped 1..10000) |
 | `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds for purchase verification (clamped 10..3600) |
 | `ALLOWED_ORIGINS` | unset (`*`) | Optional comma-separated CORS origin allowlist; unset keeps the wildcard used by the mobile client |
 
@@ -85,18 +85,21 @@ defaults instead of parsing as `0`; set values are then clamped to the listed ra
 | `PUT` | `/v1/admin/team` | OWNER / ACCOUNT_ADMIN / MANAGER snapshot | `{members: [...]}` |
 | `POST` | `/v1/purchases/verify` | snapshot bearer | `{purchaseToken, productId}` → verify with Play, update entitlement |
 
-All authenticated responses are `Cache-Control: no-store`. `POST /v1/auth/email` and
+All authenticated responses are `Cache-Control: no-store`. When `ALLOWED_ORIGINS` is set,
+responses also carry `Access-Control-Expose-Headers: Retry-After` so browser clients can read
+the rate-limit retry hint. `POST /v1/auth/email` and
 `POST /v1/auth/exchange` are rate limited per client IP (best effort in KV, `429` +
 `Retry-After`; tuned by `AUTH_RATE_LIMIT_MAX` / `AUTH_RATE_LIMIT_WINDOW_SECONDS`; put a
 Cloudflare WAF rate-limit rule in front as the primary control). `POST /v1/purchases/verify`
-is rate limited per account — keyed by the SHA-256 of the caller's snapshot email — before any
-Play call is made (`429` `{error: "rate_limited"}` + `Retry-After`; tuned by
-`PURCHASE_VERIFY_RATE_LIMIT_MAX` default 20 / `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS`
+is rate limited per account — keyed by the SHA-256 of the caller's snapshot email — after the
+request body is validated (malformed `400`s do not burn quota) and before any Play call is made
+(`429` `{error: "rate_limited"}` + `Retry-After`; tuned by
+`PURCHASE_VERIFY_RATE_LIMIT_MAX` default 20, clamp 1..10000 / `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS`
 default 60, clamp 10..3600). `POST /v1/auth/exchange`
 rejects a missing or blank `nonce` with `400`, and accepts a token whose `nonce` claim equals
 the raw nonce or `sha256Hex(nonce)`. Request bodies are capped at 1 MiB of UTF-8 bytes
 (sized so a 500-member roster at the field caps fits even with 3-byte CJK characters in every
-field: ~979 KiB worst case); the byte count is taken while the body streams in, so a missing or
+field: ~991 KiB worst case); the byte count is taken while the body streams in, so a missing or
 understated `Content-Length` cannot smuggle a larger one, and a body past the cap gets
 `400 bad_request` (`Request body too large`). Team member `id`/`name`/`email` values containing
 C0 control characters (`\u0000-\u001F`, `\u007F`) or lone UTF-16 surrogates are rejected
@@ -108,8 +111,9 @@ max-length roster past that cap.
 - `402` `{error: "purchase_not_entitled", code, reason}` — Play gave a definitive verdict about
   this purchase. `code` is `not_entitled` (subscription/product not active, expired, on hold,
   paused or pending), `not_found` (Play 404/410), `product_mismatch` or `account_mismatch`.
-  Only `not_entitled` / `not_found` on a token already bound to the caller can downgrade a
-  lapsed stored entitlement (see below).
+  Only `not_entitled` / `not_found` on a token already bound to the caller can modify the
+  stored entitlement: a lapsed recurring tier downgrades and a bound `AD_FREE` token revokes
+  lifetime ownership (see below).
 - `503` `{error: "verification_unavailable", reason}` — no verdict could be reached about the
   purchase. Either our configuration is unavailable/broken (`Play verification is not
   configured`, `Unknown product id`, malformed or invalid service account), or verification
@@ -124,8 +128,11 @@ max-length roster past that cap.
 
 - The private signing key exists only as a Worker secret. The app embeds only the public
   key, so it can verify snapshots but cannot forge them.
-- A snapshot expires in 15 minutes. Privileged mutations in the app require a **fresh**
-  server check (fail-closed offline); read-only UI may use the cached signed snapshot.
+- A snapshot expires in 15 minutes. Privileged mutations in the app require an unexpired
+  snapshot and connectivity (fail-closed offline). Read-only/offline UI may use the cached
+  signed snapshot for at most 24h after its `exp` (client-side offline grace) and then falls
+  back to local state / re-authentication; `/v1/auth/refresh` likewise accepts expired
+  snapshots only within `REFRESH_GRACE_SECONDS` (default 86400 = 24h).
 - The OWNER allowlist lives in the `OWNER_EMAILS` Worker variable, not in the app.
 - `GOOGLE_SERVICE_ACCOUNT_JSON` is optional: without it, purchase verification fails
   closed and no paid entitlement can be granted by the app.
@@ -147,20 +154,29 @@ max-length roster past that cap.
   `hasAdFree === true` **or** a legacy record written as `tier: AD_FREE` before the marker
   existed (`ownsAdFree()` in `src/types.ts`), so old records keep the lifetime perk and get the
   marker on the next write. `claimsFor` treats that ownership as authoritative regardless of
-  the stored status: a record that owns `AD_FREE` always reports `effectiveTier: AD_FREE`, and
-  `tier: AD_FREE` whenever the stored tier is `FREE` (so a `{tier: FREE, paymentStatus:
-  CANCELLED, hasAdFree: true}` admin write or a `{tier: AD_FREE, paymentStatus: CANCELLED}`
-  record still snaps to `AD_FREE`). An expired recurring record keeps its stored `tier`
-  (`INDIVIDUAL_PRO` / `ENTERPRISE`) with `effectiveTier: AD_FREE` and
-  `paymentStatus: CANCELLED` when it owns the lifetime product, `effectiveTier: FREE`
-  otherwise. An expired stored Pro does not block a new `AD_FREE` purchase; only
-  a Pro that is still in force (ACTIVE/GRACE_PERIOD with no expiry or a future one) protects
-  itself from an `AD_FREE` overwrite, and that purchase still records `hasAdFree` without
-  changing the active tier, status, seats or expiry. `POST /v1/admin/entitlement` keeps the
-  marker whenever it rewrites a record that owns it, so an admin tier change never drops the
-  lifetime perk. When it rewrites the **same** recurring tier it also carries the stored
-  `expiresAtMs` forward (so a seats/status edit cannot turn a timed Pro into a perpetual one);
-  changing tier clears the stale expiry.
+  the stored status: a record that owns `AD_FREE` always reports `effectiveTier: AD_FREE` and
+  also reports `tier: AD_FREE`, so a lapsed `INDIVIDUAL_PRO` / `ENTERPRISE` that falls back to
+  the lifetime product reports `tier: AD_FREE, effectiveTier: AD_FREE, paymentStatus: CANCELLED`
+  and a `{tier: FREE, paymentStatus: CANCELLED, hasAdFree: true}` or
+  `{tier: AD_FREE, paymentStatus: CANCELLED}` record snaps to `AD_FREE` too. A recurring tier
+  is reported as `tier` only while it is the effective tier; an expired recurring record
+  without the lifetime product keeps its stored `tier` for display with `effectiveTier: FREE`.
+  A lapsed expiry masks `paymentStatus` to `CANCELLED` only when the stored status was entitled
+  (`ACTIVE` / `GRACE_PERIOD`); a stored `PAYMENT_FAILED` is reported as-is. An expired stored Pro
+  does not block a new `AD_FREE` purchase; only a Pro that is still in force
+  (ACTIVE/GRACE_PERIOD with no expiry or a future one) protects itself from an `AD_FREE`
+  overwrite, and that purchase still records `hasAdFree` without changing the active tier,
+  status, seats or expiry.
+  Ownership is revocable: re-verifying a bound `AD_FREE` token that Play reports as
+  `not_entitled` / `not_found` (refund/revocation) clears `hasAdFree`; an active/grace
+  recurring tier that is not expired survives with the marker removed, otherwise the record
+  becomes `{tier: FREE, paymentStatus: CANCELLED}` with the stored seat count. A Pro token
+  lapse never clears a still-owned lifetime `AD_FREE` (it downgrades to `AD_FREE`).
+  `POST /v1/admin/entitlement` preserves the marker only when it writes `AD_FREE` or a
+  recurring tier, and an admin write of `tier: FREE` deliberately revokes lifetime ownership
+  (no marker is stored). When it rewrites the **same** recurring tier it also carries the
+  stored `expiresAtMs` forward (so a seats/status edit cannot turn a timed Pro into a
+  perpetual one); changing tier clears the stale expiry.
 - Purchase grants and lapse downgrades write the **stored** seat count, not `seats` from the
   caller's snapshot: a snapshot can be a full TTL (default 15 min) old and the registry is the
   authority.

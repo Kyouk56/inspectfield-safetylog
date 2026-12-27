@@ -14,13 +14,9 @@ import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.SubscriptionTier
 import com.safetylog.app.data.auth.TeamMember
 import com.safetylog.app.data.auth.UserRole
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -39,17 +35,6 @@ internal enum class AcknowledgementPlan { ACKNOWLEDGE_NOW, DEFER_UNTIL_VERIFIED,
 
 /** A server-rejected purchase remembered across process death: SKU plus rejection time. */
 private data class RejectedTokenRecord(val sku: String, val rejectedAtMs: Long)
-
-/**
- * How a sensitive preference value can be read while constructing the repository.
- * Plaintext (or an envelope this build has no vault to open) resolves synchronously;
- * an encrypted envelope is only decrypted off the caller's thread, so building the
- * repository on the main thread never touches Android Keystore during startup.
- */
-internal sealed interface SensitivePrefRead {
-    data class Plain(val value: String?) : SensitivePrefRead
-    data class Encrypted(val ciphertext: String) : SensitivePrefRead
-}
 
 class BillingRepository private constructor(
     private val context: Context?,
@@ -138,17 +123,16 @@ class BillingRepository private constructor(
     )
     val hasOneTimeAdFree: StateFlow<Boolean> = _hasOneTimeAdFree.asStateFlow()
 
-    // Keystore-encrypted values are decrypted off the caller's thread (see
-    // applyDeferredSensitivePrefs); plaintext values load synchronously.
-    private val companySecretRead: SensitivePrefRead =
-        readSensitivePref(prefs.getString(KEY_COMPANY_WEBHOOK_SECRET, ""))
-    private val teamMembersRead: SensitivePrefRead =
-        readSensitivePref(prefs.getString(KEY_TEAM_MEMBERS, null))
-
-    private val _companyOAuthConfig = MutableStateFlow(loadInitialCompanyOAuthConfig(companySecretRead))
+    // Keystore-encrypted webhook secret / roster are decrypted synchronously here.
+    // Accepted tradeoff: app wiring constructs the repository inside a background
+    // appScope.launch, so the normal path never decrypts on main; a lazy main-thread
+    // fallback blocks briefly instead. Deferring the decrypt is not an option: until it
+    // finished the flows exposed empty values that settings forms could save back, wiping
+    // the stored secret/roster.
+    private val _companyOAuthConfig = MutableStateFlow(loadInitialCompanyOAuthConfig())
     val companyOAuthConfig: StateFlow<CompanyOAuthConfig> = _companyOAuthConfig.asStateFlow()
 
-    private val _teamMembers = MutableStateFlow<List<TeamMember>>(loadInitialTeamMembers(teamMembersRead))
+    private val _teamMembers = MutableStateFlow<List<TeamMember>>(loadInitialTeamMembers())
     val teamMembers: StateFlow<List<TeamMember>> = _teamMembers.asStateFlow()
 
     private val _productDetailsMap = MutableStateFlow<Map<String, ProductDetails>>(emptyMap())
@@ -182,7 +166,15 @@ class BillingRepository private constructor(
     // tokens already sent for verification in this process (queryPurchases re-delivers an
     // unacknowledged purchase until it is acknowledged).
     private val pendingAckTokens: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    // Tokens with a server verification currently in flight or already resolved positively
+    // (queryPurchases re-delivers an unacknowledged purchase until it is acknowledged, and
+    // redelivery must not start a parallel verification). An inconclusive (KEEP) verdict
+    // releases the token again so a scheduled retry or a Play re-query can re-verify it.
     private val verificationRequestedTokens: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    // In-process retry bookkeeping for inconclusive verifications: attempts consumed per
+    // token and when the next scheduled retry becomes due.
+    private val verificationAttempts: ConcurrentHashMap<String, Int> = ConcurrentHashMap()
+    private val verificationNextRetryAtMs: ConcurrentHashMap<String, Long> = ConcurrentHashMap()
     // Tokens the authorization server authoritatively rejected: Play keeps re-delivering
     // the unacknowledged purchase, which must not re-apply the rejected grant. Tracked for
     // this process as raw tokens and across process death as SHA-256 hashes (never the raw
@@ -197,9 +189,6 @@ class BillingRepository private constructor(
     // query result for the matching product type and never grow without bound.
     private val trackedSkuByToken: MutableMap<String, String> = ConcurrentHashMap()
 
-    // App-lifetime scope for decrypting Keystore-backed preference values off the main thread.
-    private val secretDecryptScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
     private val billingClient: BillingClient? = context?.let {
         BillingClient.newBuilder(it)
             .setListener(this)
@@ -213,7 +202,6 @@ class BillingRepository private constructor(
 
     init {
         if (pruneExpiredRejectedTokens(nowMs())) persistRejectedTokenRecords()
-        applyDeferredSensitivePrefs()
         startBillingConnection()
         recalculateEntitlements()
     }
@@ -243,43 +231,26 @@ class BillingRepository private constructor(
         return PaymentStatus.ACTIVE
     }
 
-    /**
-     * Classifies a stored sensitive pref without decrypting anything: an encrypted envelope
-     * is deferred to [applyDeferredSensitivePrefs] (Keystore work must not run on the
-     * constructing thread), a plaintext value (or an envelope this build has no vault to
-     * open) is resolved synchronously right here.
-     */
-    internal fun readSensitivePref(stored: String?): SensitivePrefRead =
-        classifySensitivePref(stored, vaultAvailable = secureStorage != null)
-
-    /**
-     * Decrypts Keystore-encrypted preference values off the caller's thread and republishes
-     * them on the config / roster flows. A value saved before decryption finishes wins: the
-     * deferred result is dropped when the stored ciphertext is no longer the one that was
-     * read, so startup work never overwrites a fresh save.
-     */
-    private fun applyDeferredSensitivePrefs() {
-        val secretCipher = (companySecretRead as? SensitivePrefRead.Encrypted)?.ciphertext
-        val teamCipher = (teamMembersRead as? SensitivePrefRead.Encrypted)?.ciphertext
-        if (secretCipher == null && teamCipher == null) return
-        secretDecryptScope.launch {
-            if (secretCipher != null && prefs.getString(KEY_COMPANY_WEBHOOK_SECRET, null) == secretCipher) {
-                val decrypted = secureStorage?.decryptString(secretCipher)
-                if (!decrypted.isNullOrBlank() && decrypted != _companyOAuthConfig.value.webhookSecret) {
-                    _companyOAuthConfig.value = _companyOAuthConfig.value.copy(webhookSecret = decrypted)
-                }
-            }
-            if (teamCipher != null && prefs.getString(KEY_TEAM_MEMBERS, null) == teamCipher) {
-                val decrypted = secureStorage?.decryptString(teamCipher)
-                val members = parseTeamMembers(decrypted)
-                if (members != null && members != _teamMembers.value) {
-                    _teamMembers.value = members
-                }
-            }
-        }
+    /** True when [value] looks like a Keystore AES-GCM envelope (ivBase64:cipherBase64). */
+    private fun isEncryptedEnvelope(value: String): Boolean {
+        val payload = com.safetylog.app.data.auth.EncryptedPayload.fromSerialized(value) ?: return false
+        val base64Pattern = Regex("^[A-Za-z0-9+/=_-]+$")
+        return payload.ivBase64.matches(base64Pattern) && payload.cipherTextBase64.matches(base64Pattern)
     }
 
-    private fun loadInitialCompanyOAuthConfig(secretRead: SensitivePrefRead): CompanyOAuthConfig {
+    /**
+     * Decrypts a stored sensitive pref synchronously (Keystore work on the constructing
+     * thread — see the tradeoff note where the config/roster flows are declared). Legacy
+     * plaintext values pass through; an envelope this build cannot open fails closed.
+     */
+    private fun decryptPrefString(stored: String?): String? {
+        if (stored.isNullOrBlank()) return null
+        val decrypted = secureStorage?.decryptString(stored)
+        if (decrypted != null) return decrypted
+        return if (isEncryptedEnvelope(stored)) null else stored
+    }
+
+    private fun loadInitialCompanyOAuthConfig(): CompanyOAuthConfig {
         val companyName = prefs.getString(KEY_COMPANY_NAME, "") ?: ""
         val domain = prefs.getString(KEY_COMPANY_DOMAIN, "") ?: ""
         val providerStr = prefs.getString(KEY_COMPANY_PROVIDER, null)
@@ -292,7 +263,7 @@ class BillingRepository private constructor(
         val enforce = prefs.getBoolean(KEY_COMPANY_ENFORCE_DOMAIN, true)
         val isConfigured = prefs.getBoolean(KEY_COMPANY_IS_CONFIGURED, false)
         val webhookUrl = prefs.getString(KEY_COMPANY_WEBHOOK_URL, "") ?: ""
-        val webhookSecret = (secretRead as? SensitivePrefRead.Plain)?.value.orEmpty()
+        val webhookSecret = decryptPrefString(prefs.getString(KEY_COMPANY_WEBHOOK_SECRET, "")) ?: ""
         val webhookAuto = prefs.getBoolean(KEY_COMPANY_WEBHOOK_AUTO, false)
         val driveUri = prefs.getString(KEY_COMPANY_DRIVE_URI, "") ?: ""
         val driveName = prefs.getString(KEY_COMPANY_DRIVE_NAME, "") ?: ""
@@ -316,9 +287,8 @@ class BillingRepository private constructor(
         )
     }
 
-    private fun loadInitialTeamMembers(teamRead: SensitivePrefRead): List<TeamMember> {
-        val rawJson = (teamRead as? SensitivePrefRead.Plain)?.value
-        parseTeamMembers(rawJson)?.let { return it }
+    private fun loadInitialTeamMembers(): List<TeamMember> {
+        parseTeamMembers(decryptPrefString(prefs.getString(KEY_TEAM_MEMBERS, null)))?.let { return it }
         if (!debugMode) return emptyList()
         return listOf(
             TeamMember(
@@ -338,7 +308,11 @@ class BillingRepository private constructor(
         )
     }
 
-    /** Parses a roster JSON payload; null when the payload is absent or unparsable. */
+    /**
+     * Parses a roster JSON payload; returns null when [rawJson] is absent/unparsable. A
+     * present-but-empty roster array parses to an empty list (clears the roster), while a
+     * blank payload is treated as absent (keeps the debug roster fallback).
+     */
     private fun parseTeamMembers(rawJson: String?): List<TeamMember>? {
         if (rawJson.isNullOrBlank()) return null
         return try {
@@ -518,10 +492,13 @@ class BillingRepository private constructor(
         val subsParams = QueryPurchasesParams.newBuilder()
             .setProductType(BillingClient.ProductType.SUBS)
             .build()
+        // Captured before issuing the query so a rejection recorded while the answer is in
+        // flight is never pruned by a result that predates it.
+        val subsQueryStartedAt = nowMs()
 
         client.queryPurchasesAsync(subsParams) { billingResult, purchases ->
             if (billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
-                pruneTrackingAfterQuery(PRODUCT_TYPE_SUBS, purchases.map { it.purchaseToken }.toSet())
+                pruneTrackingAfterQuery(PRODUCT_TYPE_SUBS, purchases.map { it.purchaseToken }.toSet(), subsQueryStartedAt)
                 var foundActiveSubscription = false
                 var foundPendingPurchase = false
                 for (purchase in purchases) {
@@ -554,10 +531,11 @@ class BillingRepository private constructor(
         val inAppParams = QueryPurchasesParams.newBuilder()
             .setProductType(BillingClient.ProductType.INAPP)
             .build()
+        val inAppQueryStartedAt = nowMs()
 
         client.queryPurchasesAsync(inAppParams) { billingResult, purchases ->
             if (billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
-                pruneTrackingAfterQuery(PRODUCT_TYPE_INAPP, purchases.map { it.purchaseToken }.toSet())
+                pruneTrackingAfterQuery(PRODUCT_TYPE_INAPP, purchases.map { it.purchaseToken }.toSet(), inAppQueryStartedAt)
                 val hasAdFreePurchase = purchases.any {
                     it.purchaseState == Purchase.PurchaseState.PURCHASED && it.products.contains(SKU_AD_FREE)
                 }
@@ -671,9 +649,12 @@ class BillingRepository private constructor(
         // AD_FREE purchase made while a higher tier is active: the server has to record
         // the lifetime licence so the deferred purchase is acknowledged (Play auto-refunds
         // purchases left unacknowledged), while the local subscription tier stays as-is.
-        // queryPurchases re-delivers an unacknowledged purchase on every query, so
-        // request verification only once per token — and only when a hook actually took
-        // it, otherwise the token stays retryable on the next Play query.
+        // queryPurchases re-delivers an unacknowledged purchase on every query, so start
+        // verification only when no verification is already in flight for the token, and
+        // only when a hook actually takes it — otherwise it stays retryable on the next
+        // Play query. An inconclusive verdict releases the claim again
+        // ([scheduleVerificationRetry] / [releaseVerificationRequest]) so a later Play
+        // delivery re-verifies it.
         val verificationHook = onPurchaseVerified
         if (verificationHook != null && verificationRequestedTokens.add(purchaseToken)) {
             trackTokenSku(purchaseToken, purchasedSku)
@@ -741,6 +722,8 @@ class BillingRepository private constructor(
         if (purchaseToken.isBlank()) return
         rejectedTokens.add(purchaseToken)
         pendingAckTokens.remove(purchaseToken)
+        verificationRequestedTokens.remove(purchaseToken)
+        clearVerificationRetryState(purchaseToken)
         if (productId.isNotBlank()) trackTokenSku(purchaseToken, productId)
         val sku = productId.ifBlank { trackedSkuByToken[purchaseToken].orEmpty() }
         rememberRejectedToken(purchaseToken, sku, nowMs())
@@ -762,6 +745,65 @@ class BillingRepository private constructor(
 
     private fun trackTokenSku(purchaseToken: String, sku: String) {
         trackedSkuByToken[purchaseToken] = sku
+    }
+
+    /**
+     * Records an inconclusive server verification (KEEP: 503/401/429/network/etc. — no
+     * verdict on the purchase) and returns the delay before the next in-process retry, or
+     * null once the bounded retry budget is spent. The token is released from the in-flight
+     * set so the scheduled retry or a Play re-query ([reactivateSubscription]) can verify
+     * it again. Verified/rejected outcomes clear the retry state.
+     */
+    fun scheduleVerificationRetry(purchaseToken: String): Long? {
+        if (purchaseToken.isBlank()) return null
+        if (isRejectedToken(purchaseToken)) return null
+        verificationRequestedTokens.remove(purchaseToken)
+        val attempt = verificationAttempts.merge(purchaseToken, 1, Int::plus) ?: 1
+        val delayMs = verificationRetryDelayMs(attempt)
+        if (delayMs == null) {
+            verificationNextRetryAtMs.remove(purchaseToken)
+            return null
+        }
+        verificationNextRetryAtMs[purchaseToken] = nowMs() + delayMs
+        return delayMs
+    }
+
+    /**
+     * Releases a token whose verification could not reach a server verdict because no
+     * snapshot was available (not restored yet or signed out), without consuming the retry
+     * budget, so the next Play delivery retries it.
+     */
+    fun releaseVerificationRequest(purchaseToken: String) {
+        verificationRequestedTokens.remove(purchaseToken)
+    }
+
+    /** Clears retry bookkeeping for a token that reached a terminal verdict. */
+    fun clearVerificationRetryState(purchaseToken: String) {
+        verificationAttempts.remove(purchaseToken)
+        verificationNextRetryAtMs.remove(purchaseToken)
+    }
+
+    /**
+     * True when a scheduled in-process retry for [purchaseToken] is due at [now]: the token
+     * was not authoritatively rejected, no verification is in flight, and its retry time
+     * has arrived. Does not mutate state.
+     */
+    internal fun shouldRetryVerification(purchaseToken: String, now: Long = nowMs()): Boolean =
+        purchaseToken.isNotBlank() &&
+            !isRejectedToken(purchaseToken) &&
+            !verificationRequestedTokens.contains(purchaseToken) &&
+            (verificationNextRetryAtMs[purchaseToken]?.let { now >= it } ?: false)
+
+    /**
+     * Claims a due retry for [purchaseToken] (re-adds it to the in-flight set). Returns
+     * false when [shouldRetryVerification] is false, so a verified/rejected/pruned token is
+     * skipped instead of re-verified.
+     */
+    internal fun beginVerificationRetry(purchaseToken: String, now: Long = nowMs()): Boolean {
+        if (!shouldRetryVerification(purchaseToken, now)) return false
+        if (!verificationRequestedTokens.add(purchaseToken)) return false
+        verificationNextRetryAtMs.remove(purchaseToken)
+        return true
     }
 
     /** Persists the hash-only rejection record for [purchaseToken] (raw tokens never stored). */
@@ -838,8 +880,16 @@ class BillingRepository private constructor(
      * subscriptions and in-app queries return disjoint purchase sets, so each result only
      * prunes tokens of its own product type. Persisted rejection records have no raw token
      * after a restart, so they are matched by their stored hashes.
+     *
+     * [queryStartedAt] is captured when the Play query was issued: a rejection recorded at
+     * or after it (less [REJECTED_PRUNE_GUARD_MS] of clock guard) cannot be part of that
+     * answer, so a stale result must not erase a fresh rejection.
      */
-    internal fun pruneTrackingAfterQuery(productType: String, presentTokens: Set<String>) {
+    internal fun pruneTrackingAfterQuery(
+        productType: String,
+        presentTokens: Set<String>,
+        queryStartedAt: Long = nowMs()
+    ) {
         val iterator = trackedSkuByToken.entries.iterator()
         while (iterator.hasNext()) {
             val (token, sku) = iterator.next()
@@ -849,8 +899,11 @@ class BillingRepository private constructor(
             pendingAckTokens.remove(token)
             verificationRequestedTokens.remove(token)
             rejectedTokens.remove(token)
+            verificationAttempts.remove(token)
+            verificationNextRetryAtMs.remove(token)
         }
         val presentHashes = presentTokens.mapTo(HashSet()) { hashPurchaseToken(it) }
+        val pruneCutoff = queryStartedAt - REJECTED_PRUNE_GUARD_MS
         synchronized(rejectedTokenLock) {
             var changed = pruneExpiredRejectedTokens(nowMs())
             val records = rejectedTokenRecords.entries.iterator()
@@ -858,6 +911,7 @@ class BillingRepository private constructor(
                 val (hash, record) = records.next()
                 if (productTypeForSku(record.sku) != productType) continue
                 if (hash in presentHashes) continue
+                if (record.rejectedAtMs >= pruneCutoff) continue
                 records.remove()
                 rejectedTokens.removeAll { hashPurchaseToken(it) == hash }
                 changed = true
@@ -1207,26 +1261,27 @@ class BillingRepository private constructor(
             return digest.joinToString("") { String.format(java.util.Locale.US, "%02x", it) }
         }
 
-        /**
-         * Classifies a stored sensitive pref without decrypting anything: an encrypted
-         * envelope with a vault available is deferred to background decryption, a plaintext
-         * value is used synchronously, and an envelope this build cannot open fails closed.
-         */
-        internal fun classifySensitivePref(stored: String?, vaultAvailable: Boolean): SensitivePrefRead {
-            if (stored.isNullOrBlank()) return SensitivePrefRead.Plain(null)
-            if (!isEncryptedEnvelopeValue(stored)) return SensitivePrefRead.Plain(stored)
-            return if (vaultAvailable) SensitivePrefRead.Encrypted(stored) else SensitivePrefRead.Plain(null)
-        }
-
-        private fun isEncryptedEnvelopeValue(value: String): Boolean {
-            val payload = com.safetylog.app.data.auth.EncryptedPayload.fromSerialized(value) ?: return false
-            val base64Pattern = Regex("^[A-Za-z0-9+/=_-]+$")
-            return payload.ivBase64.matches(base64Pattern) && payload.cipherTextBase64.matches(base64Pattern)
-        }
-
         /** Rejected-token retention: Play auto-refunds an unacknowledged purchase well before this. */
         private const val REJECTED_TOKEN_RETENTION_MS = 7L * 24 * 60 * 60 * 1000
         private val TOKEN_HASH_PATTERN = Regex("^[0-9a-f]{64}$")
+
+        /**
+         * In-process re-verification delays after an inconclusive (KEEP) verdict: up to
+         * [verificationRetryDelayMs] attempts, so a transient outage is retried without
+         * looping forever on a permanently inconclusive answer.
+         */
+        private val VERIFICATION_RETRY_DELAYS_MS = longArrayOf(30_000L, 2L * 60_000L, 5L * 60_000L)
+
+        /** Delay before attempt [attempt] (1-based) after an inconclusive verdict, or null when spent. */
+        internal fun verificationRetryDelayMs(attempt: Int): Long? =
+            VERIFICATION_RETRY_DELAYS_MS.getOrNull(attempt - 1)
+
+        /**
+         * Guard for pruning persisted rejection records from a Play query result: a record
+         * rejected at/after (queryStart - guard) cannot be represented in that answer, so a
+         * stale response must never erase it.
+         */
+        internal const val REJECTED_PRUNE_GUARD_MS = 60_000L
 
         private const val KEY_IS_PRO = "is_pro_subscriber"
         private const val KEY_SUBSCRIPTION_TIER = "safetylog_active_tier"

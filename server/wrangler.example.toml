@@ -21,17 +21,18 @@ SNAPSHOT_TTL_SECONDS = "900"
 # Default 86400 (24h), clamped 60..604800.
 # REFRESH_GRACE_SECONDS = "86400"
 # Best-effort per-IP fixed-window limiter for /v1/auth/email and /v1/auth/exchange.
-# Default 20 requests per 60s; window clamped 10..3600s.
+# Default 20 requests per 60s; max clamped 1..10000, window clamped 10..3600s.
 # AUTH_RATE_LIMIT_MAX = "20"
 # AUTH_RATE_LIMIT_WINDOW_SECONDS = "60"
 # Best-effort per-account fixed-window limiter for /v1/purchases/verify, keyed by the SHA-256
-# of the caller's snapshot email and checked before Play is called.
-# Default 20 requests per 60s; window clamped 10..3600s.
+# of the caller's snapshot email, checked after request validation and before Play is called.
+# Default 20 requests per 60s; max clamped 1..10000, window clamped 10..3600s.
 # PURCHASE_VERIFY_RATE_LIMIT_MAX = "20"
 # PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS = "60"
 # The limiter counts in Workers KV, which is eventually consistent and per-colo, so it
 # only slows brute force. Put a Cloudflare WAF rate-limiting rule in front of the Worker
-# (Security > WAF > Rate limiting rules) on /v1/auth/* as the primary control.
+# (Security > WAF > Rate limiting rules) on /v1/auth/* and /v1/purchases/verify as the
+# primary control.
 # Optional CORS allowlist (comma-separated origins). Unset/blank keeps the wildcard "*"
 # used by the mobile client; set it to the web origins when a browser calls the API.
 # ALLOWED_ORIGINS = "https://app.example.com"

@@ -125,6 +125,12 @@ class BillingRepository private constructor(
     // unacknowledged purchase until it is acknowledged).
     private val pendingAckTokens: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val verificationRequestedTokens: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    // Tokens the authorization server authoritatively rejected: Play keeps re-delivering
+    // the unacknowledged purchase, which must not re-apply the rejected grant.
+    private val rejectedTokens: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    // SKU recorded per tracked token so the sets above can be pruned against the Play
+    // query result for the matching product type and never grow without bound.
+    private val trackedSkuByToken: MutableMap<String, String> = ConcurrentHashMap()
 
     private val billingClient: BillingClient? = context?.let {
         BillingClient.newBuilder(it)
@@ -416,6 +422,7 @@ class BillingRepository private constructor(
 
         client.queryPurchasesAsync(subsParams) { billingResult, purchases ->
             if (billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
+                pruneTrackingAfterQuery(PRODUCT_TYPE_SUBS, purchases.map { it.purchaseToken }.toSet())
                 var foundActiveSubscription = false
                 var foundPendingPurchase = false
                 for (purchase in purchases) {
@@ -451,6 +458,7 @@ class BillingRepository private constructor(
 
         client.queryPurchasesAsync(inAppParams) { billingResult, purchases ->
             if (billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
+                pruneTrackingAfterQuery(PRODUCT_TYPE_INAPP, purchases.map { it.purchaseToken }.toSet())
                 val hasAdFreePurchase = purchases.any {
                     it.purchaseState == Purchase.PurchaseState.PURCHASED && it.products.contains(SKU_AD_FREE)
                 }
@@ -517,9 +525,19 @@ class BillingRepository private constructor(
             return
         }
 
+        // Play keeps re-delivering a purchase left unacknowledged after an authoritative
+        // server rejection: never re-apply that rejected grant.
+        if (rejectedTokens.contains(purchaseToken)) {
+            Log.w(TAG, "Ignoring previously rejected purchase token for $purchasedSku")
+            return
+        }
+
         when (acknowledgementPlan(purchasedSku, isAcknowledged, deferAcknowledgement)) {
             AcknowledgementPlan.ACKNOWLEDGE_NOW -> acknowledgePurchaseToken(purchaseToken)
-            AcknowledgementPlan.DEFER_UNTIL_VERIFIED -> pendingAckTokens.add(purchaseToken)
+            AcknowledgementPlan.DEFER_UNTIL_VERIFIED -> {
+                pendingAckTokens.add(purchaseToken)
+                trackTokenSku(purchaseToken, purchasedSku)
+            }
             AcknowledgementPlan.DO_NOT_ACKNOWLEDGE -> Unit
         }
 
@@ -547,15 +565,26 @@ class BillingRepository private constructor(
 
         try {
             prefs.edit().putString(KEY_PURCHASE_TOKEN, purchaseToken).apply()
-            // Do not invoke onPurchaseVerified to overwrite an active Pro/Enterprise
-            // server tier with AD_FREE.
-            val shouldVerify = !(isAdFreePurchase && hasHigherActiveTier)
-            // queryPurchases re-delivers an unacknowledged purchase on every query, so
-            // request verification (and the tier re-apply above) from it only once.
-            if (shouldVerify && verificationRequestedTokens.add(purchaseToken)) {
-                onPurchaseVerified?.invoke(purchasedSku, purchaseToken)
-            }
         } catch (_: Exception) {}
+
+        // Every recognised purchase is routed through server verification, including an
+        // AD_FREE purchase made while a higher tier is active: the server has to record
+        // the lifetime licence so the deferred purchase is acknowledged (Play auto-refunds
+        // purchases left unacknowledged), while the local subscription tier stays as-is.
+        // queryPurchases re-delivers an unacknowledged purchase on every query, so
+        // request verification only once per token — and only when a hook actually took
+        // it, otherwise the token stays retryable on the next Play query.
+        val verificationHook = onPurchaseVerified
+        if (verificationHook != null && verificationRequestedTokens.add(purchaseToken)) {
+            trackTokenSku(purchaseToken, purchasedSku)
+            try {
+                verificationHook.invoke(purchasedSku, purchaseToken)
+            } catch (e: Exception) {
+                // Leave the token retryable instead of stranding it as "verification sent".
+                verificationRequestedTokens.remove(purchaseToken)
+                Log.e(TAG, "Purchase verification hook failed for $purchasedSku", e)
+            }
+        }
     }
 
     private fun acknowledgePurchaseToken(purchaseToken: String) {
@@ -585,6 +614,69 @@ class BillingRepository private constructor(
 
     /** Test seam: purchase tokens waiting on server verification before acknowledgement. */
     internal fun pendingAcknowledgementTokens(): Set<String> = pendingAckTokens.toSet()
+
+    /** Test seam: tokens the authorization server rejected. */
+    internal fun rejectedPurchaseTokens(): Set<String> = rejectedTokens.toSet()
+
+    /** Test seam: tokens already sent for verification in this process. */
+    internal fun verificationRequestedTokensSnapshot(): Set<String> = verificationRequestedTokens.toSet()
+
+    /**
+     * Records an authoritative server rejection of [purchaseToken] and rolls back only the
+     * local grant that token produced:
+     *  - a rejected AD_FREE token clears the lifetime ad-free licence but leaves an active
+     *    Pro/Enterprise subscription alone (a separate Play entitlement this verdict says
+     *    nothing about);
+     *  - a rejected subscription token reverts the local subscription grant.
+     * The token is remembered so Play's redelivery of the still-unacknowledged purchase
+     * cannot re-apply the rejected grant.
+     */
+    fun recordVerificationRejection(purchaseToken: String, productId: String) {
+        if (purchaseToken.isBlank()) return
+        rejectedTokens.add(purchaseToken)
+        pendingAckTokens.remove(purchaseToken)
+        if (productId.isNotBlank()) trackTokenSku(purchaseToken, productId)
+        when (productId) {
+            SKU_AD_FREE -> {
+                _hasOneTimeAdFree.value = false
+                prefs.edit().remove(KEY_ONE_TIME_AD_FREE).apply()
+                if (_currentTier.value == SubscriptionTier.AD_FREE) {
+                    applyTier(SubscriptionTier.FREE, preserveOneTimeAdFree = false)
+                } else {
+                    recalculateEntitlements()
+                }
+            }
+            SKU_INDIVIDUAL_PRO -> if (_currentTier.value == SubscriptionTier.INDIVIDUAL_PRO) revertUnverifiedPurchase()
+            SKU_ENTERPRISE_SEAT -> if (_currentTier.value == SubscriptionTier.ENTERPRISE) revertUnverifiedPurchase()
+            else -> revertUnverifiedPurchase()
+        }
+    }
+
+    private fun trackTokenSku(purchaseToken: String, sku: String) {
+        trackedSkuByToken[purchaseToken] = sku
+    }
+
+    /**
+     * Drops tracked tokens for purchases Play no longer reports for [productType] so the
+     * acknowledgement/verification/rejection sets stay bounded to live purchases. The
+     * subscriptions and in-app queries return disjoint purchase sets, so each result only
+     * prunes tokens of its own product type.
+     */
+    internal fun pruneTrackingAfterQuery(productType: String, presentTokens: Set<String>) {
+        val iterator = trackedSkuByToken.entries.iterator()
+        while (iterator.hasNext()) {
+            val (token, sku) = iterator.next()
+            if (productTypeForSku(sku) != productType) continue
+            if (token in presentTokens) continue
+            iterator.remove()
+            pendingAckTokens.remove(token)
+            verificationRequestedTokens.remove(token)
+            rejectedTokens.remove(token)
+        }
+    }
+
+    internal fun productTypeForSku(sku: String): String =
+        if (sku == SKU_AD_FREE) PRODUCT_TYPE_INAPP else PRODUCT_TYPE_SUBS
 
     /**
      * Applies a tier once the caller has a legitimate reason to do so: a purchase
@@ -687,6 +779,13 @@ class BillingRepository private constructor(
     fun cancelSubscription() {
         if (_currentTier.value == SubscriptionTier.AD_FREE || _currentTier.value == SubscriptionTier.FREE) {
             setTier(SubscriptionTier.FREE)
+            return
+        }
+        // A live recurring subscription is cancelled in Google Play, never locally: Play
+        // keeps billing it until it is cancelled there. Play reconciliation revokes it via
+        // markPaymentFailed() once Play reports it gone.
+        if (hasLiveRecurringSubscription) {
+            Log.w(TAG, "Ignoring release-build request to cancel a live recurring Play subscription locally")
             return
         }
         prefs.edit()
@@ -868,6 +967,8 @@ class BillingRepository private constructor(
         private const val TAG = "BillingRepository"
         private const val MAX_RECONNECT_ATTEMPTS = 5
         private const val MAX_ENTERPRISE_SEATS = 100_000
+        private const val PRODUCT_TYPE_SUBS = "subs"
+        private const val PRODUCT_TYPE_INAPP = "inapp"
 
         const val SKU_AD_FREE = "safetylog_adfree_299"
         const val SKU_INDIVIDUAL_PRO = "safetylog_pro_monthly_99"

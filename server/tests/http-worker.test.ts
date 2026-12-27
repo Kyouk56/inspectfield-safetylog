@@ -4,7 +4,7 @@ import { generateKeyPairSync } from "node:crypto";
 import worker, { Env, authRateLimitConfig, refreshGraceSeconds, ttlSeconds } from "../src/index";
 import { deleteCredential, setCredential } from "../src/credentials";
 import { issueSnapshot, readSnapshot } from "../src/snapshot";
-import { SnapshotPayload } from "../src/types";
+import { EntitlementClaim, SnapshotPayload } from "../src/types";
 import { Registry } from "../src/registry";
 import { resetGoogleJwksCache } from "../src/google";
 import { resetPlayAccessTokenCache } from "../src/play";
@@ -538,7 +538,7 @@ test("request bodies and fields are capped", async () => {
   const env = makeEnv(kv, "owner@example.com");
   const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
 
-  const oversized = await req(env, "/v1/auth/email", "POST", JSON.stringify({ email: "a@b.com", password: "p".repeat(512 * 1024) }));
+  const oversized = await req(env, "/v1/auth/email", "POST", JSON.stringify({ email: "a@b.com", password: "p".repeat(1024 * 1024) }));
   assert.equal(oversized.status, 400);
   assert.equal((await oversized.json() as { error: string }).error, "bad_request");
 
@@ -559,25 +559,25 @@ test("request bodies and fields are capped", async () => {
   assert.equal((await req(env, "/v1/admin/team", "PUT", { members: [{ id: "1", email: `${"e".repeat(320)}@example.com`, name: "M", role: "USER" }] }, ownerTok)).status, 400);
 });
 
-test("request body cap is 512 KiB of UTF-8 and fits a full roster", async () => {
+test("request body cap is 1 MiB of UTF-8 and fits a full roster", async () => {
   const kv = fakeKv();
   const env = makeEnv(kv, "owner@example.com");
   const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
 
-  const tooLarge = await req(env, "/v1/auth/email", "POST", JSON.stringify({ email: "a@b.com", password: "password1234", extra: "x".repeat(512 * 1024) }));
+  const tooLarge = await req(env, "/v1/auth/email", "POST", JSON.stringify({ email: "a@b.com", password: "password1234", extra: "x".repeat(1024 * 1024) }));
   assert.equal(tooLarge.status, 400);
   assert.deepEqual(await tooLarge.json(), { error: "bad_request", message: "Request body too large" });
 
-  // 300k multibyte chars fit in 512k UTF-16 code units but not in 512 KiB of UTF-8 bytes.
-  const multibyte = await req(env, "/v1/auth/email", "POST", JSON.stringify({ email: "a@b.com", password: "password1234", extra: "é".repeat(300_000) }));
+  // 600k multibyte chars fit in 1M UTF-16 code units but not in 1 MiB of UTF-8 bytes.
+  const multibyte = await req(env, "/v1/auth/email", "POST", JSON.stringify({ email: "a@b.com", password: "password1234", extra: "é".repeat(600_000) }));
   assert.equal(multibyte.status, 400);
   assert.equal((await multibyte.json() as { message: string }).message, "Request body too large");
 
   // Just under the cap is read and processed normally (unknown email -> 401, not 400).
-  const underCap = await req(env, "/v1/auth/email", "POST", JSON.stringify({ email: "a@b.com", password: "password1234", extra: "x".repeat(500_000) }));
+  const underCap = await req(env, "/v1/auth/email", "POST", JSON.stringify({ email: "a@b.com", password: "password1234", extra: "x".repeat(1_000_000) }));
   assert.equal(underCap.status, 401);
 
-  // A 500-member roster with maximum-length member fields still fits under the cap.
+  // A 500-member roster with maximum-length ASCII member fields fits under the cap.
   const members = Array.from({ length: 500 }, (_, i) => ({
     id: `i${i}`.padEnd(128, "d"),
     email: `${`m${i}`.padEnd(309, "e")}@x.example`,
@@ -590,6 +590,117 @@ test("request body cap is 512 KiB of UTF-8 and fits a full roster", async () => 
   const body = await roster.json() as { count: number; snapshot: string };
   assert.equal(body.count, 500);
   assert.equal((await readSnapshot(body.snapshot, env))?.team.length, 500);
+
+  // The same roster with 3-byte CJK characters in every field still fits: ~979 KiB at the worst case.
+  const cjkMembers = Array.from({ length: 500 }, (_, i) => ({
+    id: `名${i}`.padEnd(128, "名"),
+    email: "件".repeat(320),
+    name: "単".repeat(200),
+    role: "USER",
+    isActive: true,
+  }));
+  const cjkBody = JSON.stringify({ members: cjkMembers });
+  const cjkBytes = new TextEncoder().encode(cjkBody).length;
+  assert.ok(cjkBytes > 512 * 1024, `CJK roster (${cjkBytes} bytes) exceeded the old 512 KiB cap`);
+  assert.ok(cjkBytes <= 1024 * 1024, `CJK roster (${cjkBytes} bytes) must fit 1 MiB`);
+  const cjkRoster = await worker.fetch(
+    new Request("https://auth.example.com/v1/admin/team", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerTok}` },
+      body: cjkBody,
+    }),
+    env
+  );
+  assert.equal(cjkRoster.status, 200);
+  const cjkResult = await cjkRoster.json() as { count: number; snapshot: string };
+  assert.equal(cjkResult.count, 500);
+  assert.equal((await readSnapshot(cjkResult.snapshot, env))?.team.length, 500);
+});
+
+/** Builds a POST whose body arrives as a stream, so no honest Content-Length rides along. */
+function streamedPost(url: string, chunks: Uint8Array[], extraHeaders: Record<string, string> = {}): Request {
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+  const init = {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...extraHeaders },
+    body: stream,
+    duplex: "half",
+  };
+  return new Request(url, init as unknown as RequestInit);
+}
+
+test("streamed bodies are capped while reading, without trusting Content-Length", async () => {
+  const kv = fakeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  await setCredential(kv, "tech@example.com", "password1234", "USER");
+  const bytes = (value: string) => new TextEncoder().encode(value);
+  const url = "https://auth.example.com/v1/auth/email";
+
+  // Oversized body with no Content-Length header: the cap trips on the streamed byte count.
+  const oversized = await worker.fetch(
+    streamedPost(url, [
+      bytes(`{"email":"a@b.com","password":"password1234","extra":"`),
+      bytes("x".repeat(700_000)),
+      bytes("x".repeat(700_000)),
+      bytes('"}'),
+    ]),
+    env
+  );
+  assert.equal(oversized.status, 400);
+  assert.deepEqual(await oversized.json(), { error: "bad_request", message: "Request body too large" });
+
+  // Oversized body that understates its Content-Length: the streamed count still rejects it.
+  const understated = await worker.fetch(
+    streamedPost(url, [bytes(`{"email":"a@b.com","extra":"`), bytes("x".repeat(1100 * 1024)), bytes('"}')], { "Content-Length": "24" }),
+    env
+  );
+  assert.equal(understated.status, 400);
+  assert.equal((await understated.json() as { message: string }).message, "Request body too large");
+
+  // A chunked body just under 1 MiB is read to the end and processed (unknown email -> 401).
+  const underCap = await worker.fetch(
+    streamedPost(url, [
+      bytes(`{"email":"nobody@example.com","password":"password1234","extra":"`),
+      bytes("x".repeat(900 * 1024)),
+      bytes('"}'),
+    ]),
+    env
+  );
+  assert.equal(underCap.status, 401);
+
+  // Normal JSON over a stream (also chunked) is read and processed.
+  const ok = await worker.fetch(
+    streamedPost(url, [bytes('{"email":"tech@'), bytes('example.com","password":"password1234"}')]),
+    env
+  );
+  assert.equal(ok.status, 200);
+  assert.ok(await readSnapshot((await ok.json() as { snapshot: string }).snapshot, env));
+
+  // An absent body and an empty body both stay a 400 bad_request.
+  const absent = await worker.fetch(new Request(url, { method: "POST", headers: { "Content-Type": "application/json" } }), env);
+  assert.equal(absent.status, 400);
+  assert.deepEqual(await absent.json(), { error: "bad_request", message: "Invalid JSON body" });
+  const empty = await worker.fetch(new Request(url, { method: "POST", body: "" }), env);
+  assert.equal(empty.status, 400);
+  assert.deepEqual(await empty.json(), { error: "bad_request", message: "Invalid JSON body" });
+
+  // A stream that errors mid-read is a client error, not a 500.
+  const erroredStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.error(new Error("socket closed"));
+    },
+  });
+  const errored = await worker.fetch(
+    new Request(url, { method: "POST", body: erroredStream, duplex: "half" } as unknown as RequestInit),
+    env
+  );
+  assert.equal(errored.status, 400);
+  assert.deepEqual(await errored.json(), { error: "bad_request", message: "Invalid JSON body" });
 });
 
 test("/v1/purchases/verify downgrades a lapsed subscription but ignores misconfiguration failures", async () => {
@@ -643,8 +754,9 @@ test("/v1/purchases/verify downgrades a lapsed subscription but ignores misconfi
     const unknownBody = await unknownSku.json() as { error: string; reason: string };
     assert.equal(unknownBody.error, "verification_unavailable");
     assert.equal(unknownBody.reason, "Unknown product id");
+    // Seats come from the registry (default 1), not from the caller snapshot's stale 5.
     assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
-      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 5, expiresAtMs: Date.parse("2030-01-01T00:00:00.000Z"),
+      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 1, expiresAtMs: Date.parse("2030-01-01T00:00:00.000Z"),
     });
 
     // Re-verifying the bound token after the stored subscription expiry has passed revokes paid access.
@@ -750,8 +862,9 @@ test("/v1/purchases/verify preserves lifetime AD_FREE across a Pro subscription 
     const adFree = await verify("tok-adfree", "safetylog_adfree_299");
     assert.equal(adFree.status, 200);
     assert.equal((await adFree.json() as { tier: string }).tier, "AD_FREE");
+    // Grants keep the registry's seats (default 1), not the caller snapshot's 5.
     assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
-      tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 5, hasAdFree: true,
+      tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 1, hasAdFree: true,
     });
 
     // A later Pro subscription keeps the lifetime AD_FREE marker.
@@ -763,7 +876,7 @@ test("/v1/purchases/verify preserves lifetime AD_FREE across a Pro subscription 
     assert.equal(pro.status, 200);
     assert.equal((await pro.json() as { tier: string }).tier, "INDIVIDUAL_PRO");
     assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
-      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 5,
+      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 1,
       expiresAtMs: Date.parse("2030-01-01T00:00:00.000Z"), hasAdFree: true,
     });
 
@@ -945,8 +1058,9 @@ test("/v1/purchases/verify does not downgrade a bound entitlement whose stored e
 
     const granted = await verify("tok-keep");
     assert.equal(granted.status, 200);
+    // Seats come from the registry (default 1), not from the caller snapshot's stale 5.
     const stored = {
-      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 5, expiresAtMs: Date.parse(futureExpiry),
+      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 1, expiresAtMs: Date.parse(futureExpiry),
     };
     assert.deepEqual(await registry.entitlementFor("buyer@example.com"), stored);
 
@@ -1007,6 +1121,298 @@ test("/v1/purchases/verify re-checks the token binding after Play verification",
     assert.equal([...base.keys()].filter((key) => key.startsWith("purchase_token:")).length, 0);
   } finally {
     globalThis.fetch = originalFetch;
+    resetPlayAccessTokenCache();
+  }
+});
+
+/** Mocks the OAuth token + Play Developer API endpoints for purchase-verify worker tests. */
+function mockPlayFetch(play: () => { status: number; body?: Record<string, unknown> }): () => void {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    if (String(input).includes("oauth2.googleapis.com/token")) {
+      return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+    }
+    const reply = play();
+    return new Response(JSON.stringify(reply.body ?? {}), { status: reply.status });
+  }) as typeof fetch;
+  return () => { globalThis.fetch = originalFetch; };
+}
+
+test("/v1/purchases/verify maps every thrown Play failure to 503 without touching the entitlement", async () => {
+  const store = new Map<string, string>();
+  const kv = {
+    get: async (key: string) => store.get(key) ?? null,
+    put: async (key: string, value: string) => { store.set(key, value); },
+    delete: async (key: string) => { store.delete(key); },
+  } as unknown as KVNamespace;
+  const env: Env = { ...makeEnv(kv, "owner@example.com"), GOOGLE_SERVICE_ACCOUNT_JSON: serviceAccountJson() };
+  const registry = new Registry(kv, ["owner@example.com"]);
+  const userToken = await issueSnapshot(claims({
+    sub: "google-sub-7", email: "buyer@example.com", role: "USER", tier: "INDIVIDUAL_PRO", effectiveTier: "INDIVIDUAL_PRO",
+  }), env);
+  const seeded: EntitlementClaim = {
+    tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 2, expiresAtMs: Date.now() + 60_000,
+  };
+  await registry.setEntitlement("buyer@example.com", seeded, "owner");
+
+  const verify = (target: Env) =>
+    req(target, "/v1/purchases/verify", "POST", { purchaseToken: "tok-throw", productId: "safetylog_pro_monthly_99" }, userToken);
+  const assertUnavailable = async (res: Response, label: string) => {
+    assert.equal(res.status, 503, label);
+    assert.deepEqual(await res.json(), { error: "verification_unavailable", reason: "Play verification unavailable" }, label);
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), seeded, `${label} must leave the entitlement alone`);
+    assert.equal([...store.keys()].filter((key) => key.startsWith("purchase_token:")).length, 0, `${label} must not bind the token`);
+  };
+
+  // A non-empty but unusable private key throws inside verifyPlayPurchase (bad base64 and bad DER).
+  for (const privateKey of [
+    "-----BEGIN PRIVATE KEY-----\nnot-a-key\n-----END PRIVATE KEY-----\n",
+    "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n",
+  ]) {
+    resetPlayAccessTokenCache();
+    const badKey: Env = {
+      ...env,
+      GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({ client_email: "svc@example.com", private_key: privateKey }),
+    };
+    await assertUnavailable(await verify(badKey), "unusable private key");
+  }
+
+  // Google OAuth token failure, Play 401/403/500 and a network error all throw out of verification.
+  let mode: "oauth" | "play401" | "play403" | "play500" | "network" = "oauth";
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    if (mode === "network") throw new TypeError("fetch failed");
+    if (String(input).includes("oauth2.googleapis.com/token")) {
+      return mode === "oauth"
+        ? new Response("{}", { status: 500 })
+        : new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+    }
+    return new Response("{}", { status: Number(mode.replace("play", "")) });
+  }) as typeof fetch;
+  try {
+    for (const scenario of ["oauth", "play401", "play403", "play500", "network"] as const) {
+      mode = scenario;
+      resetPlayAccessTokenCache();
+      await assertUnavailable(await verify(env), scenario);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetPlayAccessTokenCache();
+  }
+});
+
+test("/v1/admin/entitlement preserves lifetime AD_FREE ownership across tier changes", async () => {
+  const kv = fakeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const registry = new Registry(kv, ["owner@example.com"]);
+  const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
+  const set = (email: string, tier: string, seats: number, paymentStatus = "ACTIVE") =>
+    req(env, "/v1/admin/entitlement", "POST", { email, tier, paymentStatus, seats }, ownerTok);
+
+  await registry.setEntitlement("buyer@example.com", {
+    tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 3, hasAdFree: true,
+  }, "play_store");
+  assert.equal((await set("buyer@example.com", "ENTERPRISE", 9)).status, 200);
+  assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+    tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 9, hasAdFree: true,
+  });
+  assert.equal((await set("buyer@example.com", "FREE", 1, "CANCELLED")).status, 200);
+  assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+    tier: "FREE", paymentStatus: "CANCELLED", seats: 1, hasAdFree: true,
+  });
+
+  // A legacy tier AD_FREE record without the marker is owned too, and the admin write adds the marker.
+  await registry.setEntitlement("legacy@example.com", { tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 5 }, "owner");
+  assert.equal((await registry.entitlementFor("legacy@example.com")).hasAdFree, undefined);
+  assert.equal((await set("legacy@example.com", "ENTERPRISE", 5)).status, 200);
+  assert.deepEqual(await registry.entitlementFor("legacy@example.com"), {
+    tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 5, hasAdFree: true,
+  });
+
+  // A lapsed recurring tier that owns AD_FREE still reports AD_FREE instead of FREE.
+  await registry.setEntitlement("lapsed@example.com", {
+    tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 5, expiresAtMs: Date.now() - 1000, hasAdFree: true,
+  }, "owner");
+  const lapsed = await registry.claimsFor({ email: "lapsed@example.com", subject: "google-sub-11", name: null }, 900);
+  assert.equal(lapsed.tier, "AD_FREE");
+  assert.equal(lapsed.effectiveTier, "AD_FREE");
+  assert.equal(lapsed.paymentStatus, "CANCELLED");
+
+  // A customer without lifetime AD_FREE is written exactly as before.
+  assert.equal((await set("plain@example.com", "FREE", 1, "CANCELLED")).status, 200);
+  assert.deepEqual(await registry.entitlementFor("plain@example.com"), {
+    tier: "FREE", paymentStatus: "CANCELLED", seats: 1,
+  });
+});
+
+test("/v1/purchases/verify records lifetime AD_FREE bought while a recurring tier is in force", async () => {
+  const kv = fakeKv();
+  const env: Env = { ...makeEnv(kv, "owner@example.com"), GOOGLE_SERVICE_ACCOUNT_JSON: serviceAccountJson() };
+  const registry = new Registry(kv, ["owner@example.com"]);
+  const userToken = await issueSnapshot(claims({
+    sub: "google-sub-9", email: "buyer@example.com", role: "USER", tier: "FREE", effectiveTier: "FREE",
+  }), env);
+
+  let play: { status: number; body?: Record<string, unknown> } = { status: 200 };
+  const restore = mockPlayFetch(() => play);
+  resetPlayAccessTokenCache();
+  try {
+    const verify = (token: string, productId: string) =>
+      req(env, "/v1/purchases/verify", "POST", { purchaseToken: token, productId }, userToken);
+
+    // Buy Pro first so the recurring tier is in force.
+    play = {
+      status: 200,
+      body: {
+        subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+        lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2030-01-01T00:00:00.000Z" }],
+      },
+    };
+    assert.equal((await verify("tok-pro", "safetylog_pro_monthly_99")).status, 200);
+    const proExpiry = Date.parse("2030-01-01T00:00:00.000Z");
+
+    // Buying AD_FREE while Pro is in force keeps Pro and records the lifetime marker.
+    play = { status: 200, body: { purchaseState: 0 } };
+    const adFree = await verify("tok-adfree", "safetylog_adfree_299");
+    assert.equal(adFree.status, 200);
+    assert.equal((await adFree.json() as { tier: string }).tier, "INDIVIDUAL_PRO");
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 1, expiresAtMs: proExpiry, hasAdFree: true,
+    });
+
+    // Let the stored Pro expiry pass: the snapshot demotes to AD_FREE, not FREE.
+    await registry.setEntitlement("buyer@example.com", {
+      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 1, expiresAtMs: Date.now() - 1000, hasAdFree: true,
+    }, "play_store");
+    const expiredClaims = await registry.claimsFor({ email: "buyer@example.com", subject: "google-sub-9", name: null }, 900);
+    assert.equal(expiredClaims.tier, "AD_FREE");
+    assert.equal(expiredClaims.effectiveTier, "AD_FREE");
+
+    // Re-verifying the lapsed Pro token writes the AD_FREE record.
+    play = {
+      status: 200,
+      body: {
+        subscriptionState: "SUBSCRIPTION_STATE_EXPIRED",
+        lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2020-01-01T00:00:00.000Z" }],
+      },
+    };
+    const lapsed = await verify("tok-pro", "safetylog_pro_monthly_99");
+    assert.equal(lapsed.status, 402);
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+      tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 1, hasAdFree: true,
+    });
+  } finally {
+    restore();
+    resetPlayAccessTokenCache();
+  }
+});
+
+test("/v1/purchases/verify treats a legacy AD_FREE record without the marker as owning ad-free", async () => {
+  const kv = fakeKv();
+  const env: Env = { ...makeEnv(kv, "owner@example.com"), GOOGLE_SERVICE_ACCOUNT_JSON: serviceAccountJson() };
+  const registry = new Registry(kv, ["owner@example.com"]);
+  const userToken = await issueSnapshot(claims({
+    sub: "google-sub-10", email: "buyer@example.com", role: "USER", tier: "AD_FREE", effectiveTier: "AD_FREE",
+  }), env);
+  // Records written before the marker existed only carried tier AD_FREE.
+  await registry.setEntitlement("buyer@example.com", { tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 5 }, "owner");
+  assert.equal((await registry.entitlementFor("buyer@example.com")).hasAdFree, undefined);
+
+  let play: { status: number; body?: Record<string, unknown> } = { status: 200 };
+  const restore = mockPlayFetch(() => play);
+  resetPlayAccessTokenCache();
+  try {
+    const verify = (token: string, productId: string) =>
+      req(env, "/v1/purchases/verify", "POST", { purchaseToken: token, productId }, userToken);
+
+    play = {
+      status: 200,
+      body: {
+        subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+        lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2030-01-01T00:00:00.000Z" }],
+      },
+    };
+    const pro = await verify("tok-pro", "safetylog_pro_monthly_99");
+    assert.equal(pro.status, 200);
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 5,
+      expiresAtMs: Date.parse("2030-01-01T00:00:00.000Z"), hasAdFree: true,
+    });
+
+    // Pro lapses: the marker now written by the grant keeps the lifetime AD_FREE.
+    await registry.setEntitlement("buyer@example.com", {
+      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 5, expiresAtMs: Date.now() - 1000, hasAdFree: true,
+    }, "play_store");
+    play = {
+      status: 200,
+      body: {
+        subscriptionState: "SUBSCRIPTION_STATE_EXPIRED",
+        lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2020-01-01T00:00:00.000Z" }],
+      },
+    };
+    const lapsed = await verify("tok-pro", "safetylog_pro_monthly_99");
+    assert.equal(lapsed.status, 402);
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+      tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 5, hasAdFree: true,
+    });
+  } finally {
+    restore();
+    resetPlayAccessTokenCache();
+  }
+});
+
+test("/v1/purchases/verify keeps the stored seat count instead of the snapshot's stale seats", async () => {
+  const kv = fakeKv();
+  const env: Env = { ...makeEnv(kv, "owner@example.com"), GOOGLE_SERVICE_ACCOUNT_JSON: serviceAccountJson() };
+  const registry = new Registry(kv, ["owner@example.com"]);
+  // The signed snapshot still claims 5 seats from an older issue; the registry is the authority.
+  const userToken = await issueSnapshot(claims({
+    sub: "google-sub-12", email: "buyer@example.com", role: "USER", tier: "FREE", effectiveTier: "FREE", seats: 5,
+  }), env);
+  await registry.setEntitlement("buyer@example.com", { tier: "FREE", paymentStatus: "ACTIVE", seats: 3 }, "owner");
+
+  let play: { status: number; body?: Record<string, unknown> } = { status: 200, body: { purchaseState: 0 } };
+  const restore = mockPlayFetch(() => play);
+  resetPlayAccessTokenCache();
+  try {
+    const verify = (token: string, productId: string) =>
+      req(env, "/v1/purchases/verify", "POST", { purchaseToken: token, productId }, userToken);
+
+    assert.equal((await verify("tok-seats", "safetylog_adfree_299")).status, 200);
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+      tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 3, hasAdFree: true,
+    });
+
+    play = {
+      status: 200,
+      body: {
+        subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+        lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2030-01-01T00:00:00.000Z" }],
+      },
+    };
+    assert.equal((await verify("tok-pro-seats", "safetylog_pro_monthly_99")).status, 200);
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 3,
+      expiresAtMs: Date.parse("2030-01-01T00:00:00.000Z"), hasAdFree: true,
+    });
+
+    // The lapse downgrade writes the stored seat count too.
+    await registry.setEntitlement("buyer@example.com", {
+      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 3, expiresAtMs: Date.now() - 1000, hasAdFree: true,
+    }, "play_store");
+    play = {
+      status: 200,
+      body: {
+        subscriptionState: "SUBSCRIPTION_STATE_EXPIRED",
+        lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2020-01-01T00:00:00.000Z" }],
+      },
+    };
+    assert.equal((await verify("tok-pro-seats", "safetylog_pro_monthly_99")).status, 402);
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+      tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 3, hasAdFree: true,
+    });
+  } finally {
+    restore();
     resetPlayAccessTokenCache();
   }
 });

@@ -94,7 +94,7 @@ fun AuthScreen(
                                         val statusText = if (uiState.isAuthenticated) {
                                             "Identity Vault is verified with ${uiState.currentUser?.provider?.displayName ?: "OAuth"} (${uiState.currentUser?.email})"
                                         } else {
-                                            "Identity Vault is unlinked. Sign in below with Google or Corporate SSO to verify."
+                                            "Identity Vault is unlinked. Sign in below with Google to verify."
                                         }
                                         Toast.makeText(context, statusText, Toast.LENGTH_SHORT).show()
                                     }

@@ -28,9 +28,12 @@ import com.safetylog.app.data.auth.SubscriptionTier
 import com.safetylog.app.data.auth.TeamMember
 import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.data.sync.TeamSyncEngine
+import com.safetylog.app.ui.components.SUBSCRIPTION_MANAGED_BY_PLAY_TOAST
+import com.safetylog.app.ui.components.openPlaySubscriptions
 import com.safetylog.app.ui.dashboard.DashboardUiState
 import com.safetylog.app.ui.dashboard.DashboardViewModel
 import com.safetylog.app.ui.theme.*
+import com.safetylog.app.util.TestControls
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -61,7 +64,44 @@ internal fun SettingsCompanyOAuthCard(
 ) {
     val context = LocalContext.current
 
-    // 4. Company-Specific OAuth & Enterprise Identity Hub
+    if (!TestControls.isEnabled) {
+        // Corporate SSO / company OAuth configuration is not shipped in release builds:
+        // show a neutral note rather than an upsell or a form that cannot work.
+        Card(
+            modifier = Modifier.fillMaxWidth().shadow(2.dp, RoundedCornerShape(16.dp)),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        ) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.CorporateFare,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "Corporate Single Sign-On",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = "Corporate SSO and company OAuth provider configuration is not available in this release. Sign in with Google or with your inspector email and password.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    lineHeight = 18.sp
+                )
+            }
+        }
+        return
+    }
+
+    // 4. Company-Specific OAuth & Enterprise Identity Hub (opt-in test builds only)
     Card(
         modifier = Modifier.fillMaxWidth().shadow(2.dp, RoundedCornerShape(16.dp)),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -465,7 +505,11 @@ internal fun SettingsTeamRosterCard(
                                 Icon(Icons.Default.Info, contentDescription = null, tint = SafetyAmber, modifier = Modifier.size(14.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "All seats allocated. Expand seats to add more.",
+                                    text = if (TestControls.isEnabled) {
+                                        "All seats allocated. Expand seats to add more."
+                                    } else {
+                                        "All seats allocated. Seat quantity is managed in Google Play."
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color(0xFFB45309),
                                     maxLines = 1,
@@ -476,16 +520,20 @@ internal fun SettingsTeamRosterCard(
                             TextButton(
                                 onClick = {
                                     val isCorporateRestricted = uiState.subscriptionTier == SubscriptionTier.ENTERPRISE && !uiState.userRole.canManageBilling
-                                    if (!isCorporateRestricted) {
+                                    if (isCorporateRestricted) {
+                                        Toast.makeText(context, "Adding seats is restricted to Account Admins and the Owner.", Toast.LENGTH_SHORT).show()
+                                    } else if (TestControls.isEnabled) {
                                         onShowPaywall()
                                     } else {
-                                        Toast.makeText(context, "Adding seats is restricted to Account Admins and the Owner.", Toast.LENGTH_SHORT).show()
+                                        // Play owns the seat quantity in release; the app cannot bill a seat change.
+                                        openPlaySubscriptions(context)
+                                        Toast.makeText(context, SUBSCRIPTION_MANAGED_BY_PLAY_TOAST, Toast.LENGTH_LONG).show()
                                     }
                                 },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                             ) {
                                 Text(
-                                    text = "+ Add Seats",
+                                    text = if (TestControls.isEnabled) "+ Add Seats" else "Manage in Play",
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 11.sp,
                                     color = TechBlue,
@@ -606,11 +654,14 @@ internal fun SettingsTeamRosterCard(
                             if (!uiState.userRole.canManageTeam) return@Button
                             if (isSeatsFull) {
                                 val isCorporateRestricted = uiState.subscriptionTier == SubscriptionTier.ENTERPRISE && !uiState.userRole.canManageBilling
-                                if (!isCorporateRestricted) {
+                                if (isCorporateRestricted) {
+                                    Toast.makeText(context, "All $totalSeats company seats are in use. Contact an Account Admin or Owner to expand seats.", Toast.LENGTH_LONG).show()
+                                } else if (TestControls.isEnabled) {
                                     Toast.makeText(context, "All $totalSeats company seats are in use. Add seats to invite more members.", Toast.LENGTH_LONG).show()
                                     onShowPaywall()
                                 } else {
-                                    Toast.makeText(context, "All $totalSeats company seats are in use. Contact an Account Admin or Owner to expand seats.", Toast.LENGTH_LONG).show()
+                                    Toast.makeText(context, "All $totalSeats company seats are in use. Seat quantity is managed through your Google Play subscription.", Toast.LENGTH_LONG).show()
+                                    openPlaySubscriptions(context)
                                 }
                             } else {
                                 onOpenAddMemberDialog()

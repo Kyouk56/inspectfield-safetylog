@@ -68,21 +68,23 @@ class SafetyLogApp : Application() {
         // Deferred off the main thread so StrongBox/Keystore generation never blocks app startup
         appScope.launch { secureTokenStorage.initVault() }
 
-        // BillingRepository's init already opened the Play connection and started
-        // queryPurchases, so its hooks are wired in their own block with no suspension
-        // point ahead of them — an early purchase callback must not find them unset.
-        appScope.launch {
-            // Every acknowledged Play purchase is verified server-side before the
-            // authoritative snapshot is updated with the paid entitlement.
-            billingRepository.onPurchaseVerified = { productId, purchaseToken ->
-                appScope.launch { verifyPlayPurchase(productId, purchaseToken) }
-            }
-            // Every Play checkout carries the signed-in account id (Play requires it to
-            // belong to the purchasing Google account); applied centrally in launchBillingFlow.
-            billingRepository.obfuscatedAccountIdProvider = {
-                authRepository.currentUser.value?.email?.let(BillingRepository::obfuscatedAccountId)
-            }
+        // BillingRepository's init opens the Play connection and starts queryPurchases
+        // straight away, so its hooks are wired synchronously here (no coroutine, no
+        // suspension point) — an early purchase callback must not find them unset.
+        // Every recognised Play purchase is verified server-side before the authoritative
+        // snapshot is updated with the paid entitlement.
+        val billing = billingRepository
+        billing.onPurchaseVerified = { productId, purchaseToken ->
+            appScope.launch { verifyPlayPurchase(productId, purchaseToken) }
         }
+        // Every Play checkout carries the signed-in account id (Play requires it to
+        // belong to the purchasing Google account); applied centrally in launchBillingFlow.
+        billing.obfuscatedAccountIdProvider = {
+            authRepository.currentUser.value?.email?.let(BillingRepository::obfuscatedAccountId)
+        }
+        // Re-run the query so a purchase Play delivered before the hook was wired (it was
+        // kept pending, unverified, rather than dropped) is verified and acknowledged.
+        billing.queryPurchases()
 
         // Cached snapshot restore touches Keystore, so it runs off the main thread.
         appScope.launch {
@@ -122,7 +124,10 @@ class SafetyLogApp : Application() {
                     "SafetyLogApp",
                     "Authorization server rejected purchase verification (${PurchaseVerificationPolicy.reason(result)}); reverting local grant and leaving the purchase unacknowledged"
                 )
-                billingRepository.revertUnverifiedPurchase()
+                // Records the token (Play's redelivery of the still-unacknowledged purchase
+                // must not re-apply the grant) and rolls back only the local grant this
+                // purchase produced.
+                billingRepository.recordVerificationRejection(purchaseToken, productId)
             }
             PurchaseVerificationAction.KEEP_LOCAL_GRANT -> {
                 Log.w(

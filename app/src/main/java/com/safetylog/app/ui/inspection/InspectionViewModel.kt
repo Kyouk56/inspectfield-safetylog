@@ -105,8 +105,9 @@ class InspectionViewModel(
                 _uiState.update { it.copy(userRole = role) }
             }
         }
-        // Ad-free gating follows the signed snapshot when the server is configured, so a
-        // server-provisioned or lapsed tier is reflected without a local Play purchase.
+        // Ad-free gating trusts an unexpired signed snapshot when the server is configured
+        // (so a server-provisioned tier hides ads without a local Play purchase) while
+        // never hiding a local paid grant.
         viewModelScope.launch {
             combine(billingRepository.isAdFree, authorizationRepository.snapshot) { localAdFree, signed ->
                 AuthorizationPolicy.resolveEffectiveAdFree(

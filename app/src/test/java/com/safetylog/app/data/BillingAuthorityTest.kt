@@ -1,5 +1,6 @@
 package com.safetylog.app.data
 
+import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.PlayBillingAndPolicyTest.FakePrefs
 import com.safetylog.app.data.auth.SubscriptionTier
 import org.junit.Assert.assertEquals
@@ -251,5 +252,174 @@ class BillingAuthorityTest {
         assertEquals("unknown SKU never requests verification", 1, verifyCalls)
         assertTrue(repo.pendingAcknowledgementTokens().isEmpty())
         assertEquals(SubscriptionTier.AD_FREE, repo.currentTier.value)
+    }
+
+    private fun activeSubscriptionPrefs(tier: SubscriptionTier): FakePrefs {
+        val prefs = FakePrefs()
+        prefs.edit()
+            .putString("safetylog_active_tier", tier.name)
+            .putString("safetylog_payment_status", "ACTIVE")
+            .apply()
+        return prefs
+    }
+
+    @Test
+    fun adFreePurchaseWhileProIsActiveIsVerifiedAndAcknowledgedWithoutDowngrade() {
+        // AD_FREE bought while Pro is live: the purchase is deferred, so it must still be
+        // routed to verification (server records hasAdFree) and acknowledged — otherwise
+        // Play auto-refunds it after three days — while the local Pro tier stays.
+        val repo = BillingRepository(activeSubscriptionPrefs(SubscriptionTier.INDIVIDUAL_PRO), debugMode = false, deferAcknowledgement = true)
+        val verified = mutableListOf<Pair<String, String>>()
+        repo.onPurchaseVerified = { productId, token -> verified += productId to token }
+
+        repo.handleRecognizedPurchase(
+            products = listOf(BillingRepository.SKU_AD_FREE),
+            purchaseToken = "tok-adfree-under-pro",
+            isAcknowledged = false
+        )
+
+        assertEquals(listOf(BillingRepository.SKU_AD_FREE to "tok-adfree-under-pro"), verified)
+        assertEquals(setOf("tok-adfree-under-pro"), repo.pendingAcknowledgementTokens())
+        assertEquals("local higher tier must not be downgraded to AD_FREE", SubscriptionTier.INDIVIDUAL_PRO, repo.currentTier.value)
+        assertEquals(SubscriptionTier.INDIVIDUAL_PRO, repo.effectiveTier.value)
+        assertTrue(repo.hasOneTimeAdFree.value)
+
+        // Play redelivers the unacknowledged purchase: no second verification request.
+        repo.handleRecognizedPurchase(
+            products = listOf(BillingRepository.SKU_AD_FREE),
+            purchaseToken = "tok-adfree-under-pro",
+            isAcknowledged = false
+        )
+        assertEquals(1, verified.size)
+        assertEquals(SubscriptionTier.INDIVIDUAL_PRO, repo.currentTier.value)
+
+        // Server accepted: the deferred acknowledgement is released.
+        repo.acknowledgePendingPurchase("tok-adfree-under-pro")
+        assertTrue(repo.pendingAcknowledgementTokens().isEmpty())
+        assertTrue(repo.hasOneTimeAdFree.value)
+        assertEquals(SubscriptionTier.INDIVIDUAL_PRO, repo.currentTier.value)
+    }
+
+    @Test
+    fun redeliveryOfServerRejectedPurchaseIsIgnored() {
+        val repo = BillingRepository(FakePrefs(), debugMode = false, deferAcknowledgement = true)
+        val verified = mutableListOf<Pair<String, String>>()
+        repo.onPurchaseVerified = { productId, token -> verified += productId to token }
+
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-rejected", isAcknowledged = false)
+        assertEquals(SubscriptionTier.INDIVIDUAL_PRO, repo.currentTier.value)
+
+        repo.recordVerificationRejection("tok-rejected", BillingRepository.SKU_INDIVIDUAL_PRO)
+        assertEquals("rejection reverts the local subscription grant", SubscriptionTier.FREE, repo.currentTier.value)
+        assertFalse(repo.isProUser.value)
+        assertTrue("a rejected purchase is never acknowledged", repo.pendingAcknowledgementTokens().isEmpty())
+        assertEquals(setOf("tok-rejected"), repo.rejectedPurchaseTokens())
+
+        // Play re-delivers the still-unacknowledged purchase in the same process.
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-rejected", isAcknowledged = false)
+
+        assertEquals("redelivery must not re-apply the rejected grant", SubscriptionTier.FREE, repo.currentTier.value)
+        assertFalse(repo.isProUser.value)
+        assertEquals("redelivery must not request verification again", 1, verified.size)
+        assertTrue("redelivery must not queue an acknowledgement", repo.pendingAcknowledgementTokens().isEmpty())
+    }
+
+    @Test
+    fun rejectedAdFreeTokenClearsLicenceButKeepsLiveSubscription() {
+        val repo = BillingRepository(activeSubscriptionPrefs(SubscriptionTier.INDIVIDUAL_PRO), debugMode = false, deferAcknowledgement = true)
+        repo.onPurchaseVerified = { _, _ -> }
+
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_AD_FREE), "tok-bad-adfree", isAcknowledged = false)
+        assertTrue(repo.hasOneTimeAdFree.value)
+        assertEquals(SubscriptionTier.INDIVIDUAL_PRO, repo.currentTier.value)
+
+        repo.recordVerificationRejection("tok-bad-adfree", BillingRepository.SKU_AD_FREE)
+
+        assertFalse("rejected AD_FREE grant must not survive", repo.hasOneTimeAdFree.value)
+        assertEquals("a rejected AD_FREE token must not downgrade the live subscription", SubscriptionTier.INDIVIDUAL_PRO, repo.currentTier.value)
+        assertTrue(repo.isProUser.value)
+        assertTrue(repo.pendingAcknowledgementTokens().isEmpty())
+    }
+
+    @Test
+    fun purchaseDeliveredBeforeHookWiringStaysRetryable() {
+        val repo = BillingRepository(FakePrefs(), debugMode = false, deferAcknowledgement = true)
+        // Simulates the hook not being wired yet when Play delivers the purchase.
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-early", isAcknowledged = false)
+        assertEquals(setOf("tok-early"), repo.pendingAcknowledgementTokens())
+        assertTrue("no hook ran, so the token must not be marked as verification-requested", repo.verificationRequestedTokensSnapshot().isEmpty())
+
+        val verified = mutableListOf<Pair<String, String>>()
+        repo.onPurchaseVerified = { productId, token -> verified += productId to token }
+        // Next Play query picks the purchase up again and verifies it.
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-early", isAcknowledged = false)
+
+        assertEquals(listOf(BillingRepository.SKU_INDIVIDUAL_PRO to "tok-early"), verified)
+    }
+
+    @Test
+    fun failingVerificationHookLeavesTokenRetryable() {
+        val repo = BillingRepository(FakePrefs(), debugMode = false, deferAcknowledgement = true)
+        repo.onPurchaseVerified = { _, _ -> throw IllegalStateException("launch failed") }
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-hook-fail", isAcknowledged = false)
+        assertTrue(repo.verificationRequestedTokensSnapshot().isEmpty())
+
+        val verified = mutableListOf<Pair<String, String>>()
+        repo.onPurchaseVerified = { productId, token -> verified += productId to token }
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-hook-fail", isAcknowledged = false)
+        assertEquals(listOf(BillingRepository.SKU_INDIVIDUAL_PRO to "tok-hook-fail"), verified)
+    }
+
+    @Test
+    fun trackingSetsArePrunedPerProductTypeWhenPurchasesDisappear() {
+        val repo = BillingRepository(FakePrefs(), debugMode = false, deferAcknowledgement = true)
+        repo.onPurchaseVerified = { _, _ -> }
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-sub-gone", isAcknowledged = false)
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_AD_FREE), "tok-inapp-live", isAcknowledged = false)
+        repo.recordVerificationRejection("tok-sub-gone", BillingRepository.SKU_INDIVIDUAL_PRO)
+        assertEquals(setOf("tok-sub-gone"), repo.rejectedPurchaseTokens())
+
+        // The subscriptions query no longer reports the rejected subscription; the in-app
+        // token must survive a subscriptions-only prune.
+        repo.pruneTrackingAfterQuery(repo.productTypeForSku(BillingRepository.SKU_INDIVIDUAL_PRO), emptySet())
+        assertTrue("rejected token pruned once Play stops reporting it", repo.rejectedPurchaseTokens().isEmpty())
+        assertEquals(setOf("tok-inapp-live"), repo.pendingAcknowledgementTokens())
+        assertEquals(setOf("tok-inapp-live"), repo.verificationRequestedTokensSnapshot())
+
+        // While Play still reports the in-app purchase it is kept.
+        repo.pruneTrackingAfterQuery(repo.productTypeForSku(BillingRepository.SKU_AD_FREE), setOf("tok-inapp-live"))
+        assertEquals(setOf("tok-inapp-live"), repo.pendingAcknowledgementTokens())
+
+        // Once Play stops reporting it too, the sets are empty again.
+        repo.pruneTrackingAfterQuery(repo.productTypeForSku(BillingRepository.SKU_AD_FREE), emptySet())
+        assertTrue(repo.pendingAcknowledgementTokens().isEmpty())
+        assertTrue(repo.verificationRequestedTokensSnapshot().isEmpty())
+        assertTrue(repo.rejectedPurchaseTokens().isEmpty())
+    }
+
+    @Test
+    fun releaseCancelSubscriptionDoesNotRevokeLivePlaySubscription() {
+        val repo = BillingRepository(activeSubscriptionPrefs(SubscriptionTier.INDIVIDUAL_PRO), debugMode = false)
+        assertTrue(repo.hasLiveRecurringSubscription)
+
+        repo.cancelSubscription()
+
+        assertEquals("release cancel must not clear a live Play subscription", SubscriptionTier.INDIVIDUAL_PRO, repo.currentTier.value)
+        assertEquals(PaymentStatus.ACTIVE, repo.paymentStatus.value)
+        assertTrue(repo.isProUser.value)
+
+        // Play reconciliation still revokes it once Play reports the subscription gone.
+        repo.markPaymentFailed()
+        assertEquals(SubscriptionTier.FREE, repo.effectiveTier.value)
+        assertFalse(repo.isProUser.value)
+    }
+
+    @Test
+    fun debugCancelSimulationStillWorks() {
+        val repo = BillingRepository(FakePrefs(), debugMode = true)
+        repo.setTier(SubscriptionTier.INDIVIDUAL_PRO)
+        repo.cancelSubscription()
+        assertEquals(PaymentStatus.CANCELLED, repo.paymentStatus.value)
+        assertEquals(SubscriptionTier.FREE, repo.effectiveTier.value)
     }
 }

@@ -88,8 +88,11 @@ All authenticated responses are `Cache-Control: no-store`. `POST /v1/auth/email`
 `Retry-After`; tuned by `AUTH_RATE_LIMIT_MAX` / `AUTH_RATE_LIMIT_WINDOW_SECONDS`; put a
 Cloudflare WAF rate-limit rule in front as the primary control). `POST /v1/auth/exchange`
 rejects a missing or blank `nonce` with `400`, and accepts a token whose `nonce` claim equals
-the raw nonce or `sha256Hex(nonce)`. Request bodies are capped at 512 KiB of UTF-8 bytes
-(sized so a 500-member roster at the field caps fits); larger bodies get `400 bad_request`.
+the raw nonce or `sha256Hex(nonce)`. Request bodies are capped at 1 MiB of UTF-8 bytes
+(sized so a 500-member roster at the field caps fits even with 3-byte CJK characters in every
+field: ~979 KiB worst case); the byte count is taken while the body streams in, so a missing or
+understated `Content-Length` cannot smuggle a larger one, and a body past the cap gets
+`400 bad_request` (`Request body too large`).
 
 `POST /v1/purchases/verify` refusal contract:
 
@@ -98,9 +101,12 @@ the raw nonce or `sha256Hex(nonce)`. Request bodies are capped at 512 KiB of UTF
   paused or pending), `not_found` (Play 404/410), `product_mismatch` or `account_mismatch`.
   Only `not_entitled` / `not_found` on a token already bound to the caller can downgrade a
   lapsed stored entitlement (see below).
-- `503` `{error: "verification_unavailable", reason}` — our own configuration is
-  unavailable/broken (`Play verification is not configured`, `Unknown product id`, malformed or
-  invalid service account). Never modifies the stored entitlement.
+- `503` `{error: "verification_unavailable", reason}` — no verdict could be reached about the
+  purchase. Either our configuration is unavailable/broken (`Play verification is not
+  configured`, `Unknown product id`, malformed or invalid service account), or verification
+  threw (`reason: "Play verification unavailable"`: unusable private key, Google OAuth token
+  failure, Play 401/403/5xx after the single token retry, network error). Never modifies the
+  stored entitlement and never binds the token.
 - `403` `{error: "purchase_token_replay"}` — the token is bound to another account.
 
 ## Security notes
@@ -127,6 +133,15 @@ the raw nonce or `sha256Hex(nonce)`. Request bodies are capped at 512 KiB of UTF
   entitlement. It is carried forward when the account later buys Pro/Enterprise, and a Pro
   lapse or expiry demotes back to `AD_FREE` (not `FREE`): the lapse write stores
   `tier: AD_FREE, paymentStatus: ACTIVE` and `claimsFor` reports `effectiveTier: AD_FREE` with
-  `paymentStatus: CANCELLED` for an expired recurring record. An expired stored Pro does not
-  block a new `AD_FREE` purchase; only a Pro that is still in force (ACTIVE/GRACE_PERIOD with
-  no expiry or a future one) protects itself from an `AD_FREE` overwrite.
+  `paymentStatus: CANCELLED` for an expired recurring record. Ownership is
+  `hasAdFree === true` **or** a legacy record written as `tier: AD_FREE` before the marker
+  existed (`ownsAdFree()` in `src/types.ts`), so old records keep the lifetime perk and get the
+  marker on the next write. An expired stored Pro does not block a new `AD_FREE` purchase; only
+  a Pro that is still in force (ACTIVE/GRACE_PERIOD with no expiry or a future one) protects
+  itself from an `AD_FREE` overwrite, and that purchase still records `hasAdFree` without
+  changing the active tier, status, seats or expiry. `POST /v1/admin/entitlement` keeps the
+  marker whenever it rewrites a record that owns it, so an admin tier change never drops the
+  lifetime perk.
+- Purchase grants and lapse downgrades write the **stored** seat count, not `seats` from the
+  caller's snapshot: a snapshot can be a full TTL (default 15 min) old and the registry is the
+  authority.

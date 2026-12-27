@@ -12,10 +12,10 @@ import com.safetylog.app.util.ServerAuthorization
 import kotlinx.coroutines.flow.flowOf
 
 /**
- * Banner-ad suppression for screens that only hold the local billing flow: the
- * server-signed snapshot's effective tier wins when the server is configured and a
- * snapshot is cached, otherwise the local ad-free flag (matches the dashboard and the
- * purchase verification path, which both prefer the snapshot).
+ * Banner-ad suppression for screens that only hold the local billing flow: an unexpired
+ * signed snapshot's effective tier can grant ad-free, a local paid grant is never hidden,
+ * and an expired/missing snapshot falls back to the local ad-free flag — all decided by
+ * [AuthorizationPolicy.resolveEffectiveAdFree] (shared with the inspection screen).
  */
 @Composable
 internal fun rememberEffectiveAdFree(localAdFree: Boolean): Boolean {

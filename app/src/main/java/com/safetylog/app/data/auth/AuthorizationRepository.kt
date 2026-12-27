@@ -149,23 +149,44 @@ class AuthorizationRepository(
 
     companion object {
         private const val AUTO_REFRESH_INTERVAL_MS = 5 * 60 * 1000L
+        private const val AUTO_REFRESH_MAX_BACKOFF_MS = 30 * 60 * 1000L
 
         /**
          * Auto-refresh loop: every interval it refreshes while a snapshot is cached. It
          * never exits on a failed or 401 refresh — a rejected (expired) snapshot means the
          * session must be re-established, and the loop has to pick up the new snapshot once
          * the user signs in again instead of leaving the app stale for the process lifetime.
+         * Consecutive failures back off exponentially (doubling up to [maxBackoffMs]) so an
+         * unreachable server is not hit every interval; a success or a cleared snapshot
+         * resets the backoff.
          */
         internal suspend fun runAutoRefreshLoop(
             intervalMs: Long,
             hasSnapshot: () -> Boolean,
-            refresh: suspend () -> ApiResult<AuthorizationSnapshot>
+            refresh: suspend () -> ApiResult<AuthorizationSnapshot>,
+            maxBackoffMs: Long = AUTO_REFRESH_MAX_BACKOFF_MS
         ) {
+            var consecutiveFailures = 0
             while (currentCoroutineContext().isActive) {
-                delay(intervalMs)
-                if (!hasSnapshot()) continue
-                refresh()
+                delay(refreshDelayMs(intervalMs, consecutiveFailures, maxBackoffMs))
+                if (!hasSnapshot()) {
+                    consecutiveFailures = 0
+                    continue
+                }
+                val result = refresh()
+                consecutiveFailures = if (result is ApiResult.Success) 0 else consecutiveFailures + 1
             }
+        }
+
+        /** Interval for the next refresh: plain interval, doubling per consecutive failure, capped. */
+        internal fun refreshDelayMs(intervalMs: Long, consecutiveFailures: Int, maxBackoffMs: Long): Long {
+            var delayMs = intervalMs.coerceAtMost(maxBackoffMs)
+            var remaining = consecutiveFailures.coerceAtLeast(0)
+            while (remaining > 0 && delayMs < maxBackoffMs) {
+                delayMs = (delayMs * 2).coerceAtMost(maxBackoffMs)
+                remaining--
+            }
+            return delayMs
         }
     }
 

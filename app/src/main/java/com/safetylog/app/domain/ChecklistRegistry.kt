@@ -41,6 +41,15 @@ object ChecklistRegistry {
     private val PORTABLE_SIZE_PATTERN = Regex("(^|\\s)\\d+(\\.\\d+)?\\s*(lb|lbs|kg|gal|oz|liter|litre|lt|l)(\\s|$)")
 
     /**
+     * Equipment that shares an extinguisher agent's wording but is a fixed/non-portable
+     * device the NFPA 10 portable-extinguisher checklist does not apply to. Ignored when
+     * the name explicitly says "extinguisher".
+     */
+    private val NON_PORTABLE_EQUIPMENT_TOKENS = listOf(
+        "detector", "monitor", "sensor", "alarm", "incubator", "cabinet", "suppression"
+    )
+
+    /**
      * Maps free-text equipment types to a protocol using whole tokens, not raw
      * substrings. Substring matching misclassified common names such as "Water Heater"
      * (→ extinguisher), "CO2 Incubator" (→ extinguisher), "LED Floodlight" (→ exit
@@ -64,7 +73,8 @@ object ChecklistRegistry {
         // (Chemical Storage Cabinet, CO2 Incubator, Water Heater).
         // Capacities are matched on the raw lowercase text so decimals ("2.5gal") survive.
         val hasPortableSize = PORTABLE_SIZE_PATTERN.containsMatchIn(equipmentType.lowercase())
-        val isExtinguisherAgent =
+        val isNonPortableEquipment = NON_PORTABLE_EQUIPMENT_TOKENS.any { hasPrefix(it) }
+        val isExtinguisherAgent = !isNonPortableEquipment && (
             ((has("dry") || has("wet")) && hasPrefix("chemical")) ||
                 (has("abc") && (has("dry") || hasPrefix("chemical") || hasPrefix("powder") || hasPortableSize)) ||
                 (has("class") && has("k") && (has("wet") || hasPrefix("chemical"))) ||
@@ -73,6 +83,7 @@ object ChecklistRegistry {
                 (has("carbon") && has("dioxide")) ||
                 (has("clean") && has("agent")) ||
                 (has("dry") && hasPrefix("powder"))
+            )
 
         return when {
             // Most specific first: no other protocol legitimately claims these terms.

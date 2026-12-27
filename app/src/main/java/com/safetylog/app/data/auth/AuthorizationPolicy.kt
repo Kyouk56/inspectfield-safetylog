@@ -76,14 +76,18 @@ object AuthorizationPolicy {
     ): UserRole = if (serverConfigured && snapshot != null) snapshot.role else localRole ?: UserRole.USER
 
     /**
-     * Ad-free banner gating for read-only screens: the signed snapshot's effective tier
-     * wins whenever the server is configured and a snapshot is cached (a server-provisioned
-     * paid tier must hide ads even before any local Play purchase is recorded, and a
-     * lapsed server tier must show them); otherwise the local billing flag applies.
+     * Ad-free banner gating: an unexpired signed snapshot can GRANT ad-free (a
+     * server-provisioned paid tier hides ads before any local Play purchase is recorded),
+     * but it never hides a local paid grant, and a stale/expired snapshot is ignored —
+     * the local billing flag is the fallback whenever no unexpired snapshot is available.
      */
     fun resolveEffectiveAdFree(
         serverConfigured: Boolean,
         snapshot: AuthorizationSnapshot?,
         localAdFree: Boolean
-    ): Boolean = if (serverConfigured && snapshot != null) snapshot.effectiveTier.isAdFree else localAdFree
+    ): Boolean {
+        val snapshotAdFree =
+            unexpiredAuthoritativeSnapshot(serverConfigured, snapshot)?.effectiveTier?.isAdFree ?: false
+        return snapshotAdFree || localAdFree
+    }
 }

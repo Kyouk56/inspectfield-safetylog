@@ -28,6 +28,14 @@ export interface EntitlementClaim {
   hasAdFree?: boolean;
 }
 
+/**
+ * True when the account owns the lifetime AD_FREE product: the explicit marker, or a legacy record
+ * written as `tier: "AD_FREE"` before the marker existed.
+ */
+export function ownsAdFree(entitlement: EntitlementClaim): boolean {
+  return entitlement.hasAdFree === true || entitlement.tier === "AD_FREE";
+}
+
 /** Input caps enforced on the team roster endpoint and registry. */
 export const MAX_TEAM_MEMBERS = 500;
 export const MAX_TEAM_MEMBER_ID_LENGTH = 128;

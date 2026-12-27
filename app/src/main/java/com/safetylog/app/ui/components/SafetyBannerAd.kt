@@ -63,11 +63,16 @@ fun SafetyBannerAd(
     var adMobFailed by remember { mutableStateOf(false) }
     // The ads SDK is initialized lazily here (once) rather than at app start, so a paid
     // tier never initializes it and a lapsed subscription still gets a working banner.
+    // The callback fires only once the SDK is ready; if this banner leaves first, its
+    // queued callback is withdrawn.
     var adsInitialized by remember { mutableStateOf(false) }
-    LaunchedEffect(isAdFree, adUnitId) {
-        if (!isAdFree) {
+    DisposableEffect(isAdFree, adUnitId) {
+        val withdrawPending = if (isAdFree) {
+            null
+        } else {
             AdMobInitializer.ensureInitialized(context) { adsInitialized = true }
         }
+        onDispose { withdrawPending?.invoke() }
     }
 
     Surface(

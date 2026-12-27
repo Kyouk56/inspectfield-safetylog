@@ -14,8 +14,9 @@ import {
   SUBSCRIPTION_TIERS,
   USER_ROLES,
   UserRole,
+  ownsAdFree,
 } from "./types";
-import { PurchaseVerdictCode, verifyPlayPurchase } from "./play";
+import { PurchaseVerdictCode, PurchaseVerification, verifyPlayPurchase } from "./play";
 
 export interface Env {
   AUTH_REGISTRY: KVNamespace;
@@ -36,11 +37,12 @@ export interface Env {
   AUTH_RATE_LIMIT_WINDOW_SECONDS?: string;
 }
 
-const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
 const CORS_METHODS = "GET, POST, PUT, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS = "Authorization, Content-Type";
-// Sized so a max roster (500 members at the field caps below) fits: ~350 KiB worst case.
-const MAX_BODY_BYTES = 512 * 1024;
+// Sized so a max roster (500 members at the field caps below) fits even when every field holds
+// 3-byte UTF-8 characters: ~979 KiB worst case, so 1 MiB leaves headroom.
+const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_FIELD_LENGTHS: Record<string, number> = {
   email: 320,
   password: 1024,
@@ -169,20 +171,51 @@ async function requireSnapshot(
   return payload;
 }
 
+/**
+ * Reads the body chunk by chunk and stops as soon as the cumulative UTF-8 byte count passes the
+ * cap, so an oversized body is never buffered whole (Content-Length can be absent or understated).
+ */
+async function readBodyText(request: Request): Promise<string> {
+  const stream = request.body;
+  if (!stream) return "";
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value as Uint8Array | undefined;
+      if (!chunk || chunk.byteLength === 0) continue;
+      total += chunk.byteLength;
+      if (total > MAX_BODY_BYTES) throw new BadRequestError("Request body too large");
+      chunks.push(chunk);
+    }
+  } catch (error) {
+    if (error instanceof BadRequestError) throw error;
+    throw new BadRequestError("Invalid JSON body");
+  } finally {
+    // Drop any unread remainder before releasing the lock.
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return utf8Decoder.decode(bytes);
+}
+
 async function readBody(request: Request): Promise<Record<string, unknown>> {
   const declared = request.headers.get("Content-Length");
   if (declared !== null) {
     const length = Number(declared);
     if (Number.isFinite(length) && length > MAX_BODY_BYTES) throw new BadRequestError("Request body too large");
   }
-  let raw: string;
-  try {
-    raw = await request.text();
-  } catch {
-    throw new BadRequestError("Invalid JSON body");
-  }
-  // Measure actual UTF-8 bytes: Content-Length can be absent, spoofed, or not count multibyte chars as UTF-16 units.
-  if (utf8Encoder.encode(raw).length > MAX_BODY_BYTES) throw new BadRequestError("Request body too large");
+  // Byte counting happens on the raw stream, not on the decoded string: one UTF-16 unit can be 3 UTF-8 bytes.
+  const raw = await readBodyText(request);
   let body: unknown;
   try {
     body = JSON.parse(raw);
@@ -336,7 +369,13 @@ async function setEntitlement(request: Request, env: Env): Promise<Response> {
   if (!SUBSCRIPTION_TIERS.includes(tier)) return json(env, request, { error: "invalid_tier" }, 400);
   if (!PAYMENT_STATUSES.includes(paymentStatus)) return json(env, request, { error: "invalid_payment_status" }, 400);
 
-  await registry.setEntitlement(email, { tier, paymentStatus, seats }, caller.email);
+  // Lifetime AD_FREE ownership is not an admin-settable field: an overwrite must not drop it.
+  const existing = await registry.entitlementFor(email);
+  await registry.setEntitlement(
+    email,
+    { tier, paymentStatus, seats, hasAdFree: ownsAdFree(existing) ? true : undefined },
+    caller.email
+  );
   return json(env, request, { ok: true, email, tier, paymentStatus });
 }
 
@@ -408,13 +447,17 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
   }
 
   // Android sets Play's obfuscatedAccountId to sha256Hex(lowercased email).
-  const result = await verifyPlayPurchase(
-    env.GOOGLE_SERVICE_ACCOUNT_JSON,
-    env.ANDROID_PACKAGE,
-    purchaseToken,
-    productId,
-    await sha256Hex(callerEmail)
-  );
+  const accountId = await sha256Hex(callerEmail);
+  let result: PurchaseVerification;
+  try {
+    result = await verifyPlayPurchase(env.GOOGLE_SERVICE_ACCOUNT_JSON, env.ANDROID_PACKAGE, purchaseToken, productId, accountId);
+  } catch (error) {
+    // Anything thrown here (unusable private key, Google OAuth token failure, Play 401/403/5xx
+    // after the token retry, network error) is us failing to reach a verdict, not a purchase
+    // verdict: report 503 and touch neither the binding nor the stored entitlement.
+    console.error("Play purchase verification failed", error);
+    return json(env, request, { error: "verification_unavailable", reason: "Play verification unavailable" }, 503);
+  }
 
   // KV is eventually consistent: another account may have bound this token while Play was queried.
   const bindingAfterVerify = await env.AUTH_REGISTRY.get(bindingKey);
@@ -439,9 +482,10 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
       const expiryLapsed = existing.expiresAtMs === undefined || existing.expiresAtMs <= Date.now();
       if (recurring && entitledStored && expiryLapsed) {
         // A lifetime AD_FREE purchase survives a Pro lapse; otherwise fall back to FREE.
-        const downgrade = existing.hasAdFree === true
-          ? { tier: "AD_FREE" as const, paymentStatus: "ACTIVE" as const, seats: caller.seats, hasAdFree: true }
-          : { tier: "FREE" as const, paymentStatus: "CANCELLED" as const, seats: caller.seats };
+        // Seats come from the stored record, not the (up to a TTL old) caller snapshot.
+        const downgrade = ownsAdFree(existing)
+          ? { tier: "AD_FREE" as const, paymentStatus: "ACTIVE" as const, seats: existing.seats, hasAdFree: true }
+          : { tier: "FREE" as const, paymentStatus: "CANCELLED" as const, seats: existing.seats };
         await registry.setEntitlement(callerEmail, downgrade, "play_store");
       }
     }
@@ -455,15 +499,20 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
     (existingEntitlement.expiresAtMs === undefined || existingEntitlement.expiresAtMs > Date.now());
   const blocksOverwrite = result.tier === "AD_FREE" && recurringInForce;
 
-  if (!blocksOverwrite) {
+  if (blocksOverwrite) {
+    // Lifetime AD_FREE bought while a recurring tier is in force only records the marker: the
+    // active Pro/Enterprise tier, status, seats and expiry stay as they are.
+    await registry.setEntitlement(callerEmail, { ...existingEntitlement, hasAdFree: true }, "play_store");
+  } else {
     // Lifetime AD_FREE survives a later Pro subscription, so carry it forward on every grant.
-    const hasAdFree = result.tier === "AD_FREE" || existingEntitlement.hasAdFree === true;
+    const hasAdFree = result.tier === "AD_FREE" || ownsAdFree(existingEntitlement);
     await registry.setEntitlement(
       callerEmail,
       {
         tier: result.tier,
         paymentStatus: result.paymentStatus ?? "ACTIVE",
-        seats: caller.seats,
+        // Seats are the registry's: the snapshot's seats can be stale for up to a full TTL.
+        seats: existingEntitlement.seats,
         expiresAtMs: result.expiresAtMs,
         hasAdFree: hasAdFree || undefined,
       },

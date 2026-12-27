@@ -469,7 +469,7 @@ internal fun SettingsActionDialogs(
                     text = if (isReleaseMode) {
                         SUBSCRIPTION_MANAGED_BY_PLAY_COPY
                     } else {
-                        "Are you sure you want to cancel your ${uiState.subscriptionTier.title}? Your account will immediately revert to the Free tier (5 inspections/month limit, banner ads active, cross-account sharing and company OAuth locked)."
+                        "Are you sure you want to cancel your ${uiState.subscriptionTier.title}? Your account will immediately revert to the Free tier (5 inspections/month limit, banner ads active, cross-account sharing and team rosters locked)."
                     },
                     style = MaterialTheme.typography.bodyMedium
                 )
@@ -549,7 +549,7 @@ internal fun SettingsActionDialogs(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Add an inspector by their corporate email. They will automatically inherit your company's SSO and checklist sync.",
+                        text = "Add an inspector by their corporate email. They will be added to your company team roster and checklist sync.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -800,7 +800,7 @@ internal fun SettingsActionDialogs(
             },
             text = {
                 Text(
-                    text = "Are you sure you want to remove ${member.displayTitle} (${member.email}) from your company team roster?\n\nThis will immediately free up 1 team seat and revoke their corporate SSO access.",
+                    text = "Are you sure you want to remove ${member.displayTitle} (${member.email}) from your company team roster?\n\nThis will immediately free up 1 team seat and revoke their team roster access.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     lineHeight = 18.sp

@@ -91,7 +91,7 @@ internal fun SubscriptionDelinquencyBanner(
             }
             Text(
                 text = if (paymentStatus == PaymentStatus.PAYMENT_FAILED)
-                    "Payment could not be delivered for your ${subscriptionTier.title}. Pro features (cross-account sharing and Company OAuth) are locked down to Free use (5 audits/month with banner ads)."
+                    "Payment could not be delivered for your ${subscriptionTier.title}. Pro features (cross-account sharing and team roster administration) are locked down to Free use (5 audits/month with banner ads)."
                 else
                     "Your recurring ${subscriptionTier.title} was cancelled. Features are running on Free use (5 inspections/month with banner ads).",
                 style = MaterialTheme.typography.bodySmall,

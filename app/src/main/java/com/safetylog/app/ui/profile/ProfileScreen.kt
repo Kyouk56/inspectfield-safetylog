@@ -348,7 +348,7 @@ fun ProfileScreen(
                         }
                     } else {
                         Text(
-                            text = "Connect your Google or corporate account to attach your verified identity to exported inspection reports.",
+                            text = "Connect your Google account to attach your verified identity to exported inspection reports.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -362,7 +362,7 @@ fun ProfileScreen(
                         ) {
                             Icon(Icons.Default.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Sign in with Google / Corporate SSO", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text("Sign in with Google", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                         }
                     }
                 }

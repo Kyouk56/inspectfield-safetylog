@@ -2,7 +2,9 @@ package com.safetylog.app.ui.components
 
 import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.SubscriptionTier
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -102,5 +104,51 @@ class PaywallPolicyTest {
         assertTrue(PaywallPolicy.isRecurring(SubscriptionTier.ENTERPRISE))
         assertFalse(PaywallPolicy.isRecurring(SubscriptionTier.FREE))
         assertFalse(PaywallPolicy.isRecurring(SubscriptionTier.AD_FREE))
+    }
+
+    @Test
+    fun enterpriseSeatStepperIsATestBuildOnlySimulation() {
+        assertTrue(PaywallPolicy.showsSeatStepper(testControlsEnabled = true))
+        assertFalse("release must not offer a seat stepper the app cannot bill", PaywallPolicy.showsSeatStepper(testControlsEnabled = false))
+
+        assertEquals("Total: 5 users × $0.50 = \$2.50/month", PaywallPolicy.enterpriseSeatTotalLabel(5, testControlsEnabled = true))
+        assertNull("release must not present a computed charge", PaywallPolicy.enterpriseSeatTotalLabel(5, testControlsEnabled = false))
+        assertTrue(PaywallPolicy.enterpriseSeatNote(false).contains("Google Play"))
+        assertEquals("", PaywallPolicy.enterpriseSeatNote(true))
+    }
+
+    @Test
+    fun confirmButtonLabelMatchesReleaseWording() {
+        assertEquals(
+            "Subscribe Enterprise • \$0.50/seat/mo",
+            PaywallPolicy.confirmButtonLabel(
+                selectedTier = SubscriptionTier.ENTERPRISE,
+                enterpriseSeats = 5,
+                corporateMemberRestricted = false,
+                testControlsEnabled = false
+            )
+        )
+        assertEquals(
+            "Activate Enterprise (5 users) • \$2.50/mo",
+            PaywallPolicy.confirmButtonLabel(
+                selectedTier = SubscriptionTier.ENTERPRISE,
+                enterpriseSeats = 5,
+                corporateMemberRestricted = false,
+                testControlsEnabled = true
+            )
+        )
+        assertEquals(
+            "Managed by Account Admin or Owner",
+            PaywallPolicy.confirmButtonLabel(
+                selectedTier = SubscriptionTier.ENTERPRISE,
+                enterpriseSeats = 5,
+                corporateMemberRestricted = true,
+                testControlsEnabled = false
+            )
+        )
+        assertEquals(
+            "Confirm Standard Free",
+            PaywallPolicy.confirmButtonLabel(SubscriptionTier.FREE, 5, corporateMemberRestricted = false, testControlsEnabled = false)
+        )
     }
 }

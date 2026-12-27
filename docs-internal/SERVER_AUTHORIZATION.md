@@ -133,17 +133,28 @@ Server-side hardening on these routes (all fail closed):
 - `/v1/purchases/verify` refusal contract: `402 {error: "purchase_not_entitled", code, reason}`
   for genuine purchase verdicts (`code`: `not_entitled`, `not_found` for Play 404/410,
   `product_mismatch`, `account_mismatch`); `403 purchase_token_replay` for a token bound to
-  another account; `503 {error: "verification_unavailable", reason}` when our own
-  configuration is missing/broken (unconfigured/malformed/invalid service account, unknown
-  product id) — a `503` never modifies the stored entitlement. Only `not_entitled`/`not_found`
+  another account; `503 {error: "verification_unavailable", reason}` when no verdict could be
+  reached — either our own configuration is missing/broken (unconfigured/malformed/invalid
+  service account, unknown product id) or verification threw (`reason: "Play verification
+  unavailable"`: unusable private key, Google OAuth token failure, Play 401/403/5xx after the
+  single token retry, network error). A `503` — of either kind — never modifies the stored
+  entitlement and never binds the token; it is never a `500`. Only `not_entitled`/`not_found`
   on a bound token with a lapsed stored expiry can downgrade.
 - Lifetime `AD_FREE` is stored as `hasAdFree` on the entitlement record (not a snapshot claim).
   It survives a later Pro/Enterprise purchase and a Pro lapse/expiry: the downgrade writes
   `AD_FREE/ACTIVE`, an expired recurring record with `hasAdFree` reports `tier` and
   `effectiveTier` `AD_FREE` with `paymentStatus: CANCELLED`, and an already-expired stored Pro
-  no longer blocks a new `AD_FREE` purchase.
-- Request bodies are capped at 512 KiB of UTF-8 bytes (fits a 500-member roster at the field
-  caps); numeric env vars that are blank or non-numeric fall back to their defaults.
+  no longer blocks a new `AD_FREE` purchase. Ownership is `hasAdFree === true` or a legacy
+  record written as `tier: AD_FREE` before the marker existed (`ownsAdFree()`, `src/types.ts`).
+  Verifying `AD_FREE` while a recurring tier is in force only records the marker (tier, status,
+  seats and expiry are left alone); `POST /v1/admin/entitlement` preserves the marker when it
+  rewrites a record that owns it. Purchase grants and lapse downgrades use the stored seat
+  count, not the caller snapshot's.
+- Request bodies are capped at 1 MiB of UTF-8 bytes (fits a 500-member roster at the field
+  caps, ~979 KiB worst case with 3-byte CJK characters in every field); the count is taken
+  while the body streams, so a missing or understated `Content-Length` cannot smuggle a larger
+  body, and a body past the cap gets `400 bad_request`. Numeric env vars that are blank or
+  non-numeric fall back to their defaults.
 
 ## Offline behavior
 

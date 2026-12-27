@@ -10,6 +10,7 @@ import {
   TeamMemberClaim,
   USER_ROLES,
   UserRole,
+  ownsAdFree,
 } from "./types";
 
 const MAX_ENTITLEMENT_EXPIRY_MS = Date.UTC(2100, 0, 1);
@@ -149,8 +150,8 @@ export class Registry {
     // Never claim paid access past a stored subscription expiry, even if a renewal was missed.
     const expired = isRecurringTier(entitlement.tier) && statusEntitled &&
       entitlement.expiresAtMs !== undefined && entitlement.expiresAtMs <= Date.now();
-    // A lapsed Pro subscriber who also bought lifetime AD_FREE falls back to AD_FREE, not FREE.
-    const lapsedAdFree = expired && entitlement.hasAdFree === true;
+    // A lapsed Pro subscriber who also owns lifetime AD_FREE falls back to AD_FREE, not FREE.
+    const lapsedAdFree = expired && ownsAdFree(entitlement);
     return {
       v: 1,
       sub: identity.subject,

@@ -2,9 +2,12 @@ package com.safetylog.app.ui.components
 
 import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.SubscriptionTier
+import java.util.Locale
 
 /** Pure paywall decisions, kept free of Compose/Android so they can be unit tested. */
 object PaywallPolicy {
+
+    const val ENTERPRISE_SEAT_PRICE_LABEL = "$0.50/seat/mo"
 
     /** Recurring tiers are billed by Google Play; AD_FREE is a one-time purchase. */
     fun isRecurring(tier: SubscriptionTier): Boolean =
@@ -25,4 +28,44 @@ object PaywallPolicy {
         selectedTier == SubscriptionTier.FREE &&
         isRecurring(currentTier) &&
         paymentStatus.isGoodStanding
+
+    /**
+     * The +/- seat stepper and its computed "N users × $0.50" total are a test-build
+     * simulation. In release Play Billing 7+ carries no per-flow quantity (seats come from
+     * the Play subscription / signed snapshot), so the sheet must not present a computed
+     * total as the charge or offer seat changes the app cannot bill.
+     */
+    fun showsSeatStepper(testControlsEnabled: Boolean): Boolean = testControlsEnabled
+
+    /** Release-mode replacement for the simulated seat total: a static, accurate note. */
+    fun enterpriseSeatNote(testControlsEnabled: Boolean): String =
+        if (testControlsEnabled) "" else "Seat quantity is managed through your Google Play subscription."
+
+    /** Test-build simulated monthly total; null outside test builds (see [showsSeatStepper]). */
+    fun enterpriseSeatTotalLabel(seats: Int, testControlsEnabled: Boolean): String? =
+        if (!testControlsEnabled) {
+            null
+        } else {
+            "Total: $seats users × $0.50 = \$${String.format(Locale.US, "%.2f", seats * 0.50f)}/month"
+        }
+
+    /** Confirm-button label for the currently selected plan. */
+    fun confirmButtonLabel(
+        selectedTier: SubscriptionTier,
+        enterpriseSeats: Int,
+        corporateMemberRestricted: Boolean,
+        testControlsEnabled: Boolean
+    ): String {
+        if (corporateMemberRestricted) return "Managed by Account Admin or Owner"
+        return when (selectedTier) {
+            SubscriptionTier.AD_FREE -> "Activate Ad-Free Pass • $2.99"
+            SubscriptionTier.INDIVIDUAL_PRO -> "Subscribe Individual Share • $0.99/mo"
+            SubscriptionTier.ENTERPRISE -> if (testControlsEnabled) {
+                "Activate Enterprise ($enterpriseSeats users) • \$${String.format(Locale.US, "%.2f", enterpriseSeats * 0.50f)}/mo"
+            } else {
+                "Subscribe Enterprise • $ENTERPRISE_SEAT_PRICE_LABEL"
+            }
+            SubscriptionTier.FREE -> "Confirm Standard Free"
+        }
+    }
 }

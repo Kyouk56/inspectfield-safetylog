@@ -213,7 +213,7 @@ internal fun SignInHeroCard(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Authenticate with your Google account (or corporate SSO) to link your inspection audit logs to your verified identity.",
+                    text = "Authenticate with your Google account to link your inspection audit logs to your verified identity.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -406,6 +406,40 @@ internal fun CorporateSsoSection(
     // Autofill at most once. A conditional LaunchedEffect re-entered composition every
     // time the user cleared the field, making the domain impossible to edit.
     var domainAutoFilled by remember { mutableStateOf(false) }
+    if (!TestControls.isEnabled) {
+        // Corporate SSO sign-in is not shipped in release builds: a neutral note only,
+        // never an upsell or a form that always fails.
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        ) {
+            Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.CorporateFare,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column {
+                    Text(
+                        text = "Corporate Single Sign-On",
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Corporate SSO sign-in is not available in this release. Sign in with Google or your inspector email.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+        return
+    }
     if (!uiState.canUseCompanyOAuth) {
         Card(
             modifier = Modifier.fillMaxWidth(),
@@ -476,40 +510,8 @@ internal fun CorporateSsoSection(
                 }
             }
         }
-    } else if (!TestControls.isEnabled) {
-        // Enterprise SSO sign-in is set up by the organization's identity administrator;
-        // the local SSO form/buttons below always fail outside opt-in test builds.
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-        ) {
-            Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    Icons.Default.CorporateFare,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Column {
-                    Text(
-                        text = "Corporate Single Sign-On",
-                        fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = "Enterprise single sign-on is managed by your organization's identity administrator. Contact your Account Admin to configure SAML/OIDC.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
     } else {
-        // Active Enterprise Plan: Full Access to Company SSO
+        // Opt-in test build with an active Enterprise plan: the local SSO form simulation.
         OutlinedButton(
             onClick = onToggleCorporateSsoInput,
             modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),

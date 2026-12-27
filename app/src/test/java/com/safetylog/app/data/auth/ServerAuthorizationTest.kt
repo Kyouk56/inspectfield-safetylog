@@ -132,7 +132,7 @@ class ServerAuthorizationTest {
     }
 
     @Test
-    fun adFreeGatingPrefersSignedSnapshotWhenServerConfigured() {
+    fun effectiveAdFreeTrustsOnlyUnexpiredSnapshotsAndNeverHidesLocalGrant() {
         val free = AuthorizationSnapshot.parseAndVerify(
             sign(JSONObject(claims()).put("tier", "FREE").put("effectiveTier", "FREE").toString()),
             publicKeyBase64
@@ -141,13 +141,30 @@ class ServerAuthorizationTest {
             sign(JSONObject(claims()).put("tier", "INDIVIDUAL_PRO").put("effectiveTier", "INDIVIDUAL_PRO").toString()),
             publicKeyBase64
         )!!
+        val expiredFree = AuthorizationSnapshot.parseAndVerify(
+            sign(JSONObject(claims(expOffset = -30)).put("tier", "FREE").put("effectiveTier", "FREE").toString()),
+            publicKeyBase64
+        )!!
+        val expiredPro = AuthorizationSnapshot.parseAndVerify(
+            sign(JSONObject(claims(expOffset = -30)).put("tier", "INDIVIDUAL_PRO").put("effectiveTier", "INDIVIDUAL_PRO").toString()),
+            publicKeyBase64
+        )!!
 
-        // Server configured + snapshot cached: the snapshot beats the local billing flag.
+        // Server configured + unexpired snapshot: the snapshot can grant ad-free ...
         assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, pro, localAdFree = false))
-        assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(true, free, localAdFree = true))
+        // ... a free snapshot grants nothing and never hides a local paid grant.
+        assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(true, free, localAdFree = false))
+        assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, free, localAdFree = true))
+        // Expired snapshots are not authoritative: the local billing flag decides.
+        assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(true, expiredFree, localAdFree = false))
+        assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, expiredFree, localAdFree = true))
+        assertFalse("an expired paid snapshot must not grant ad-free", AuthorizationPolicy.resolveEffectiveAdFree(true, expiredPro, localAdFree = false))
+        assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, expiredPro, localAdFree = true))
         // No snapshot or no server: local billing flag decides.
         assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, null, localAdFree = true))
+        assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(true, null, localAdFree = false))
         assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(false, free, localAdFree = true))
+        assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(false, free, localAdFree = false))
         assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(false, pro, localAdFree = false))
     }
 

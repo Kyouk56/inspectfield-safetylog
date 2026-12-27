@@ -255,7 +255,14 @@ class DashboardViewModel(
             subscriptionTier = tier,
             effectiveTier = effective,
             paymentStatus = payStatus,
-            isAdFree = effective.isAdFree,
+            // Banner gating uses the same rule as the other screens: an unexpired signed
+            // snapshot can grant ad-free, never hides a local paid grant, and an expired
+            // snapshot falls back to the local billing flag.
+            isAdFree = AuthorizationPolicy.resolveEffectiveAdFree(
+                serverConfigured = ServerAuthorization.isConfigured,
+                snapshot = signed,
+                localAdFree = entitlement.subscription.effective.isAdFree
+            ),
             canShareBetweenAccounts = effective.allowsSharing,
             canUseCompanyOAuth = effective.isEnterprise && payStatus.isGoodStanding,
             companyOAuthConfig = entitlement.team.companyConfig,

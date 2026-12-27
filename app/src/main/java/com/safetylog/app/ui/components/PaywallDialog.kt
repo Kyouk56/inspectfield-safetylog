@@ -98,7 +98,7 @@ fun PaywallBottomSheet(
             )
 
             Text(
-                text = "Self-service subscriptions. Unlock Company OAuth, multi-seat team sync, or personal sharing. All paid options remove banner ads.",
+                text = "Self-service subscriptions. Unlock multi-seat team rosters and sync, or personal sharing. All paid options remove banner ads.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -165,7 +165,7 @@ fun PaywallBottomSheet(
                             )
                         }
                         Text(
-                            text = "Payment could not be delivered. Company OAuth, Team Sync, and Pro features are locked to Free use.",
+                            text = "Payment could not be delivered. Team Sync, team rosters, and Pro features are locked to Free use.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -277,11 +277,10 @@ fun PaywallBottomSheet(
                     headline = "Enterprise Organization",
                     price = "$0.50",
                     frequency = "per person / month",
-                    bullet1 = "🏢 Company-Specific OAuth: Configure corporate SAML 2.0, Microsoft Entra, Okta, or Google Workspace",
-                    bullet2 = "Removes all banner ads + Enterprise Team Sync, REST endpoints & seat management",
+                    bullet1 = "🏢 Team roster & seat management: invite inspectors by email and assign roles across your organization",
+                    bullet2 = "Removes all banner ads + cross-account team sync, REST/webhook sync & PDF audit exports",
                     onClick = { selectedTier = SubscriptionTier.ENTERPRISE }
                 ) {
-                    // Interactive Seat Counter for Enterprise
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -289,52 +288,64 @@ fun PaywallBottomSheet(
                             .background(Slate950, RoundedCornerShape(10.dp))
                             .padding(10.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Organization Seats:",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Slate300,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f).padding(end = 8.dp)
-                            )
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(
-                                    onClick = { if (userRole.canManageBilling && enterpriseSeats > 1) enterpriseSeats-- },
-                                    enabled = userRole.canManageBilling,
-                                    modifier = Modifier.size(48.dp)
-                                ) {
-                                    Icon(Icons.Default.Remove, contentDescription = "Decrease", tint = if (userRole.canManageBilling) SafetyOrangeLight else Slate600)
-                                }
+                        if (PaywallPolicy.showsSeatStepper(TestControls.isEnabled)) {
+                            // Test-build simulation: interactive seat counter + computed total.
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Text(
-                                    text = "$enterpriseSeats persons",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                    text = "Organization Seats:",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Slate300,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp)
                                 )
-                                IconButton(
-                                    onClick = { if (userRole.canManageBilling) enterpriseSeats++ },
-                                    enabled = userRole.canManageBilling,
-                                    modifier = Modifier.size(48.dp)
-                                ) {
-                                    Icon(Icons.Default.Add, contentDescription = "Increase", tint = if (userRole.canManageBilling) SafetyOrangeLight else Slate600)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(
+                                        onClick = { if (userRole.canManageBilling && enterpriseSeats > 1) enterpriseSeats-- },
+                                        enabled = userRole.canManageBilling,
+                                        modifier = Modifier.size(48.dp)
+                                    ) {
+                                        Icon(Icons.Default.Remove, contentDescription = "Decrease", tint = if (userRole.canManageBilling) SafetyOrangeLight else Slate600)
+                                    }
+                                    Text(
+                                        text = "$enterpriseSeats persons",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 8.dp)
+                                    )
+                                    IconButton(
+                                        onClick = { if (userRole.canManageBilling) enterpriseSeats++ },
+                                        enabled = userRole.canManageBilling,
+                                        modifier = Modifier.size(48.dp)
+                                    ) {
+                                        Icon(Icons.Default.Add, contentDescription = "Increase", tint = if (userRole.canManageBilling) SafetyOrangeLight else Slate600)
+                                    }
                                 }
                             }
+                            PaywallPolicy.enterpriseSeatTotalLabel(enterpriseSeats, testControlsEnabled = true)?.let { totalLabel ->
+                                Text(
+                                    text = totalLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StatusPassedLight,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(top = 4.dp)
+                                )
+                            }
+                        } else {
+                            // Release: Play owns the seat quantity, so no stepper and no computed charge.
+                            Text(
+                                text = PaywallPolicy.enterpriseSeatNote(testControlsEnabled = false),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Slate300,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
                         }
-                        val totalMonthly = enterpriseSeats * 0.50f
-                        Text(
-                            text = "Total: $enterpriseSeats users × $0.50 = \$${String.format(java.util.Locale.US, "%.2f", totalMonthly)}/month",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = StatusPassedLight,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(top = 4.dp)
-                        )
                     }
                 }
             }
@@ -393,14 +404,12 @@ fun PaywallBottomSheet(
                     tint = if (isBillingAllowed) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                val btnText = if (isCorporateMemberRestricted) {
-                    "Managed by Account Admin or Owner"
-                } else when (selectedTier) {
-                    SubscriptionTier.AD_FREE -> "Activate Ad-Free Pass • $2.99"
-                    SubscriptionTier.INDIVIDUAL_PRO -> "Subscribe Individual Share • $0.99/mo"
-                    SubscriptionTier.ENTERPRISE -> "Activate Enterprise (${enterpriseSeats} users) • \$${String.format(java.util.Locale.US, "%.2f", enterpriseSeats * 0.50f)}/mo"
-                    SubscriptionTier.FREE -> "Confirm Standard Free"
-                }
+                val btnText = PaywallPolicy.confirmButtonLabel(
+                    selectedTier = selectedTier,
+                    enterpriseSeats = enterpriseSeats,
+                    corporateMemberRestricted = isCorporateMemberRestricted,
+                    testControlsEnabled = TestControls.isEnabled
+                )
                 Text(
                     text = btnText,
                     fontWeight = FontWeight.Bold,
@@ -526,7 +535,7 @@ fun PaywallBottomSheet(
                     if (isReleaseMode) {
                         SUBSCRIPTION_MANAGED_BY_PLAY_COPY
                     } else {
-                        "If you cancel your subscription, your account will immediately revert to Free tier. Company OAuth, Team Sync, and Pro features will be locked until payment is renewed."
+                        "If you cancel your subscription, your account will immediately revert to Free tier. Team Sync, team rosters, and Pro features will be locked until payment is renewed."
                     }
                 )
             },

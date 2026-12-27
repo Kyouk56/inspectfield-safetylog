@@ -100,7 +100,6 @@ class ChecklistRegistryTest {
             "2.5gal Water Mist",
             "ABC Dry Powder",
             "Carbon Dioxide Extinguisher",
-            "Clean Agent Suppression Unit",
             "6L CO2"
         )
         agentNames.forEach { type ->
@@ -110,6 +109,31 @@ class ChecklistRegistryTest {
                 ChecklistRegistry.getChecklistForType(type).categoryName
             )
         }
+    }
+
+    @Test
+    fun nonPortableEquipmentSharingExtinguisherWordingStaysGeneral() {
+        // Fixed detectors, monitors, incubators and suppression systems reuse extinguisher
+        // agent wording but are not portable extinguishers: NFPA 10 does not apply.
+        val general = "Commercial Safety Equipment"
+        listOf(
+            "Carbon Dioxide Detector",
+            "CO2 Monitor",
+            "CO2 Incubator 20lb",
+            "Clean Agent Suppression System",
+            "Clean Agent Suppression Unit",
+            "Dry Chemical Storage Cabinet"
+        ).forEach { type ->
+            assertEquals(
+                "'$type' is not a portable extinguisher and must stay on the general protocol",
+                general,
+                ChecklistRegistry.getChecklistForType(type).categoryName
+            )
+        }
+
+        // An explicit "extinguisher" still classifies, even alongside those words.
+        assertEquals("Fire Extinguisher", ChecklistRegistry.getChecklistForType("Dry Chemical Extinguisher Cabinet").categoryName)
+        assertEquals("Fire Extinguisher", ChecklistRegistry.getChecklistForType("CO2 Extinguisher").categoryName)
     }
 
     @Test

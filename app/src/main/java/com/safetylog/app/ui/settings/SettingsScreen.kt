@@ -341,7 +341,7 @@ fun SettingsScreen(
 
                         Text(
                             text = if (uiState.paymentStatus == PaymentStatus.PAYMENT_FAILED) {
-                                "Payment could not be delivered for your ${uiState.subscriptionTier.title}. All recurring privileges (Company OAuth, Cross-Account Team Sync, and Pro features) are immediately locked down to Free use (5 audits/month with banner ads)."
+                                "Payment could not be delivered for your ${uiState.subscriptionTier.title}. All recurring privileges (Cross-Account Team Sync, team rosters, and Pro features) are immediately locked down to Free use (5 audits/month with banner ads)."
                             } else {
                                 "Your recurring ${uiState.subscriptionTier.title} was cancelled. Functions have reverted to the Free tier (5 inspections/month with banner ads)."
                             },

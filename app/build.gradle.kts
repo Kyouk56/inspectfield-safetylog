@@ -44,9 +44,11 @@ android {
         buildConfigField("String", "ADMOB_BANNER_ID", "\"$admobBannerId\"")
 
         // Developer/test controls (sandbox auth, role & paid-tier simulation) are
-        // always on for debug builds. A release build can opt in for an internal
-        // test of the production code path with -PenableTestControls=true.
-        val enableTestControls = (project.findProperty("enableTestControls") as? String)?.toBoolean() ?: false
+        // opt-in for local debug testing via -PenableTestControls=true or
+        // SAFETYLOG_ENABLE_TEST_CONTROLS=true. Both the default debug build and every
+        // release build run the production behavior (controls off).
+        val enableTestControls = (project.findProperty("enableTestControls") as? String)?.toBoolean()
+            ?: (System.getenv("SAFETYLOG_ENABLE_TEST_CONTROLS")?.toBoolean() ?: false)
         buildConfigField("Boolean", "ENABLE_TEST_CONTROLS", enableTestControls.toString())
 
         // Server-authoritative authorization. Release builds must supply both values;
@@ -100,14 +102,14 @@ android {
                 "proguard-rules.pro"
             )
             signingConfig = signingConfigs.getByName("release")
+            // A release build can never enable test controls, even if the property is passed.
+            buildConfigField("Boolean", "ENABLE_TEST_CONTROLS", "false")
             ndk {
                 debugSymbolLevel = "FULL"
             }
         }
         debug {
             isMinifyEnabled = false
-            // Debug builds always have the test controls, regardless of the property.
-            buildConfigField("Boolean", "ENABLE_TEST_CONTROLS", "true")
         }
     }
 

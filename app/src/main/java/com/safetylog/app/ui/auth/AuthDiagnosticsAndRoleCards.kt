@@ -151,7 +151,7 @@ internal fun KeystoreDiagnosticsCard(
                             )
                         }
                         Text(
-                            text = "Master: ${diag.masterKeyAlias.take(24)}... • Direct: ${diag.directCipherAlias}",
+                            text = "Master: ${diag.masterKeyAlias.take(24)}... Ã¢â‚¬Â¢ Direct: ${diag.directCipherAlias}",
                             fontSize = 9.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontFamily = FontFamily.Monospace,
@@ -233,13 +233,19 @@ internal fun GoogleOAuthClientIdDialog(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.CloudSync, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Google Cloud OAuth Setup", fontWeight = FontWeight.Bold)
+                Text(
+                    if (TestControls.isEnabled) "Google Cloud OAuth Setup" else "Google Sign-In Configuration",
+                    fontWeight = FontWeight.Bold
+                )
             }
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "To enable official Google Sign-In with real Google accounts on your device, create an OAuth 2.0 Web Client ID in Google Cloud Console and paste it below.",
+                    text = if (TestControls.isEnabled)
+                        "To enable official Google Sign-In with real Google accounts on your device, create an OAuth 2.0 Web Client ID in Google Cloud Console and paste it below."
+                    else
+                        "Enter the Google OAuth Web Client ID provided by your administrator to enable Google Sign-In.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -254,78 +260,81 @@ internal fun GoogleOAuthClientIdDialog(
                     textStyle = MaterialTheme.typography.bodySmall
                 )
 
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                ) {
-                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("Google Cloud Registration Parameters:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                        Text("Package: com.safetylog.inspection.app", style = MaterialTheme.typography.bodySmall, fontSize = 11.sp)
+                // Developer OAuth registration details are only relevant to test builds.
+                if (TestControls.isEnabled) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Google Cloud Registration Parameters:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            Text("Package: com.safetylog.inspection.app", style = MaterialTheme.typography.bodySmall, fontSize = 11.sp)
 
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "Release SHA-1: 62:FC:B5...EE:21",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f).padding(end = 8.dp)
-                            )
-                            TextButton(
-                                onClick = {
-                                    coroutineScope.launch {
-                                        clipboard.setClipEntry(
-                                            ClipEntry(
-                                                ClipData.newPlainText(
-                                                    "Release SHA-1",
-                                                    "62:FC:B5:63:A9:32:68:10:95:77:C7:78:6D:01:8F:34:14:74:EE:21"
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "Release SHA-1: 62:FC:B5...EE:21",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                )
+                                TextButton(
+                                    onClick = {
+                                        coroutineScope.launch {
+                                            clipboard.setClipEntry(
+                                                ClipEntry(
+                                                    ClipData.newPlainText(
+                                                        "Release SHA-1",
+                                                        "62:FC:B5:63:A9:32:68:10:95:77:C7:78:6D:01:8F:34:14:74:EE:21"
+                                                    )
                                                 )
                                             )
-                                        )
-                                    }
-                                    Toast.makeText(context, "Copied Release SHA-1", Toast.LENGTH_SHORT).show()
-                                },
-                                contentPadding = PaddingValues(0.dp)
-                            ) {
-                                Text("Copy", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                        }
+                                        Toast.makeText(context, "Copied Release SHA-1", Toast.LENGTH_SHORT).show()
+                                    },
+                                    contentPadding = PaddingValues(0.dp)
+                                ) {
+                                    Text("Copy", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                }
                             }
-                        }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "Debug SHA-1: 0E:58:7D...51:34",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f).padding(end = 8.dp)
-                            )
-                            TextButton(
-                                onClick = {
-                                    coroutineScope.launch {
-                                        clipboard.setClipEntry(
-                                            ClipEntry(
-                                                ClipData.newPlainText(
-                                                    "Debug SHA-1",
-                                                    "0E:58:7D:5D:00:F0:17:83:73:A2:72:C4:25:1D:29:AC:DD:CD:51:34"
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "Debug SHA-1: 0E:58:7D...51:34",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                )
+                                TextButton(
+                                    onClick = {
+                                        coroutineScope.launch {
+                                            clipboard.setClipEntry(
+                                                ClipEntry(
+                                                    ClipData.newPlainText(
+                                                        "Debug SHA-1",
+                                                        "0E:58:7D:5D:00:F0:17:83:73:A2:72:C4:25:1D:29:AC:DD:CD:51:34"
+                                                    )
                                                 )
                                             )
-                                        )
-                                    }
-                                    Toast.makeText(context, "Copied Debug SHA-1", Toast.LENGTH_SHORT).show()
-                                },
-                                contentPadding = PaddingValues(0.dp)
-                            ) {
-                                Text("Copy", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                        }
+                                        Toast.makeText(context, "Copied Debug SHA-1", Toast.LENGTH_SHORT).show()
+                                    },
+                                    contentPadding = PaddingValues(0.dp)
+                                ) {
+                                    Text("Copy", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                }
                             }
+                            Text(
+                                text = "Important for Play Store / Testers: If installed via Play Store track, copy the SHA-1 from Google Play Console > App Integrity > Play App Signing and add it to Google Cloud Console.",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
-                        Text(
-                            text = "Important for Play Store / Testers: If installed via Play Store track, copy the SHA-1 from Google Play Console > App Integrity > Play App Signing and add it to Google Cloud Console.",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontSize = 10.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
                 }
 
@@ -375,11 +384,13 @@ internal fun GoogleOAuthClientIdDialog(
                     }
                 }
 
-                Text(
-                    text = "When in Sandbox mode or when offline, the app safely signs in using your active local Profile name and email.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                if (TestControls.isEnabled) {
+                    Text(
+                        text = "When in Sandbox mode or when offline, the app safely signs in using your active local Profile name and email.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         },
         confirmButton = {

@@ -278,8 +278,8 @@ class InspectionViewModel(
 
     fun upgradeToProAndSave() {
         // In release builds entitlements are granted by Play Billing callbacks, not
-        // by this synchronous path. Only DEBUG (simulation) grants + saves here.
-        if (com.safetylog.app.BuildConfig.DEBUG) {
+        // by this synchronous path. Only opt-in test builds grant + save here.
+        if (com.safetylog.app.util.TestControls.isEnabled) {
             billingRepository.setProStatus(true)
             _uiState.update { it.copy(showPaywall = false) }
             saveInspection()

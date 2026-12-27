@@ -50,6 +50,7 @@ import com.safetylog.app.ui.components.SafetyBannerAd
 import com.safetylog.app.ui.dashboard.DashboardViewModel
 import com.safetylog.app.ui.theme.*
 import com.safetylog.app.util.CrashLogVault
+import com.safetylog.app.util.TestControls
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -255,7 +256,7 @@ fun SettingsScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Display, Regulatory Vault & Developer Tools",
+                            text = "Display, Regulatory Vault & " + if (TestControls.isEnabled) "Developer Tools" else "Preferences",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -428,12 +429,14 @@ fun SettingsScreen(
                 dashboardViewModel = dashboardViewModel
             )
 
-            // 3. Admin & Developer Sandbox
-            SettingsDeveloperSandboxCard(
-                uiState = uiState,
-                themeMode = themeMode,
-                dashboardViewModel = dashboardViewModel
-            )
+            // 3. Admin & Developer Sandbox (opt-in test builds only)
+            if (TestControls.isEnabled) {
+                SettingsDeveloperSandboxCard(
+                    uiState = uiState,
+                    themeMode = themeMode,
+                    dashboardViewModel = dashboardViewModel
+                )
+            }
 
             // 3. Security, Hardware Keystore & Identity Protection
             SettingsIdentityVaultCard(

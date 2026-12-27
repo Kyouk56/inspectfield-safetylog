@@ -466,8 +466,8 @@ class AuthRepository(
         displayName: String = "Senior Safety Officer"
     ): AuthResult = withContext(Dispatchers.IO) {
         refreshAuthConfig()
-        if (!(com.safetylog.app.BuildConfig.DEBUG || isSandboxMode())) {
-            return@withContext AuthResult.Error("Microsoft sign-in is only available in debug or sandbox mode.")
+        if (!(TestControls.isEnabled || isSandboxMode())) {
+            return@withContext AuthResult.Error("Microsoft sign-in is not available in this build.")
         }
         _isLoading.value = true
         try {
@@ -496,8 +496,8 @@ class AuthRepository(
         officerName: String
     ): AuthResult = withContext(Dispatchers.IO) {
         refreshAuthConfig()
-        if (!(com.safetylog.app.BuildConfig.DEBUG || isSandboxMode())) {
-            return@withContext AuthResult.Error("Corporate SSO is only available in debug or sandbox mode.")
+        if (!(TestControls.isEnabled || isSandboxMode())) {
+            return@withContext AuthResult.Error("Corporate SSO sign-in is not available in this build.")
         }
         _isLoading.value = true
         try {

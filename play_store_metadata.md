@@ -62,14 +62,10 @@ Inspect up to 5 safety assets free every calendar month, or upgrade to SafetyLog
 
 ---
 
-## 4. Release Notes / What's New (v1.0.21 - Build 24)
+## 4. Release Notes / What's New (v1.0.22 - Build 25)
 
-*Character count: 486 / 500 max*
-
-```text
-• Reliability & Bug Fixes: Resolved inspection date handling, reminder scheduling and PDF signature edge cases across devices.
-• Security Hardening: Server-verified roles and entitlements, stronger purchase-token validation, and encrypted local storage updates.
-• Billing Accuracy: Subscription status, grace periods and cancellations now stay in sync with Google Play.
-• Privacy & Compliance: Clearer data-deletion and permission disclosures; release builds ship without test controls.
-```
-
+- Security and reliability hardening across billing, sign-in, sync and data storage
+- More accurate inspection checklists and per-asset review schedule handling
+- Clearer subscription, ad-free and privacy disclosures
+- Improved accessibility, startup reliability and offline behavior
+- Bug fixes and stability improvements

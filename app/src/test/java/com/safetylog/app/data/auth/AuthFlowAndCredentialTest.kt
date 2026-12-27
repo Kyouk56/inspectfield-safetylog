@@ -1,4 +1,4 @@
-﻿package com.safetylog.app.data.auth
+package com.safetylog.app.data.auth
 
 import com.safetylog.app.data.dao.EquipmentWithLatestInspection
 import com.safetylog.app.data.model.EquipmentItem
@@ -246,15 +246,15 @@ class AuthFlowAndCredentialTest {
 
     @Test
     fun testBuildConfigReleaseVersion() {
-        assertEquals("1.0.21", com.safetylog.app.BuildConfig.VERSION_NAME)
-        assertEquals(24, com.safetylog.app.BuildConfig.VERSION_CODE)
+        assertEquals("1.0.22", com.safetylog.app.BuildConfig.VERSION_NAME)
+        assertEquals(25, com.safetylog.app.BuildConfig.VERSION_CODE)
         assertEquals("com.safetylog.inspection.app", com.safetylog.app.BuildConfig.APPLICATION_ID)
     }
 
     @Test
     fun testCrashLogVaultVersionHeaderFormat() {
         val expectedHeaderLine = "App Version: ${com.safetylog.app.BuildConfig.VERSION_NAME} (Build ${com.safetylog.app.BuildConfig.VERSION_CODE})"
-        assertEquals("App Version: 1.0.21 (Build 24)", expectedHeaderLine)
+        assertEquals("App Version: 1.0.22 (Build 25)", expectedHeaderLine)
     }
 
     @Test

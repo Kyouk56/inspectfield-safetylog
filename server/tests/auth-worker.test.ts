@@ -308,7 +308,8 @@ test("claimsFor demotes an expired Pro with lifetime AD_FREE to AD_FREE instead 
     tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 2, expiresAtMs: Date.now() - 1000, hasAdFree: true,
   }, "owner");
   const expired = await registry.claimsFor(identity, 900);
-  assert.equal(expired.tier, "AD_FREE");
+  // The stored recurring tier is kept for display; the AD_FREE fallback is the effective tier.
+  assert.equal(expired.tier, "INDIVIDUAL_PRO");
   assert.equal(expired.effectiveTier, "AD_FREE");
   assert.equal(expired.paymentStatus, "CANCELLED");
   assert.equal("hasAdFree" in expired, false, "hasAdFree stays in the registry, not the snapshot");
@@ -321,6 +322,65 @@ test("claimsFor demotes an expired Pro with lifetime AD_FREE to AD_FREE instead 
   assert.equal(active.tier, "INDIVIDUAL_PRO");
   assert.equal(active.effectiveTier, "INDIVIDUAL_PRO");
   assert.equal(active.paymentStatus, "ACTIVE");
+});
+
+test("claimsFor keeps lifetime AD_FREE authoritative whatever the stored tier/status says", async () => {
+  const kv = fakeKv();
+  const registry = new Registry(kv, []);
+  const identityFor = (email: string) => ({ email, subject: `google-${email}`, name: null });
+
+  // The shape an admin rewrite writes: stored FREE/CANCELLED plus the lifetime marker.
+  await registry.setEntitlement("freecancelled@example.com", {
+    tier: "FREE", paymentStatus: "CANCELLED", seats: 1, hasAdFree: true,
+  }, "owner");
+  const adminShape = await registry.claimsFor(identityFor("freecancelled@example.com"), 900);
+  assert.equal(adminShape.tier, "AD_FREE");
+  assert.equal(adminShape.effectiveTier, "AD_FREE");
+  assert.equal(adminShape.paymentStatus, "CANCELLED");
+
+  // A legacy AD_FREE record whose stored status is CANCELLED still grants AD_FREE.
+  await registry.setEntitlement("legacy@example.com", { tier: "AD_FREE", paymentStatus: "CANCELLED", seats: 1 }, "owner");
+  const legacy = await registry.claimsFor(identityFor("legacy@example.com"), 900);
+  assert.equal(legacy.tier, "AD_FREE");
+  assert.equal(legacy.effectiveTier, "AD_FREE");
+  assert.equal(legacy.paymentStatus, "CANCELLED");
+
+  await registry.setEntitlement("failed@example.com", {
+    tier: "FREE", paymentStatus: "PAYMENT_FAILED", seats: 1, hasAdFree: true,
+  }, "owner");
+  const failed = await registry.claimsFor(identityFor("failed@example.com"), 900);
+  assert.equal(failed.effectiveTier, "AD_FREE");
+  assert.equal(failed.paymentStatus, "PAYMENT_FAILED");
+
+  // Without the lifetime product a cancelled FREE account is just FREE.
+  await registry.setEntitlement("plain@example.com", { tier: "FREE", paymentStatus: "CANCELLED", seats: 1 }, "owner");
+  const plain = await registry.claimsFor(identityFor("plain@example.com"), 900);
+  assert.equal(plain.tier, "FREE");
+  assert.equal(plain.effectiveTier, "FREE");
+  assert.equal(plain.paymentStatus, "CANCELLED");
+
+  // An expired recurring tier with the lifetime marker keeps its stored tier, effective AD_FREE.
+  await registry.setEntitlement("expiredpro@example.com", {
+    tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 2, expiresAtMs: Date.now() - 1000, hasAdFree: true,
+  }, "owner");
+  const expiredPro = await registry.claimsFor(identityFor("expiredpro@example.com"), 900);
+  assert.equal(expiredPro.tier, "ENTERPRISE");
+  assert.equal(expiredPro.effectiveTier, "AD_FREE");
+  assert.equal(expiredPro.paymentStatus, "CANCELLED");
+});
+
+test("registry rejects control characters and lone surrogates in team fields", async () => {
+  const kv = fakeKv();
+  const reg = new Registry(kv, []);
+  const base = { id: "m1", email: "m@example.com", name: "Member", role: "USER", isActive: true };
+  await assert.rejects(() => reg.setTeam([{ ...base, id: "m\u0000" }]), /invalid_team_member/);
+  await assert.rejects(() => reg.setTeam([{ ...base, name: "line\nbreak" }]), /invalid_team_member/);
+  await assert.rejects(() => reg.setTeam([{ ...base, email: "m\u007f@example.com" }]), /invalid_team_member/);
+  await assert.rejects(() => reg.setTeam([{ ...base, name: "lone \ud800 high" }]), /invalid_team_member/);
+  await assert.rejects(() => reg.setTeam([{ ...base, id: "lone \udc00 low" }]), /invalid_team_member/);
+  // A valid surrogate pair (emoji) is still accepted.
+  await reg.setTeam([{ ...base, name: "Member \u{1F9EF}" }]);
+  assert.equal((await reg.getTeam())[0]?.name, "Member \u{1F9EF}");
 });
 
 test("registry caps the team roster size and member field lengths", async () => {

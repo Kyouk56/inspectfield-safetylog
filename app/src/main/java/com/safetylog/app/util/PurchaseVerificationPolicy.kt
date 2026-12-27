@@ -18,8 +18,11 @@ enum class PurchaseVerificationAction {
  * Maps a purchase-verification result onto the local-grant decision.
  *
  * Only an authoritative verdict on this purchase revokes the grant. The server contract is:
- *  - 402 `purchase_not_entitled` (with a `code`) and the other explicit client refusals
- *    (400 already-claimed, 403, 409, 422) mean the purchase itself was refused.
+ *  - 402 `purchase_not_entitled` (with a `code`) and 403 `purchase_token_replay` are the
+ *    per-purchase refusals: this purchase is not entitled, or its token is bound to another
+ *    account. Both roll the local grant back.
+ *  - 400 is only `bad_request` (malformed or oversized request), never a verdict on the
+ *    purchase; 409/422 are never emitted by the worker.
  *  - 503 `verification_unavailable` means the server is misconfigured or Play is
  *    unreachable; it says nothing about the purchase.
  *  - 401: the cached snapshot expired/was rejected; it is not a verdict on the purchase
@@ -33,7 +36,7 @@ enum class PurchaseVerificationAction {
 object PurchaseVerificationPolicy {
 
     /** HTTP statuses that are an authoritative refusal of the purchase being verified. */
-    private val AUTHORITATIVE_REJECTION_CODES = setOf(400, 402, 403, 409, 422)
+    private val AUTHORITATIVE_REJECTION_CODES = setOf(402, 403)
 
     fun decide(result: ApiResult<*>): PurchaseVerificationAction = when (result) {
         is ApiResult.Success -> PurchaseVerificationAction.VERIFIED
@@ -45,7 +48,7 @@ object PurchaseVerificationPolicy {
         is ApiResult.NetworkError, is ApiResult.InvalidResponse -> PurchaseVerificationAction.KEEP_LOCAL_GRANT
     }
 
-    /** Allow-list, not "any 4xx": 503/401/429 and unlisted statuses never revert a payer's grant. */
+    /** Allow-list, not "any 4xx": 400/409/422, 503/401/429 and unlisted statuses never revert a payer's grant. */
     internal fun isAuthoritativeRejection(code: Int): Boolean =
         code in AUTHORITATIVE_REJECTION_CODES
 

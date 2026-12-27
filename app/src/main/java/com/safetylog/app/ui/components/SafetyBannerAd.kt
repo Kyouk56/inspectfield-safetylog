@@ -63,14 +63,23 @@ fun SafetyBannerAd(
     var adMobFailed by remember { mutableStateOf(false) }
     // The ads SDK is initialized lazily here (once) rather than at app start, so a paid
     // tier never initializes it and a lapsed subscription still gets a working banner.
-    // The callback fires only once the SDK is ready; if this banner leaves first, its
+    // onReady fires only once the SDK is usable; if initialization fails, onFailed marks
+    // the banner failed so no AdView is ever built and the built-in sponsor banner stays.
+    // A later banner instance retries initialization. If this banner leaves first, its
     // queued callback is withdrawn.
     var adsInitialized by remember { mutableStateOf(false) }
     DisposableEffect(isAdFree, adUnitId) {
         val withdrawPending = if (isAdFree) {
             null
         } else {
-            AdMobInitializer.ensureInitialized(context) { adsInitialized = true }
+            AdMobInitializer.ensureInitialized(
+                context,
+                onReady = { adsInitialized = true },
+                onFailed = {
+                    adsInitialized = false
+                    adMobFailed = true
+                }
+            )
         }
         onDispose { withdrawPending?.invoke() }
     }
@@ -99,8 +108,8 @@ fun SafetyBannerAd(
                 contentAlignment = Alignment.Center
             ) {
                 // 1. Live Google Mobile Ads AdView (always laid out at 50.dp height so AdMob never fails with 0x0 measurement)
-                // Built only once the SDK reports initialized; the built-in banner below
-                // covers the frames before that.
+                // Built only once the SDK reports initialized and never after a failed
+                // initialization; the built-in banner below covers every other case.
                 if (!adMobFailed && adsInitialized) {
                     AndroidView(
                         modifier = Modifier

@@ -132,7 +132,7 @@ class ServerAuthorizationTest {
     }
 
     @Test
-    fun effectiveAdFreeTrustsOnlyUnexpiredSnapshotsAndNeverHidesLocalGrant() {
+    fun effectiveAdFreeTrustsCachedSignedSnapshotAndNeverHidesLocalGrant() {
         val free = AuthorizationSnapshot.parseAndVerify(
             sign(JSONObject(claims()).put("tier", "FREE").put("effectiveTier", "FREE").toString()),
             publicKeyBase64
@@ -150,16 +150,19 @@ class ServerAuthorizationTest {
             publicKeyBase64
         )!!
 
-        // Server configured + unexpired snapshot: the snapshot can grant ad-free ...
+        // Server configured + signed snapshot: the snapshot can grant ad-free ...
         assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, pro, localAdFree = false))
         // ... a free snapshot grants nothing and never hides a local paid grant.
         assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(true, free, localAdFree = false))
         assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, free, localAdFree = true))
-        // Expired snapshots are not authoritative: the local billing flag decides.
+        // Expired snapshots still grant what the server issued (offline paid users keep it) ...
         assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(true, expiredFree, localAdFree = false))
         assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, expiredFree, localAdFree = true))
-        assertFalse("an expired paid snapshot must not grant ad-free", AuthorizationPolicy.resolveEffectiveAdFree(true, expiredPro, localAdFree = false))
+        assertTrue("an expired paid snapshot still grants ad-free offline", AuthorizationPolicy.resolveEffectiveAdFree(true, expiredPro, localAdFree = false))
+        // ... and never hide a local paid grant.
         assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, expiredPro, localAdFree = true))
+        assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, free, localAdFree = true))
+        assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, expiredFree, localAdFree = true))
         // No snapshot or no server: local billing flag decides.
         assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, null, localAdFree = true))
         assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(true, null, localAdFree = false))
@@ -182,7 +185,7 @@ class ServerAuthorizationTest {
     }
 
     @Test
-    fun authoritativeEntitlementHelpersPreferUnexpiredSignedSnapshot() {
+    fun entitlementHelpersUseCachedSignedSnapshotEvenWhenExpired() {
         val enterprise = { offset: Long ->
             JSONObject(claims(expOffset = offset))
                 .put("tier", "ENTERPRISE")
@@ -191,15 +194,34 @@ class ServerAuthorizationTest {
         }
         val active = AuthorizationSnapshot.parseAndVerify(sign(enterprise(900)), publicKeyBase64)!!
         val expired = AuthorizationSnapshot.parseAndVerify(sign(enterprise(-30)), publicKeyBase64)!!
+        val expiredFree = AuthorizationSnapshot.parseAndVerify(
+            sign(
+                JSONObject(claims(expOffset = -30))
+                    .put("tier", "FREE")
+                    .put("effectiveTier", "FREE")
+                    .toString()
+            ),
+            publicKeyBase64
+        )!!
 
-        // Server configured + unexpired snapshot: the snapshot wins over local flags.
+        // Server configured + signed snapshot: the snapshot wins over local flags.
         assertTrue(AuthorizationPolicy.isProEntitlement(true, active, localIsPro = false))
         assertTrue(AuthorizationPolicy.allowsSharingEntitlement(true, active, localAllowsSharing = false))
 
-        // Expired snapshot never enforces; local flags are the fallback.
-        assertFalse(AuthorizationPolicy.isProEntitlement(true, expired, localIsPro = false))
+        // Expired snapshot keeps enforcing what the server issued, so an offline paid
+        // user keeps Pro quota and sharing and Dashboard/Inspection agree.
+        assertTrue(AuthorizationPolicy.isProEntitlement(true, expired, localIsPro = false))
         assertTrue(AuthorizationPolicy.isProEntitlement(true, expired, localIsPro = true))
-        assertFalse(AuthorizationPolicy.allowsSharingEntitlement(true, expired, localAllowsSharing = false))
+        assertTrue(AuthorizationPolicy.allowsSharingEntitlement(true, expired, localAllowsSharing = false))
+        assertFalse(
+            "a cached free decision still wins over a stale local paid flag",
+            AuthorizationPolicy.isProEntitlement(true, expiredFree, localIsPro = true)
+        )
+
+        // No snapshot: local flags are the fallback.
+        assertTrue(AuthorizationPolicy.isProEntitlement(true, null, localIsPro = true))
+        assertFalse(AuthorizationPolicy.isProEntitlement(true, null, localIsPro = false))
+        assertTrue(AuthorizationPolicy.allowsSharingEntitlement(true, null, localAllowsSharing = true))
 
         // Server not configured: local flags only, even when a snapshot is cached.
         assertFalse(AuthorizationPolicy.isProEntitlement(false, active, localIsPro = false))

@@ -1,8 +1,16 @@
 package com.safetylog.app.data.auth
 
 /**
- * Pure policy for privileged actions. Kept free of Android/BuildConfig dependencies so
- * the fail-closed rule can be unit tested directly.
+ * Pure policy for privileged actions and entitlements. Kept free of Android/BuildConfig
+ * dependencies so the rules can be unit tested directly.
+ *
+ * Cached-signed-snapshot rule shared by every screen:
+ *  - a signed snapshot is the last decision the server issued for this account, so it
+ *    drives read-only role and entitlement display/enforcement even after it expires
+ *    (offline paid users keep their server-issued entitlement);
+ *  - it can grant ad-free / Pro, but it never hides a local paid grant;
+ *  - only privileged mutations additionally require an unexpired snapshot plus
+ *    connectivity ([privilegedActionAllowed]).
  */
 object AuthorizationPolicy {
 
@@ -28,29 +36,33 @@ object AuthorizationPolicy {
     }
 
     /**
-     * The signed snapshot that may drive an *enforced* entitlement decision: it must be
-     * configured, present and unexpired. Read-only UI may render from an expired cached
-     * snapshot, but quota/sharing enforcement never uses one.
+     * The signed snapshot that may drive an entitlement decision: present and issued by the
+     * configured server. Expiry is deliberately ignored — an expired snapshot is still the
+     * last decision the server signed, and dropping it offline would strip a paying
+     * subscriber's server-issued entitlement while the auto-refresh loop is catching up.
+     * Privileged mutations still require an unexpired snapshot and connectivity.
      */
-    fun unexpiredAuthoritativeSnapshot(
+    fun cachedAuthoritativeSnapshot(
         serverConfigured: Boolean,
         snapshot: AuthorizationSnapshot?
-    ): AuthorizationSnapshot? = snapshot?.takeIf { serverConfigured && !it.isExpired }
+    ): AuthorizationSnapshot? = snapshot?.takeIf { serverConfigured }
 
     /** Pro tiers only: AD_FREE is a lifetime ad-removal license, never Pro quota. */
     fun isProTier(tier: SubscriptionTier): Boolean =
         tier == SubscriptionTier.INDIVIDUAL_PRO || tier == SubscriptionTier.ENTERPRISE
 
     /**
-     * Authoritative Pro entitlement for quota enforcement. Falls back to the locally
-     * derived flag only when no unexpired signed snapshot is available.
+     * Authoritative Pro entitlement for quota enforcement. The cached signed snapshot
+     * decides whenever the server is configured (expired snapshots included, matching the
+     * dashboard's display so Dashboard and Inspection agree); the locally derived flag is
+     * only a fallback when no snapshot is available.
      */
     fun isProEntitlement(
         serverConfigured: Boolean,
         snapshot: AuthorizationSnapshot?,
         localIsPro: Boolean
     ): Boolean {
-        val authoritative = unexpiredAuthoritativeSnapshot(serverConfigured, snapshot)
+        val authoritative = cachedAuthoritativeSnapshot(serverConfigured, snapshot)
         return if (authoritative != null) isProTier(authoritative.effectiveTier) else localIsPro
     }
 
@@ -60,7 +72,7 @@ object AuthorizationPolicy {
         snapshot: AuthorizationSnapshot?,
         localAllowsSharing: Boolean
     ): Boolean {
-        val authoritative = unexpiredAuthoritativeSnapshot(serverConfigured, snapshot)
+        val authoritative = cachedAuthoritativeSnapshot(serverConfigured, snapshot)
         return if (authoritative != null) authoritative.effectiveTier.allowsSharing else localAllowsSharing
     }
 
@@ -76,10 +88,11 @@ object AuthorizationPolicy {
     ): UserRole = if (serverConfigured && snapshot != null) snapshot.role else localRole ?: UserRole.USER
 
     /**
-     * Ad-free banner gating: an unexpired signed snapshot can GRANT ad-free (a
-     * server-provisioned paid tier hides ads before any local Play purchase is recorded),
-     * but it never hides a local paid grant, and a stale/expired snapshot is ignored —
-     * the local billing flag is the fallback whenever no unexpired snapshot is available.
+     * Ad-free banner gating: a signed snapshot for the configured server can GRANT ad-free
+     * (a server-provisioned paid tier hides ads before any local Play purchase is recorded),
+     * and it keeps granting it after the TTL expires while offline. It never hides a local
+     * paid grant, so the result is the OR of the snapshot's effective tier and the local
+     * billing flag. With no snapshot (or no server) the local flag decides alone.
      */
     fun resolveEffectiveAdFree(
         serverConfigured: Boolean,
@@ -87,7 +100,7 @@ object AuthorizationPolicy {
         localAdFree: Boolean
     ): Boolean {
         val snapshotAdFree =
-            unexpiredAuthoritativeSnapshot(serverConfigured, snapshot)?.effectiveTier?.isAdFree ?: false
+            cachedAuthoritativeSnapshot(serverConfigured, snapshot)?.effectiveTier?.isAdFree ?: false
         return snapshotAdFree || localAdFree
     }
 }

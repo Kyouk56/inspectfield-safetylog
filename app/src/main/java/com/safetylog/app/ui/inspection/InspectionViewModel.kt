@@ -105,9 +105,9 @@ class InspectionViewModel(
                 _uiState.update { it.copy(userRole = role) }
             }
         }
-        // Ad-free gating trusts an unexpired signed snapshot when the server is configured
-        // (so a server-provisioned tier hides ads without a local Play purchase) while
-        // never hiding a local paid grant.
+        // Ad-free gating trusts a cached signed snapshot when the server is configured
+        // (so a server-provisioned tier hides ads without a local Play purchase, including
+        // after the snapshot expires offline) while never hiding a local paid grant.
         viewModelScope.launch {
             combine(billingRepository.isAdFree, authorizationRepository.snapshot) { localAdFree, signed ->
                 AuthorizationPolicy.resolveEffectiveAdFree(
@@ -226,8 +226,9 @@ class InspectionViewModel(
         viewModelScope.launch {
             try {
                 _uiState.update { it.copy(isSaving = true) }
-                // The unexpired signed snapshot is authoritative when a server is configured;
-                // local billing state is only a fallback.
+                // The cached signed snapshot is authoritative when a server is configured
+                // (expired snapshots included, matching the dashboard); local billing state
+                // is only a fallback when no snapshot is cached.
                 val snapshot = authorizationRepository.snapshot.value
                 val isPro = AuthorizationPolicy.isProEntitlement(
                     serverConfigured = ServerAuthorization.isConfigured,

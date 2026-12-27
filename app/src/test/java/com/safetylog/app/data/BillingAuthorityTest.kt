@@ -5,6 +5,7 @@ import com.safetylog.app.data.auth.PlayBillingAndPolicyTest.FakePrefs
 import com.safetylog.app.data.auth.SubscriptionTier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -395,6 +396,131 @@ class BillingAuthorityTest {
         assertTrue(repo.pendingAcknowledgementTokens().isEmpty())
         assertTrue(repo.verificationRequestedTokensSnapshot().isEmpty())
         assertTrue(repo.rejectedPurchaseTokens().isEmpty())
+    }
+
+    @Test
+    fun rejectedPurchaseStaysRejectedAcrossRepositoryRestart() {
+        val prefs = FakePrefs()
+        val first = BillingRepository(prefs, debugMode = false, deferAcknowledgement = true)
+        first.onPurchaseVerified = { _, _ -> }
+        first.handleRecognizedPurchase(
+            listOf(BillingRepository.SKU_INDIVIDUAL_PRO),
+            "tok-persisted-reject",
+            isAcknowledged = false
+        )
+        first.recordVerificationRejection("tok-persisted-reject", BillingRepository.SKU_INDIVIDUAL_PRO)
+        assertEquals(SubscriptionTier.FREE.name, prefs.getString("safetylog_active_tier", null))
+
+        // Only the SHA-256 hash is persisted; the raw purchase token never is.
+        val persisted = prefs.getString("safetylog_rejected_purchase_tokens", null)
+        assertNotNull(persisted)
+        assertFalse("raw purchase token must not be persisted", persisted!!.contains("tok-persisted-reject"))
+        assertTrue(persisted.contains(BillingRepository.hashPurchaseToken("tok-persisted-reject")))
+
+        // A fresh process (new repository on the same prefs) is re-delivered the still
+        // unacknowledged purchase by Play.
+        val restarted = BillingRepository(prefs, debugMode = false, deferAcknowledgement = true)
+        val verified = mutableListOf<Pair<String, String>>()
+        restarted.onPurchaseVerified = { productId, token -> verified += productId to token }
+        assertTrue(restarted.isRejectedToken("tok-persisted-reject"))
+
+        restarted.handleRecognizedPurchase(
+            listOf(BillingRepository.SKU_INDIVIDUAL_PRO),
+            "tok-persisted-reject",
+            isAcknowledged = false
+        )
+
+        assertEquals("redelivery after restart must not re-grant", SubscriptionTier.FREE, restarted.currentTier.value)
+        assertFalse(restarted.isProUser.value)
+        assertTrue("redelivery after restart must not queue an acknowledgement", restarted.pendingAcknowledgementTokens().isEmpty())
+        assertTrue("redelivery after restart must not request verification", verified.isEmpty())
+        assertEquals(SubscriptionTier.FREE.name, prefs.getString("safetylog_active_tier", null))
+    }
+
+    @Test
+    fun persistedRejectionsArePrunedPerProductTypeWhenPlayStopsReportingThem() {
+        val prefs = FakePrefs()
+        val first = BillingRepository(prefs, debugMode = false, deferAcknowledgement = true)
+        first.onPurchaseVerified = { _, _ -> }
+        first.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-sub-rej", isAcknowledged = false)
+        first.handleRecognizedPurchase(listOf(BillingRepository.SKU_AD_FREE), "tok-inapp-rej", isAcknowledged = false)
+        first.recordVerificationRejection("tok-sub-rej", BillingRepository.SKU_INDIVIDUAL_PRO)
+        first.recordVerificationRejection("tok-inapp-rej", BillingRepository.SKU_AD_FREE)
+
+        val restarted = BillingRepository(prefs, debugMode = false, deferAcknowledgement = true)
+        assertTrue(restarted.isRejectedToken("tok-sub-rej"))
+        assertTrue(restarted.isRejectedToken("tok-inapp-rej"))
+
+        // The subscriptions query no longer reports the rejected subscription; the in-app
+        // record must survive a subscriptions-only prune.
+        restarted.pruneTrackingAfterQuery(restarted.productTypeForSku(BillingRepository.SKU_INDIVIDUAL_PRO), emptySet())
+        assertFalse(restarted.isRejectedToken("tok-sub-rej"))
+        assertTrue(restarted.isRejectedToken("tok-inapp-rej"))
+
+        // While Play still reports the in-app purchase its record is kept.
+        restarted.pruneTrackingAfterQuery(
+            restarted.productTypeForSku(BillingRepository.SKU_AD_FREE),
+            setOf("tok-inapp-rej")
+        )
+        assertTrue(restarted.isRejectedToken("tok-inapp-rej"))
+
+        restarted.pruneTrackingAfterQuery(restarted.productTypeForSku(BillingRepository.SKU_AD_FREE), emptySet())
+        assertFalse(restarted.isRejectedToken("tok-inapp-rej"))
+        assertNull("an empty rejection store removes the pref key", prefs.getString("safetylog_rejected_purchase_tokens", null))
+    }
+
+    @Test
+    fun stalePersistedRejectionsExpireAfterTheRetentionWindow() {
+        var now = 1_000_000_000_000L
+        val prefs = FakePrefs()
+        val repo = BillingRepository(prefs, debugMode = false, deferAcknowledgement = true, nowMs = { now })
+        repo.onPurchaseVerified = { _, _ -> }
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-old-reject", isAcknowledged = false)
+        repo.recordVerificationRejection("tok-old-reject", BillingRepository.SKU_INDIVIDUAL_PRO)
+        assertTrue(repo.isRejectedToken("tok-old-reject"))
+
+        // Past the 7-day retention window the hash is dropped on load: Play auto-refunds an
+        // unacknowledged purchase long before that, so the entry is stale.
+        now += 7L * 24 * 60 * 60 * 1000 + 1
+        val later = BillingRepository(prefs, debugMode = false, deferAcknowledgement = true, nowMs = { now })
+        assertFalse(later.isRejectedToken("tok-old-reject"))
+        assertNull(prefs.getString("safetylog_rejected_purchase_tokens", null))
+    }
+
+    @Test
+    fun constructorSuppliedHooksExistBeforeAnyPlayCallback() {
+        val verified = mutableListOf<Pair<String, String>>()
+        val hooked = BillingRepository(
+            FakePrefs(),
+            debugMode = false,
+            deferAcknowledgement = true,
+            onPurchaseVerified = { productId, token -> verified += productId to token },
+            obfuscatedAccountIdProvider = { "acct-123" }
+        )
+
+        // Both hooks are available straight from construction, so a purchase callback that
+        // arrives before any post-construction wiring still verifies.
+        assertEquals("acct-123", hooked.obfuscatedAccountIdProvider?.invoke())
+        hooked.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-hooked", isAcknowledged = false)
+        assertEquals(listOf(BillingRepository.SKU_INDIVIDUAL_PRO to "tok-hooked"), verified)
+        assertEquals(SubscriptionTier.INDIVIDUAL_PRO, hooked.currentTier.value)
+        assertEquals(setOf("tok-hooked"), hooked.pendingAcknowledgementTokens())
+    }
+
+    @Test
+    fun encryptedPrefsAreClassifiedForDeferredDecryption() {
+        val envelope = "dGVzdEl2MTIzNDU2:c2VjdXJlQ2lwaGVyVGV4dDEyMw=="
+        val plainJson = """[{"id":"m-1","email":"legacy@example.com","name":"Legacy Inspector","role":"MANAGER","addedEpochMs":1700000000000,"isActive":true}]"""
+
+        // With a vault, an encrypted envelope is deferred (no Keystore on the constructor
+        // thread); plaintext values load synchronously.
+        assertEquals(SensitivePrefRead.Encrypted(envelope), BillingRepository.classifySensitivePref(envelope, vaultAvailable = true))
+        assertEquals(SensitivePrefRead.Plain(plainJson), BillingRepository.classifySensitivePref(plainJson, vaultAvailable = true))
+        assertEquals(SensitivePrefRead.Plain(null), BillingRepository.classifySensitivePref(null, vaultAvailable = true))
+        assertEquals(SensitivePrefRead.Plain(null), BillingRepository.classifySensitivePref("   ", vaultAvailable = true))
+        // Without a vault an envelope cannot be opened: fail closed to empty.
+        assertEquals(SensitivePrefRead.Plain(null), BillingRepository.classifySensitivePref(envelope, vaultAvailable = false))
+        assertEquals(SensitivePrefRead.Plain("plain-secret"), BillingRepository.classifySensitivePref("plain-secret", vaultAvailable = false))
     }
 
     @Test

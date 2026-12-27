@@ -14,6 +14,8 @@ import {
   SUBSCRIPTION_TIERS,
   USER_ROLES,
   UserRole,
+  hasUnsafeTextChars,
+  isRecurringTier,
   ownsAdFree,
 } from "./types";
 import { PurchaseVerdictCode, PurchaseVerification, verifyPlayPurchase } from "./play";
@@ -35,6 +37,10 @@ export interface Env {
   AUTH_RATE_LIMIT_MAX?: string;
   /** Fixed rate-limit window in seconds (default 60, clamp 10..3600). */
   AUTH_RATE_LIMIT_WINDOW_SECONDS?: string;
+  /** Max /v1/purchases/verify calls per account (email hash) per window (default 20). */
+  PURCHASE_VERIFY_RATE_LIMIT_MAX?: string;
+  /** Fixed rate-limit window in seconds for purchase verification (default 60, clamp 10..3600). */
+  PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS?: string;
 }
 
 const utf8Decoder = new TextDecoder();
@@ -57,6 +63,8 @@ const MAX_FIELD_LENGTHS: Record<string, number> = {
 const DEFAULT_REFRESH_GRACE_SECONDS = 86400;
 const DEFAULT_AUTH_RATE_LIMIT_MAX = 20;
 const DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECONDS = 60;
+const DEFAULT_PURCHASE_VERIFY_RATE_LIMIT_MAX = 20;
+const DEFAULT_PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS = 60;
 // Play reasons that mean our own configuration is broken, not that the purchase lapsed.
 const NON_DOWNGRADING_REASONS = new Set([
   "Unknown product id",
@@ -125,17 +133,35 @@ export function authRateLimitConfig(env: Env): AuthRateLimitConfig {
   };
 }
 
+export function purchaseVerifyRateLimitConfig(env: Env): AuthRateLimitConfig {
+  return {
+    max: envInt(env.PURCHASE_VERIFY_RATE_LIMIT_MAX, DEFAULT_PURCHASE_VERIFY_RATE_LIMIT_MAX, 1, 10000),
+    windowSeconds: envInt(
+      env.PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS,
+      DEFAULT_PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS,
+      10,
+      3600
+    ),
+  };
+}
+
 /**
- * Best-effort fixed-window limiter for the unauthenticated auth routes.
- * Workers KV is eventually consistent and per-colo, so this only slows brute force;
- * a Cloudflare WAF rate-limit rule in front of the Worker is the real control.
+ * Best-effort fixed-window limiter. Workers KV is eventually consistent and per-colo, so for the
+ * unauthenticated auth routes this only slows brute force; a Cloudflare WAF rate-limit rule in
+ * front of the Worker is the real control. The purchase-verify scope keys on the caller's email
+ * hash so a signed-in account cannot hammer Play from rotating IPs.
  */
-async function enforceAuthRateLimit(env: Env, request: Request, route: string): Promise<Response | null> {
-  const { max, windowSeconds } = authRateLimitConfig(env);
-  const ip = (request.headers.get("CF-Connecting-IP") ?? "").trim() || "unknown";
+async function enforceRateLimit(
+  env: Env,
+  request: Request,
+  scope: string,
+  identity: string,
+  config: AuthRateLimitConfig
+): Promise<Response | null> {
+  const { max, windowSeconds } = config;
   const nowSeconds = Math.floor(Date.now() / 1000);
   const bucket = Math.floor(nowSeconds / windowSeconds);
-  const key = `auth_rate:${route}:${await sha256Hex(ip)}:${bucket}`;
+  const key = `${scope}:${await sha256Hex(identity)}:${bucket}`;
   const raw = await env.AUTH_REGISTRY.get(key);
   const current = Number(raw ?? "0");
   const count = Number.isFinite(current) && current > 0 ? Math.floor(current) : 0;
@@ -147,6 +173,11 @@ async function enforceAuthRateLimit(env: Env, request: Request, route: string): 
   }
   await env.AUTH_REGISTRY.put(key, String(count + 1), { expirationTtl: Math.max(60, windowSeconds) });
   return null;
+}
+
+function enforceAuthRateLimit(env: Env, request: Request, route: string): Promise<Response | null> {
+  const ip = (request.headers.get("CF-Connecting-IP") ?? "").trim() || "unknown";
+  return enforceRateLimit(env, request, `auth_rate:${route}`, ip, authRateLimitConfig(env));
 }
 
 function registryFor(env: Env): Registry {
@@ -371,9 +402,12 @@ async function setEntitlement(request: Request, env: Env): Promise<Response> {
 
   // Lifetime AD_FREE ownership is not an admin-settable field: an overwrite must not drop it.
   const existing = await registry.entitlementFor(email);
+  // Editing seats/status on the same recurring tier must not silently drop its Play expiry, or the
+  // subscription would look perpetual. A tier change clears the stale expiry instead.
+  const expiresAtMs = isRecurringTier(tier) && tier === existing.tier ? existing.expiresAtMs : undefined;
   await registry.setEntitlement(
     email,
-    { tier, paymentStatus, seats, hasAdFree: ownsAdFree(existing) ? true : undefined },
+    { tier, paymentStatus, seats, expiresAtMs, hasAdFree: ownsAdFree(existing) ? true : undefined },
     caller.email
   );
   return json(env, request, { ok: true, email, tier, paymentStatus });
@@ -398,13 +432,16 @@ async function setTeam(request: Request, env: Env): Promise<Response> {
   for (const member of members) {
     if (typeof member.email !== "string" || member.email.trim().length === 0) return json(env, request, { error: "invalid_members" }, 400);
     if (member.email.trim().length > MAX_TEAM_MEMBER_EMAIL_LENGTH) return json(env, request, { error: "invalid_members" }, 400);
+    // Control chars and lone surrogates would serialize as 6-byte \uXXXX escapes and blow the
+    // 1 MiB body cap past a full roster; reject them at the edge as well as in the registry.
+    if (hasUnsafeTextChars(member.email)) return json(env, request, { error: "invalid_members" }, 400);
     if (typeof member.role !== "string" || !USER_ROLES.includes(member.role as UserRole)) return json(env, request, { error: "invalid_members" }, 400);
     if (member.id !== undefined && member.id !== null &&
-        (typeof member.id !== "string" || member.id.length > MAX_TEAM_MEMBER_ID_LENGTH)) {
+        (typeof member.id !== "string" || member.id.length > MAX_TEAM_MEMBER_ID_LENGTH || hasUnsafeTextChars(member.id))) {
       return json(env, request, { error: "invalid_members" }, 400);
     }
     if (member.name !== undefined && member.name !== null &&
-        (typeof member.name !== "string" || member.name.length > MAX_TEAM_MEMBER_NAME_LENGTH)) {
+        (typeof member.name !== "string" || member.name.length > MAX_TEAM_MEMBER_NAME_LENGTH || hasUnsafeTextChars(member.name))) {
       return json(env, request, { error: "invalid_members" }, 400);
     }
   }
@@ -434,11 +471,20 @@ async function sha256Hex(value: string): Promise<string> {
 
 async function verifyPurchase(request: Request, env: Env): Promise<Response> {
   const caller = await requireSnapshot(request, env);
+  const callerEmail = caller.email.trim().toLowerCase();
+  // Cap Play verification per account before any Google call is made.
+  const limited = await enforceRateLimit(
+    env,
+    request,
+    "purchase_verify_rate",
+    callerEmail,
+    purchaseVerifyRateLimitConfig(env)
+  );
+  if (limited) return limited;
   const body = await readBody(request);
   const purchaseToken = stringField(body, "purchaseToken");
   const productId = stringField(body, "productId");
 
-  const callerEmail = caller.email.trim().toLowerCase();
   const tokenHash = await sha256Hex(purchaseToken);
   const bindingKey = `purchase_token:${tokenHash}`;
   const existingBinding = await env.AUTH_REGISTRY.get(bindingKey);

@@ -5,18 +5,19 @@ import com.safetylog.app.util.TestControls
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Owns the server-signed authorization decision. When the server is configured its
- * snapshot overrides every locally derived role / entitlement. Privileged mutations
- * require a fresh server round-trip (fail-closed offline); read-only UI may use the
- * cached signed snapshot.
+ * snapshot overrides every locally derived role / entitlement (a cached snapshot keeps
+ * deciding after its TTL expires, so an offline paid user keeps their server-issued tier).
+ * Privileged mutations require a fresh server round-trip (fail-closed offline).
  */
 class AuthorizationRepository(
     private val api: AuthorizationApi,
@@ -25,6 +26,13 @@ class AuthorizationRepository(
 ) {
     private val _snapshot = MutableStateFlow<AuthorizationSnapshot?>(null)
     val snapshot: StateFlow<AuthorizationSnapshot?> = _snapshot.asStateFlow()
+
+    /**
+     * Bumped every time a NEW signed snapshot is stored (sign-in, exchange, verification,
+     * team update). The auto-refresh loop watches it so a fresh snapshot ends any failure
+     * backoff the loop was serving for the previous session.
+     */
+    private val snapshotGeneration = MutableStateFlow(0L)
 
     private var refreshJob: Job? = null
 
@@ -37,7 +45,11 @@ class AuthorizationRepository(
             runAutoRefreshLoop(
                 intervalMs = AUTO_REFRESH_INTERVAL_MS,
                 hasSnapshot = { _snapshot.value != null },
-                refresh = { refresh() }
+                refresh = { refresh() },
+                snapshotGeneration = snapshotGeneration,
+                // The server kept rejecting the cached snapshot token: drop it (memory and
+                // secure storage) so a revoked/expired session stops granting anything.
+                onSessionRejected = { clear() }
             )
         }
     }
@@ -149,32 +161,89 @@ class AuthorizationRepository(
 
     companion object {
         private const val AUTO_REFRESH_INTERVAL_MS = 5 * 60 * 1000L
-        private const val AUTO_REFRESH_MAX_BACKOFF_MS = 30 * 60 * 1000L
+
+        /**
+         * Backoff ceiling: the default server snapshot TTL (15 minutes). A backed-off loop
+         * must still refresh within one snapshot lifetime once the server recovers.
+         */
+        internal const val AUTO_REFRESH_MAX_BACKOFF_MS = 15 * 60 * 1000L
+
+        /** Consecutive 401 responses before the cached snapshot is treated as revoked. */
+        internal const val MAX_CONSECUTIVE_UNAUTHORIZED = 3
 
         /**
          * Auto-refresh loop: every interval it refreshes while a snapshot is cached. It
          * never exits on a failed or 401 refresh — a rejected (expired) snapshot means the
          * session must be re-established, and the loop has to pick up the new snapshot once
          * the user signs in again instead of leaving the app stale for the process lifetime.
-         * Consecutive failures back off exponentially (doubling up to [maxBackoffMs]) so an
-         * unreachable server is not hit every interval; a success or a cleared snapshot
-         * resets the backoff.
+         *
+         * Backoff rules:
+         *  - server/transport failures (5xx, unreachable, malformed answer) double the wait
+         *    per consecutive failure up to [maxBackoffMs];
+         *  - 401/429 are session/rate answers, not outages: they retry at the base interval
+         *    and never escalate the backoff;
+         *  - after [maxConsecutiveUnauthorized] consecutive 401s the cached snapshot is no
+         *    longer trusted and [onSessionRejected] fires; the loop keeps polling at the base
+         *    interval so a later sign-in is picked up;
+         *  - a success, a cleared snapshot or a new snapshot generation resets the state, and
+         *    a newly stored snapshot wakes the loop out of its backoff immediately.
          */
         internal suspend fun runAutoRefreshLoop(
             intervalMs: Long,
             hasSnapshot: () -> Boolean,
             refresh: suspend () -> ApiResult<AuthorizationSnapshot>,
-            maxBackoffMs: Long = AUTO_REFRESH_MAX_BACKOFF_MS
+            maxBackoffMs: Long = AUTO_REFRESH_MAX_BACKOFF_MS,
+            snapshotGeneration: StateFlow<Long> = MutableStateFlow(0L),
+            maxConsecutiveUnauthorized: Int = MAX_CONSECUTIVE_UNAUTHORIZED,
+            onSessionRejected: () -> Unit = {}
         ) {
             var consecutiveFailures = 0
+            var consecutiveUnauthorized = 0
             while (currentCoroutineContext().isActive) {
-                delay(refreshDelayMs(intervalMs, consecutiveFailures, maxBackoffMs))
+                val generationAtWait = snapshotGeneration.value
+                // Wait out the (possibly backed off) interval, or wake early when a new
+                // snapshot is stored so a fresh sign-in is not stuck behind old failures.
+                withTimeoutOrNull(refreshDelayMs(intervalMs, consecutiveFailures, maxBackoffMs)) {
+                    snapshotGeneration.first { it != generationAtWait }
+                }
+                if (snapshotGeneration.value != generationAtWait) {
+                    consecutiveFailures = 0
+                    consecutiveUnauthorized = 0
+                }
                 if (!hasSnapshot()) {
                     consecutiveFailures = 0
+                    consecutiveUnauthorized = 0
                     continue
                 }
-                val result = refresh()
-                consecutiveFailures = if (result is ApiResult.Success) 0 else consecutiveFailures + 1
+                when (val result = refresh()) {
+                    is ApiResult.Success -> {
+                        consecutiveFailures = 0
+                        consecutiveUnauthorized = 0
+                    }
+                    is ApiResult.HttpError -> when (result.code) {
+                        401 -> {
+                            consecutiveFailures = 0
+                            consecutiveUnauthorized++
+                            if (consecutiveUnauthorized >= maxConsecutiveUnauthorized) {
+                                consecutiveUnauthorized = 0
+                                onSessionRejected()
+                            }
+                        }
+                        429 -> {
+                            // Rate limited: answer comes on a later attempt, base interval.
+                            consecutiveFailures = 0
+                            consecutiveUnauthorized = 0
+                        }
+                        else -> {
+                            consecutiveUnauthorized = 0
+                            consecutiveFailures++
+                        }
+                    }
+                    is ApiResult.NetworkError, is ApiResult.InvalidResponse -> {
+                        consecutiveUnauthorized = 0
+                        consecutiveFailures++
+                    }
+                }
             }
         }
 
@@ -195,6 +264,8 @@ class AuthorizationRepository(
             ?: return ApiResult.InvalidResponse("Server returned an invalid signed snapshot")
         secureStorage.setAuthorizationSnapshot(token)
         _snapshot.value = parsed
+        // A newly issued snapshot resets the auto-refresh backoff and wakes a backed-off loop.
+        snapshotGeneration.value = snapshotGeneration.value + 1
         return ApiResult.Success(parsed)
     }
 }

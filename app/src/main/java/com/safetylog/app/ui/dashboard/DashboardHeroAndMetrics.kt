@@ -40,6 +40,7 @@ import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.SubscriptionTier
 import com.safetylog.app.ui.components.ComplianceLabels
 import com.safetylog.app.ui.theme.*
+import com.safetylog.app.util.TestControls
 
 @Composable
 internal fun SubscriptionDelinquencyBanner(
@@ -114,11 +115,21 @@ internal fun SubscriptionDelinquencyBanner(
                 Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = if (paymentStatus == PaymentStatus.PAYMENT_FAILED) "Pay Outstanding Balance" else "Reactivate Subscription",
+                    // Release cannot charge a card in-app: the action re-queries Google Play,
+                    // so the label says so. Test builds keep the simulation label.
+                    text = if (paymentStatus == PaymentStatus.PAYMENT_FAILED) {
+                        if (TestControls.isEnabled) {
+                            "Pay Outstanding Balance"
+                        } else {
+                            "Check Google Play for Active Subscription"
+                        }
+                    } else {
+                        "Reactivate Subscription"
+                    },
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color.White,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }

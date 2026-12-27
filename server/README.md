@@ -62,6 +62,8 @@ Worker `[vars]` (see `wrangler.example.toml`):
 | `REFRESH_GRACE_SECONDS` | `86400` (24h) | How long an expired snapshot may still be refreshed (clamped 60..604800) |
 | `AUTH_RATE_LIMIT_MAX` | `20` | Best-effort per-IP request cap on `/v1/auth/email` and `/v1/auth/exchange` |
 | `AUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds (clamped 10..3600) |
+| `PURCHASE_VERIFY_RATE_LIMIT_MAX` | `20` | Best-effort per-account request cap on `/v1/purchases/verify` (keyed by email hash, checked before Play is called) |
+| `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds for purchase verification (clamped 10..3600) |
 | `ALLOWED_ORIGINS` | unset (`*`) | Optional comma-separated CORS origin allowlist; unset keeps the wildcard used by the mobile client |
 
 Numeric variables that are unset, blank, whitespace-only or non-numeric fall back to their
@@ -86,13 +88,20 @@ defaults instead of parsing as `0`; set values are then clamped to the listed ra
 All authenticated responses are `Cache-Control: no-store`. `POST /v1/auth/email` and
 `POST /v1/auth/exchange` are rate limited per client IP (best effort in KV, `429` +
 `Retry-After`; tuned by `AUTH_RATE_LIMIT_MAX` / `AUTH_RATE_LIMIT_WINDOW_SECONDS`; put a
-Cloudflare WAF rate-limit rule in front as the primary control). `POST /v1/auth/exchange`
+Cloudflare WAF rate-limit rule in front as the primary control). `POST /v1/purchases/verify`
+is rate limited per account — keyed by the SHA-256 of the caller's snapshot email — before any
+Play call is made (`429` `{error: "rate_limited"}` + `Retry-After`; tuned by
+`PURCHASE_VERIFY_RATE_LIMIT_MAX` default 20 / `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS`
+default 60, clamp 10..3600). `POST /v1/auth/exchange`
 rejects a missing or blank `nonce` with `400`, and accepts a token whose `nonce` claim equals
 the raw nonce or `sha256Hex(nonce)`. Request bodies are capped at 1 MiB of UTF-8 bytes
 (sized so a 500-member roster at the field caps fits even with 3-byte CJK characters in every
 field: ~979 KiB worst case); the byte count is taken while the body streams in, so a missing or
 understated `Content-Length` cannot smuggle a larger one, and a body past the cap gets
-`400 bad_request` (`Request body too large`).
+`400 bad_request` (`Request body too large`). Team member `id`/`name`/`email` values containing
+C0 control characters (`\u0000-\u001F`, `\u007F`) or lone UTF-16 surrogates are rejected
+(`400 invalid_members`), so JSON escaping (`\uXXXX`, 6 bytes per unit) can never expand a
+max-length roster past that cap.
 
 `POST /v1/purchases/verify` refusal contract:
 
@@ -108,6 +117,8 @@ understated `Content-Length` cannot smuggle a larger one, and a body past the ca
   failure, Play 401/403/5xx after the single token retry, network error). Never modifies the
   stored entitlement and never binds the token.
 - `403` `{error: "purchase_token_replay"}` — the token is bound to another account.
+- `429` `{error: "rate_limited"}` + `Retry-After` — the caller account exceeded
+  `PURCHASE_VERIFY_RATE_LIMIT_MAX` verifications in the current window; Play is not called.
 
 ## Security notes
 
@@ -127,21 +138,29 @@ understated `Content-Length` cannot smuggle a larger one, and a body past the ca
 - Recurring subscriptions store Play's `expiryTime` and `GRACE_PERIOD` state. Cancel-at-period-end
   (Play `SUBSCRIPTION_STATE_CANCELED` with a future `expiryTime`) stays entitled
   (`paymentStatus: ACTIVE`) until that expiry; once it passes (or a re-verification reports the
-  subscription is no longer active) the snapshot drops to `effectiveTier: FREE` with
-  `paymentStatus: CANCELLED`.
+  subscription is no longer active) the snapshot drops to `effectiveTier: FREE` (or `AD_FREE`
+  when the lifetime product is owned) with `paymentStatus: CANCELLED`.
 - Lifetime `AD_FREE` (`safetylog_adfree_299`) is remembered as `hasAdFree` on the stored
   entitlement. It is carried forward when the account later buys Pro/Enterprise, and a Pro
   lapse or expiry demotes back to `AD_FREE` (not `FREE`): the lapse write stores
-  `tier: AD_FREE, paymentStatus: ACTIVE` and `claimsFor` reports `effectiveTier: AD_FREE` with
-  `paymentStatus: CANCELLED` for an expired recurring record. Ownership is
+  `tier: AD_FREE, paymentStatus: ACTIVE`. Ownership is
   `hasAdFree === true` **or** a legacy record written as `tier: AD_FREE` before the marker
   existed (`ownsAdFree()` in `src/types.ts`), so old records keep the lifetime perk and get the
-  marker on the next write. An expired stored Pro does not block a new `AD_FREE` purchase; only
+  marker on the next write. `claimsFor` treats that ownership as authoritative regardless of
+  the stored status: a record that owns `AD_FREE` always reports `effectiveTier: AD_FREE`, and
+  `tier: AD_FREE` whenever the stored tier is `FREE` (so a `{tier: FREE, paymentStatus:
+  CANCELLED, hasAdFree: true}` admin write or a `{tier: AD_FREE, paymentStatus: CANCELLED}`
+  record still snaps to `AD_FREE`). An expired recurring record keeps its stored `tier`
+  (`INDIVIDUAL_PRO` / `ENTERPRISE`) with `effectiveTier: AD_FREE` and
+  `paymentStatus: CANCELLED` when it owns the lifetime product, `effectiveTier: FREE`
+  otherwise. An expired stored Pro does not block a new `AD_FREE` purchase; only
   a Pro that is still in force (ACTIVE/GRACE_PERIOD with no expiry or a future one) protects
   itself from an `AD_FREE` overwrite, and that purchase still records `hasAdFree` without
   changing the active tier, status, seats or expiry. `POST /v1/admin/entitlement` keeps the
   marker whenever it rewrites a record that owns it, so an admin tier change never drops the
-  lifetime perk.
+  lifetime perk. When it rewrites the **same** recurring tier it also carries the stored
+  `expiresAtMs` forward (so a seats/status edit cannot turn a timed Pro into a perpetual one);
+  changing tier clears the stale expiry.
 - Purchase grants and lapse downgrades write the **stored** seat count, not `seats` from the
   caller's snapshot: a snapshot can be a full TTL (default 15 min) old and the registry is the
   authority.

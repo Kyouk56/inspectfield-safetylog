@@ -19,14 +19,29 @@ class PurchaseVerificationPolicyTest {
 
     @Test
     fun explicitServerRejectionRevertsLocalGrant() {
-        // Authoritative client rejections: 400 already-claimed, 402, 403, 409 and other
-        // 4xx refusals such as 422.
-        for (code in listOf(400, 402, 403, 409, 422)) {
+        // The only authoritative purchase verdicts the worker emits: 402 purchase_not_entitled
+        // and 403 purchase_token_replay.
+        for (code in listOf(402, 403)) {
             assertEquals(
                 "HTTP $code must revert the local grant",
                 PurchaseVerificationAction.REVERT_LOCAL_GRANT,
                 PurchaseVerificationPolicy.decide(ApiResult.HttpError(code, "rejected"))
             )
+            assertTrue(PurchaseVerificationPolicy.isAuthoritativeRejection(code))
+        }
+    }
+
+    @Test
+    fun malformedRequestStatusesAreNotPurchaseVerdicts() {
+        // Worker contract: 400 is only bad_request (malformed/oversized body), and 409/422
+        // are never emitted at all. None of them says anything about the purchase.
+        for (code in listOf(400, 409, 422)) {
+            assertEquals(
+                "HTTP $code must keep the local grant",
+                PurchaseVerificationAction.KEEP_LOCAL_GRANT,
+                PurchaseVerificationPolicy.decide(ApiResult.HttpError(code, "bad_request"))
+            )
+            assertFalse(PurchaseVerificationPolicy.isAuthoritativeRejection(code))
         }
     }
 
@@ -79,9 +94,11 @@ class PurchaseVerificationPolicyTest {
         assertFalse(PurchaseVerificationPolicy.isAuthoritativeRejection(399))
         assertFalse(PurchaseVerificationPolicy.isAuthoritativeRejection(199))
         assertFalse(PurchaseVerificationPolicy.isAuthoritativeRejection(0))
-        assertTrue(PurchaseVerificationPolicy.isAuthoritativeRejection(400))
+        assertFalse("400 is only bad_request, not a purchase verdict", PurchaseVerificationPolicy.isAuthoritativeRejection(400))
         assertTrue(PurchaseVerificationPolicy.isAuthoritativeRejection(402))
-        assertTrue(PurchaseVerificationPolicy.isAuthoritativeRejection(422))
+        assertTrue(PurchaseVerificationPolicy.isAuthoritativeRejection(403))
+        assertFalse("409/422 are never emitted by the worker", PurchaseVerificationPolicy.isAuthoritativeRejection(409))
+        assertFalse(PurchaseVerificationPolicy.isAuthoritativeRejection(422))
         assertFalse(PurchaseVerificationPolicy.isAuthoritativeRejection(499))
         assertFalse(PurchaseVerificationPolicy.isAuthoritativeRejection(401))
         assertFalse(PurchaseVerificationPolicy.isAuthoritativeRejection(429))
@@ -107,8 +124,8 @@ class PurchaseVerificationPolicyTest {
 
     @Test
     fun reasonIsLogSafeAndCarriesNoSecrets() {
-        val reason = PurchaseVerificationPolicy.reason(ApiResult.HttpError(400, "purchase already claimed"))
-        assertTrue(reason.contains("400"))
+        val reason = PurchaseVerificationPolicy.reason(ApiResult.HttpError(402, "purchase_not_entitled"))
+        assertTrue(reason.contains("402"))
         assertFalse(reason.contains("signed.snapshot.value"))
         assertEquals("server unreachable: boom", PurchaseVerificationPolicy.reason(ApiResult.NetworkError(IOException("boom"))))
         assertEquals("No authorization snapshot", PurchaseVerificationPolicy.reason(ApiResult.InvalidResponse("No authorization snapshot")))

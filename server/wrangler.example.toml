@@ -24,6 +24,11 @@ SNAPSHOT_TTL_SECONDS = "900"
 # Default 20 requests per 60s; window clamped 10..3600s.
 # AUTH_RATE_LIMIT_MAX = "20"
 # AUTH_RATE_LIMIT_WINDOW_SECONDS = "60"
+# Best-effort per-account fixed-window limiter for /v1/purchases/verify, keyed by the SHA-256
+# of the caller's snapshot email and checked before Play is called.
+# Default 20 requests per 60s; window clamped 10..3600s.
+# PURCHASE_VERIFY_RATE_LIMIT_MAX = "20"
+# PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS = "60"
 # The limiter counts in Workers KV, which is eventually consistent and per-colo, so it
 # only slows brute force. Put a Cloudflare WAF rate-limiting rule in front of the Worker
 # (Security > WAF > Rate limiting rules) on /v1/auth/* as the primary control.

@@ -36,6 +36,24 @@ export function ownsAdFree(entitlement: EntitlementClaim): boolean {
   return entitlement.hasAdFree === true || entitlement.tier === "AD_FREE";
 }
 
+/** Recurring tiers carry a Play expiry; one-time products (FREE, AD_FREE) never expire. */
+export function isRecurringTier(tier: SubscriptionTier): boolean {
+  return tier === "INDIVIDUAL_PRO" || tier === "ENTERPRISE";
+}
+
+const CONTROL_OR_DEL = /[\u0000-\u001F\u007F]/;
+// A high surrogate not followed by a low one, or a low surrogate not preceded by a high one.
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/**
+ * True for C0 control characters (including NUL) and lone UTF-16 surrogates. Team fields reject
+ * these so JSON escaping can never expand a max-length roster past the 1 MiB body cap
+ * (each rejected unit would otherwise serialize as a 6-byte `\uXXXX` escape).
+ */
+export function hasUnsafeTextChars(value: string): boolean {
+  return CONTROL_OR_DEL.test(value) || LONE_SURROGATE.test(value);
+}
+
 /** Input caps enforced on the team roster endpoint and registry. */
 export const MAX_TEAM_MEMBERS = 500;
 export const MAX_TEAM_MEMBER_ID_LENGTH = 128;

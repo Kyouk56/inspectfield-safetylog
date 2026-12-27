@@ -18,7 +18,23 @@ class SafetyLogApp : Application() {
 
     val database by lazy { SafetyLogDatabase.getDatabase(this) }
     val entitlementManager by lazy { EntitlementManager(database.inspectionDao()) }
-    val billingRepository by lazy { BillingRepository(this, secureTokenStorage) }
+    val billingRepository by lazy {
+        BillingRepository(
+            context = this,
+            secureStorage = secureTokenStorage,
+            // Hooks are supplied at construction time so a Play purchase callback can never
+            // find them unset. Every recognised Play purchase is verified server-side before
+            // the authoritative snapshot reflects the paid entitlement.
+            onPurchaseVerified = { productId, purchaseToken ->
+                appScope.launch { verifyPlayPurchase(productId, purchaseToken) }
+            },
+            // Every Play checkout carries the signed-in account id (Play requires it to
+            // belong to the purchasing Google account); applied centrally in launchBillingFlow.
+            obfuscatedAccountIdProvider = {
+                authRepository.currentUser.value?.email?.let(BillingRepository::obfuscatedAccountId)
+            }
+        )
+    }
     val pdfGenerator by lazy { InspectionPdfGenerator(this) }
     val secureTokenStorage by lazy { com.safetylog.app.data.auth.SecureTokenStorage(this) }
     val authorizationRepository by lazy {
@@ -68,23 +84,11 @@ class SafetyLogApp : Application() {
         // Deferred off the main thread so StrongBox/Keystore generation never blocks app startup
         appScope.launch { secureTokenStorage.initVault() }
 
-        // BillingRepository's init opens the Play connection and starts queryPurchases
-        // straight away, so its hooks are wired synchronously here (no coroutine, no
-        // suspension point) — an early purchase callback must not find them unset.
-        // Every recognised Play purchase is verified server-side before the authoritative
-        // snapshot is updated with the paid entitlement.
-        val billing = billingRepository
-        billing.onPurchaseVerified = { productId, purchaseToken ->
-            appScope.launch { verifyPlayPurchase(productId, purchaseToken) }
-        }
-        // Every Play checkout carries the signed-in account id (Play requires it to
-        // belong to the purchasing Google account); applied centrally in launchBillingFlow.
-        billing.obfuscatedAccountIdProvider = {
-            authRepository.currentUser.value?.email?.let(BillingRepository::obfuscatedAccountId)
-        }
-        // Re-run the query so a purchase Play delivered before the hook was wired (it was
-        // kept pending, unverified, rather than dropped) is verified and acknowledged.
-        billing.queryPurchases()
+        // Build the billing repository off the main thread: construction opens the Play
+        // connection (its setup callback runs queryPurchases) and reads prefs, and any
+        // Keystore-encrypted value is decrypted on the repository's own background
+        // coroutine, so startup never blocks the main thread on Android Keystore.
+        appScope.launch { billingRepository }
 
         // Cached snapshot restore touches Keystore, so it runs off the main thread.
         appScope.launch {

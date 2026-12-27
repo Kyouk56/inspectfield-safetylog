@@ -172,6 +172,11 @@ fun PaywallBottomSheet(
                         if (userRole.canManageBilling) {
                             Button(
                                 onClick = {
+                                    // Release cannot take a payment in-app: the action re-queries Google
+                                    // Play for an active subscription, so the copy stays honest.
+                                    if (isReleaseMode) {
+                                        Toast.makeText(context, CHECKING_PLAY_SUBSCRIPTION_TOAST, Toast.LENGTH_SHORT).show()
+                                    }
                                     onReactivateSubscription()
                                     onUpgradeClicked()
                                 },
@@ -181,7 +186,17 @@ fun PaywallBottomSheet(
                             ) {
                                 Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Retry & Pay Outstanding Balance", fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = if (isReleaseMode) {
+                                        "Check Google Play for Active Subscription"
+                                    } else {
+                                        "Retry & Pay Outstanding Balance"
+                                    },
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }

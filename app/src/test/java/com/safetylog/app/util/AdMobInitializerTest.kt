@@ -71,23 +71,50 @@ class AdMobInitializerTest {
     }
 
     @Test
-    fun failedStartReleasesSlotAndStillReleasesQueuedCallers() {
-        val fired = mutableListOf<String>()
+    fun failedStartNotifiesQueuedCallersAsFailedAndReleasesTheSlot() {
+        val ready = mutableListOf<String>()
+        val failed = mutableListOf<String>()
         var attempts = 0
-        AdMobInitializer.enqueue({ fired += "queued" }) {
+        AdMobInitializer.enqueue({ ready += "queued" }, { failed += "queued" }) {
             attempts++
             throw IllegalStateException("ads SDK unavailable")
         }
 
         assertEquals(1, attempts)
-        assertEquals("queued callers still get control back", listOf("queued"), fired)
+        assertEquals("a failed init must never be reported as ready", emptyList<String>(), ready)
+        assertEquals("queued callers are told initialization failed", listOf("queued"), failed)
+
+        // The slot was released, so a later banner retries initialization and can succeed.
+        val retryReady = mutableListOf<String>()
+        val retryFailed = mutableListOf<String>()
+        AdMobInitializer.enqueue({ retryReady += "retry" }, { retryFailed += "retry" }) { startInit(it) }
+        assertEquals(1, completions.size)
+        assertTrue("retry is queued until the SDK completes", retryReady.isEmpty())
+        completions.single().invoke()
+        assertEquals(listOf("retry"), retryReady)
+        assertTrue(retryFailed.isEmpty())
+    }
+
+    @Test
+    fun allQueuedCallersAreToldAboutAFailedInitialization() {
+        val ready = mutableListOf<String>()
+        val failed = mutableListOf<String>()
+        var nestedStarts = 0
+        AdMobInitializer.enqueue({ ready += "first" }, { failed += "first" }) {
+            // A second banner arrives while the first initialization is still in flight.
+            AdMobInitializer.enqueue({ ready += "second" }, { failed += "second" }) {
+                nestedStarts++
+            }
+            throw IllegalStateException("ads SDK unavailable")
+        }
+
+        assertTrue("no caller may be told ready after a failed init", ready.isEmpty())
+        assertEquals(listOf("first", "second"), failed)
+        assertEquals("the queued caller must not start its own SDK init", 0, nestedStarts)
 
         // The slot was released, so a later banner retries initialization.
-        val retryFired = mutableListOf<String>()
-        AdMobInitializer.enqueue({ retryFired += "retry" }) { startInit(it) }
+        AdMobInitializer.enqueue({}, {}) { startInit(it) }
         assertEquals(1, completions.size)
-        completions.single().invoke()
-        assertEquals(listOf("retry"), retryFired)
     }
 
     @Test

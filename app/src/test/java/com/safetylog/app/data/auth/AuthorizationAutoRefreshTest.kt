@@ -1,6 +1,7 @@
 package com.safetylog.app.data.auth
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -11,12 +12,26 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class AuthorizationAutoRefreshTest {
 
+    private val accepted = AuthorizationSnapshot(
+        token = "tok",
+        email = "inspector@example.com",
+        role = UserRole.USER,
+        tier = SubscriptionTier.INDIVIDUAL_PRO,
+        effectiveTier = SubscriptionTier.INDIVIDUAL_PRO,
+        paymentStatus = PaymentStatus.ACTIVE,
+        seats = 1,
+        team = emptyList(),
+        expiresAtEpochSeconds = 0L
+    )
+
     @Test
-    fun autoRefreshKeepsPollingAfterExpiredSnapshot401() = runTest {
+    fun unauthorized401KeepsBaseIntervalDropsSnapshotAfterThreeAndLoopSurvives() = runTest {
         // An expired cached snapshot that refresh rejects with 401 must not end the loop:
-        // the loop has to keep polling so a later sign-in / renewed snapshot is picked up.
-        // Each consecutive failure doubles the wait, capped at maxBackoffMs.
+        // 401 retries at the base interval (never escalates the backoff), and after three
+        // consecutive 401s the cached snapshot is no longer trusted. The loop keeps polling
+        // so a later sign-in / renewed snapshot is picked up.
         var refreshCalls = 0
+        var rejected = 0
         val job = backgroundScope.launch {
             AuthorizationRepository.runAutoRefreshLoop(
                 intervalMs = 1_000L,
@@ -25,17 +40,90 @@ class AuthorizationAutoRefreshTest {
                     refreshCalls++
                     ApiResult.HttpError(401, "snapshot expired")
                 },
-                maxBackoffMs = 4_000L
+                maxBackoffMs = 8_000L,
+                onSessionRejected = { rejected++ }
             )
         }
 
-        advanceTimeBy(500L)
-        runCurrent()
-        assertEquals("first refresh waits one interval", 0, refreshCalls)
-
-        advanceTimeBy(500L)
+        advanceTimeBy(1_000L)
         runCurrent()
         assertEquals(1, refreshCalls)
+        assertEquals("one 401 must not drop the cached snapshot", 0, rejected)
+
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals("401 keeps the base interval, it never doubles the wait", 2, refreshCalls)
+        assertEquals(0, rejected)
+
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(3, refreshCalls)
+        assertEquals("the third consecutive 401 drops the cached snapshot", 1, rejected)
+
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals("loop must survive 401s and keep polling for a new sign-in", 4, refreshCalls)
+        job.cancel()
+    }
+
+    @Test
+    fun successResetsTheConsecutiveUnauthorizedStreak() = runTest {
+        val results: MutableList<ApiResult<AuthorizationSnapshot>> = mutableListOf(
+            ApiResult.HttpError(401, "snapshot expired"),
+            ApiResult.HttpError(401, "snapshot expired"),
+            ApiResult.Success(accepted),
+            ApiResult.HttpError(401, "snapshot expired"),
+            ApiResult.HttpError(401, "snapshot expired"),
+            ApiResult.HttpError(401, "snapshot expired")
+        )
+        var refreshCalls = 0
+        var rejected = 0
+        val job = backgroundScope.launch {
+            AuthorizationRepository.runAutoRefreshLoop(
+                intervalMs = 1_000L,
+                hasSnapshot = { true },
+                refresh = {
+                    refreshCalls++
+                    results.removeAt(0)
+                },
+                maxBackoffMs = 8_000L,
+                onSessionRejected = { rejected++ }
+            )
+        }
+
+        // Two 401s, then a success: the streak resets instead of matching the threshold.
+        repeat(5) {
+            advanceTimeBy(1_000L)
+            runCurrent()
+        }
+        assertEquals(5, refreshCalls)
+        assertEquals("a refresh success breaks the 401 streak", 0, rejected)
+
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(6, refreshCalls)
+        assertEquals("three consecutive 401s after the reset drop the snapshot", 1, rejected)
+        job.cancel()
+    }
+
+    @Test
+    fun serverOutageBacksOffExponentiallyAndCaps() = runTest {
+        var refreshCalls = 0
+        val job = backgroundScope.launch {
+            AuthorizationRepository.runAutoRefreshLoop(
+                intervalMs = 1_000L,
+                hasSnapshot = { true },
+                refresh = {
+                    refreshCalls++
+                    ApiResult.HttpError(503, "verification unavailable")
+                },
+                maxBackoffMs = 8_000L
+            )
+        }
+
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals("first refresh waits one interval", 1, refreshCalls)
 
         advanceTimeBy(2_000L)
         runCurrent()
@@ -45,29 +133,44 @@ class AuthorizationAutoRefreshTest {
         runCurrent()
         assertEquals("second failure doubles again (4s)", 3, refreshCalls)
 
-        advanceTimeBy(3_999L)
+        advanceTimeBy(4_000L)
         runCurrent()
         assertEquals("backoff is capped at maxBackoffMs, not doubled past it", 3, refreshCalls)
 
-        advanceTimeBy(1L)
+        advanceTimeBy(4_000L)
         runCurrent()
-        assertEquals("loop must survive 401s and keep refreshing", 4, refreshCalls)
+        assertEquals("capped wait is 8s", 4, refreshCalls)
+        job.cancel()
+    }
+
+    @Test
+    fun rateLimited429RetriesAtTheBaseIntervalWithoutDroppingTheSnapshot() = runTest {
+        var refreshCalls = 0
+        var rejected = 0
+        val job = backgroundScope.launch {
+            AuthorizationRepository.runAutoRefreshLoop(
+                intervalMs = 1_000L,
+                hasSnapshot = { true },
+                refresh = {
+                    refreshCalls++
+                    ApiResult.HttpError(429, "rate limited")
+                },
+                maxBackoffMs = 8_000L,
+                onSessionRejected = { rejected++ }
+            )
+        }
+
+        repeat(4) {
+            advanceTimeBy(1_000L)
+            runCurrent()
+        }
+        assertEquals("429 never escalates the backoff", 4, refreshCalls)
+        assertEquals("429 is not a session rejection", 0, rejected)
         job.cancel()
     }
 
     @Test
     fun successResetsBackoffToTheBaseInterval() = runTest {
-        val accepted = AuthorizationSnapshot(
-            token = "tok",
-            email = "inspector@example.com",
-            role = UserRole.USER,
-            tier = SubscriptionTier.INDIVIDUAL_PRO,
-            effectiveTier = SubscriptionTier.INDIVIDUAL_PRO,
-            paymentStatus = PaymentStatus.ACTIVE,
-            seats = 1,
-            team = emptyList(),
-            expiresAtEpochSeconds = 0L
-        )
         val results: MutableList<ApiResult<AuthorizationSnapshot>> = mutableListOf(
             ApiResult.HttpError(503, "verification unavailable"),
             ApiResult.Success(accepted),
@@ -83,7 +186,7 @@ class AuthorizationAutoRefreshTest {
                     refreshCalls++
                     results.removeAt(0)
                 },
-                maxBackoffMs = 4_000L
+                maxBackoffMs = 8_000L
             )
         }
 
@@ -105,6 +208,48 @@ class AuthorizationAutoRefreshTest {
         advanceTimeBy(1L)
         runCurrent()
         assertEquals(4, refreshCalls)
+        job.cancel()
+    }
+
+    @Test
+    fun newSnapshotGenerationResetsBackoffAndWakesTheLoopEarly() = runTest {
+        val generation = MutableStateFlow(0L)
+        val results: MutableList<ApiResult<AuthorizationSnapshot>> = mutableListOf(
+            ApiResult.HttpError(503, "verification unavailable"),
+            ApiResult.Success(accepted),
+            ApiResult.HttpError(503, "verification unavailable")
+        )
+        var refreshCalls = 0
+        val job = backgroundScope.launch {
+            AuthorizationRepository.runAutoRefreshLoop(
+                intervalMs = 1_000L,
+                hasSnapshot = { true },
+                refresh = {
+                    refreshCalls++
+                    results.removeAt(0)
+                },
+                maxBackoffMs = 8_000L,
+                snapshotGeneration = generation
+            )
+        }
+
+        // t=1000 failure -> the loop would now wait 2s (until t=3000).
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(1, refreshCalls)
+
+        // A new signed snapshot is stored (sign-in / verification) while the loop backs off.
+        generation.value = 1L
+        runCurrent()
+        assertEquals("a new snapshot wakes the loop out of its backoff", 2, refreshCalls)
+
+        // The reset backoff means the next refresh waits the base interval again.
+        advanceTimeBy(999L)
+        runCurrent()
+        assertEquals(2, refreshCalls)
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(3, refreshCalls)
         job.cancel()
     }
 
@@ -142,5 +287,20 @@ class AuthorizationAutoRefreshTest {
         assertEquals(1_800_000L, AuthorizationRepository.refreshDelayMs(300_000L, 50, 1_800_000L))
         assertEquals("negative failure counts behave like zero", 300_000L, AuthorizationRepository.refreshDelayMs(300_000L, -2, 1_800_000L))
         assertEquals("an interval above the cap is clamped", 500L, AuthorizationRepository.refreshDelayMs(1_000L, 0, 500L))
+    }
+
+    @Test
+    fun defaultBackoffIsCappedAtTheFifteenMinuteSnapshotTtl() {
+        assertEquals(900_000L, AuthorizationRepository.AUTO_REFRESH_MAX_BACKOFF_MS)
+        assertEquals(
+            "the default cap must not exceed the 15-minute snapshot TTL",
+            900_000L,
+            AuthorizationRepository.refreshDelayMs(
+                300_000L,
+                20,
+                AuthorizationRepository.AUTO_REFRESH_MAX_BACKOFF_MS
+            )
+        )
+        assertEquals(3, AuthorizationRepository.MAX_CONSECUTIVE_UNAUTHORIZED)
     }
 }

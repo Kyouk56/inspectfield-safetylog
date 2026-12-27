@@ -64,6 +64,8 @@ Optional Worker `[vars]` tuning (all omitted by default; see `server/wrangler.ex
 | `REFRESH_GRACE_SECONDS` | `86400` (24h) | Seconds an expired snapshot can still be exchanged at `/v1/auth/refresh` (clamped 60..604800) |
 | `AUTH_RATE_LIMIT_MAX` | `20` | Max `/v1/auth/email` + `/v1/auth/exchange` requests per client IP per window |
 | `AUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds (clamped 10..3600) |
+| `PURCHASE_VERIFY_RATE_LIMIT_MAX` | `20` | Max `/v1/purchases/verify` requests per account (email hash) per window, checked before Play is called |
+| `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds for purchase verification (clamped 10..3600) |
 | `ALLOWED_ORIGINS` | unset (`*`) | Optional comma-separated CORS origin allowlist; unset keeps the wildcard for the mobile client |
 
 Then add to `gradle.properties`, or supply as environment variables / CLI `-P` properties
@@ -124,6 +126,10 @@ Server-side hardening on these routes (all fail closed):
   within `REFRESH_GRACE_SECONDS` (default 86400 = 24h).
 - `/v1/auth/email` and `/v1/auth/exchange` are rate limited per client IP
   (`AUTH_RATE_LIMIT_MAX` default 20 / `AUTH_RATE_LIMIT_WINDOW_SECONDS` default 60, 429 + `Retry-After`).
+- `/v1/purchases/verify` is rate limited per account after snapshot auth and before any Play
+  call: the fixed-window bucket is keyed by the SHA-256 of the caller's (lowercased) snapshot
+  email (`PURCHASE_VERIFY_RATE_LIMIT_MAX` default 20 / `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS`
+  default 60, 429 `{error: "rate_limited"}` + `Retry-After`).
 - `/v1/purchases/verify` expects the app to set Play `BillingFlowParams.setObfuscatedAccountId(sha256Hex(email.trim().toLowerCase()))`;
   a mismatch with Play's `obfuscatedExternalAccountId` is rejected as `Account mismatch`
   (legacy purchases without an account id are accepted). Recurring subscriptions carry Play's
@@ -142,18 +148,29 @@ Server-side hardening on these routes (all fail closed):
   on a bound token with a lapsed stored expiry can downgrade.
 - Lifetime `AD_FREE` is stored as `hasAdFree` on the entitlement record (not a snapshot claim).
   It survives a later Pro/Enterprise purchase and a Pro lapse/expiry: the downgrade writes
-  `AD_FREE/ACTIVE`, an expired recurring record with `hasAdFree` reports `tier` and
-  `effectiveTier` `AD_FREE` with `paymentStatus: CANCELLED`, and an already-expired stored Pro
-  no longer blocks a new `AD_FREE` purchase. Ownership is `hasAdFree === true` or a legacy
-  record written as `tier: AD_FREE` before the marker existed (`ownsAdFree()`, `src/types.ts`).
+  `AD_FREE/ACTIVE`, and an already-expired stored Pro no longer blocks a new `AD_FREE`
+  purchase. Ownership is `hasAdFree === true` or a legacy
+  record written as `tier: AD_FREE` before the marker existed (`ownsAdFree()`, `src/types.ts`),
+  and `claimsFor` treats it as authoritative whatever the stored status says: a record that
+  owns `AD_FREE` always reports `effectiveTier: AD_FREE`, with `tier: AD_FREE` when the stored
+  tier is `FREE` (a `{tier: FREE, paymentStatus: CANCELLED, hasAdFree: true}` admin write or a
+  `{tier: AD_FREE, paymentStatus: CANCELLED}` record both still snap to `AD_FREE`). An expired
+  recurring record keeps its stored `tier` (`INDIVIDUAL_PRO` / `ENTERPRISE`) and reports
+  `effectiveTier: AD_FREE` with `paymentStatus: CANCELLED` when it owns the lifetime product
+  (`effectiveTier: FREE` otherwise).
   Verifying `AD_FREE` while a recurring tier is in force only records the marker (tier, status,
   seats and expiry are left alone); `POST /v1/admin/entitlement` preserves the marker when it
-  rewrites a record that owns it. Purchase grants and lapse downgrades use the stored seat
-  count, not the caller snapshot's.
+  rewrites a record that owns it, and when it rewrites the same recurring tier it carries the
+  stored `expiresAtMs` forward (a seat/status edit cannot strip a subscription's expiry);
+  changing tier clears the stale expiry. Purchase grants and lapse downgrades use the stored
+  seat count, not the caller snapshot's.
 - Request bodies are capped at 1 MiB of UTF-8 bytes (fits a 500-member roster at the field
   caps, ~979 KiB worst case with 3-byte CJK characters in every field); the count is taken
   while the body streams, so a missing or understated `Content-Length` cannot smuggle a larger
-  body, and a body past the cap gets `400 bad_request`. Numeric env vars that are blank or
+  body, and a body past the cap gets `400 bad_request`. Team member `id`/`name`/`email` values
+  with C0 control characters (`\u0000-\u001F`, `\u007F`) or lone UTF-16 surrogates are rejected
+  (`400 invalid_members`), so JSON escaping (`\uXXXX`, 6 bytes per unit) can never expand a
+  max-length roster past the cap. Numeric env vars that are blank or
   non-numeric fall back to their defaults.
 
 ## Offline behavior

@@ -27,7 +27,7 @@
 - J3.3 Missing signature blocks save.
 - J3.4 Free-tier quota (5/month) -> paywall on 6th.
 - J3.5 Paywall: Free selection does not reactivate; paid selection launches Play.
-- J3.6 Debug simulation only in debug builds.
+- J3.6 Debug simulation only in opt-in test builds (debug with `-PenableTestControls=true` or `SAFETYLOG_ENABLE_TEST_CONTROLS=true`).
 
 ### J4 Reports / PDF
 - J4.1 Generate PDF with correct check counts; no "NFPA 10" claim; no .tmp leftovers.

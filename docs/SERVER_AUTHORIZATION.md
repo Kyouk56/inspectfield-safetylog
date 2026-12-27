@@ -38,8 +38,7 @@ key, so tampering with local preferences can no longer elevate a role or buy a t
 | Play purchases | trusted locally | purchase token verified via Play Developer API by server |
 | Offline field use | fully local | inspections still fully offline; only privileged changes need a connection |
 
-If the server is not configured, debug/test builds keep the legacy local behavior
-(`TestControls.isEnabled`). Public release builds with no `AUTH_API_BASE_URL` fail closed:
+If the server is not configured, opt-in test builds (`TestControls.isEnabled`, enabled only for debug builds built with `-PenableTestControls=true` or `SAFETYLOG_ENABLE_TEST_CONTROLS=true`) keep the legacy local behavior. Default debug builds and public release builds with no `AUTH_API_BASE_URL` fail closed:
 the app is usable for inspections but no privileged action is possible.
 
 ## Deploy the server

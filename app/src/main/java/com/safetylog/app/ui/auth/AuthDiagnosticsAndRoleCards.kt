@@ -151,7 +151,7 @@ internal fun KeystoreDiagnosticsCard(
                             )
                         }
                         Text(
-                            text = "Master: ${diag.masterKeyAlias.take(24)}... Ã¢â‚¬Â¢ Direct: ${diag.directCipherAlias}",
+                            text = "Master: ${diag.masterKeyAlias.take(24)}... • Direct: ${diag.directCipherAlias}",
                             fontSize = 9.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontFamily = FontFamily.Monospace,

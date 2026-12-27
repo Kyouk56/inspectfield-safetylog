@@ -384,7 +384,7 @@ class AuthRepository(
                 AuthResult.Error("Unsupported credential type returned from Google Credential Manager (${credential::class.java.simpleName}).")
             }
         } catch (e: NoCredentialException) {
-            AuthResult.Error("No Google account available on this device. Add an account or enable Sandbox Mode for offline testing.", e)
+            AuthResult.Error("No Google account available on this device. Add a Google account and try again.", e)
         } catch (e: Exception) {
             if (isCancellation(e)) {
                 AuthResult.Cancelled
@@ -393,7 +393,7 @@ class AuthRepository(
                 // authentication failure must not be silently masked by a sandbox session.
                 AuthResult.Error(
                     "Google Sign-In failed: ${e.localizedMessage ?: e.message ?: e.javaClass.simpleName}. " +
-                        "Verify the Google Cloud Web Client ID, or enable Sandbox Mode for offline testing.",
+                        "Verify the Google Cloud Web Client ID and try again.",
                     e
                 )
             }
@@ -467,7 +467,7 @@ class AuthRepository(
     ): AuthResult = withContext(Dispatchers.IO) {
         refreshAuthConfig()
         if (!(TestControls.isEnabled || isSandboxMode())) {
-            return@withContext AuthResult.Error("Microsoft sign-in is not available in this build.")
+            return@withContext AuthResult.Error("Microsoft sign-in is not available for this app.")
         }
         _isLoading.value = true
         try {
@@ -497,7 +497,7 @@ class AuthRepository(
     ): AuthResult = withContext(Dispatchers.IO) {
         refreshAuthConfig()
         if (!(TestControls.isEnabled || isSandboxMode())) {
-            return@withContext AuthResult.Error("Corporate SSO sign-in is not available in this build.")
+            return@withContext AuthResult.Error("Corporate SSO sign-in is not available for this app.")
         }
         _isLoading.value = true
         try {

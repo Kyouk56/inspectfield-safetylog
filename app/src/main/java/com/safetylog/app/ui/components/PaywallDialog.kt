@@ -1,5 +1,6 @@
 package com.safetylog.app.ui.components
 
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -343,23 +344,36 @@ fun PaywallBottomSheet(
             // Confirm / Upgrade Button
             Button(
                 onClick = {
-                    if (isBillingAllowed) {
-                        onSelectTier(selectedTier, enterpriseSeats)
-                        // Standard Free is a downgrade/close, never a Play checkout.
-                        if (selectedTier != SubscriptionTier.FREE &&
-                            onLaunchBilling != null && activity != null
-                        ) {
-                            onLaunchBilling(activity, selectedTier, enterpriseSeats)
-                        }
-                        // In release builds with real Play Billing, the purchase callback (not this
-                        // synchronous call) is what grants the upgraded entitlement.
-                        if (selectedTier != SubscriptionTier.FREE &&
-                            (onLaunchBilling == null || TestControls.isEnabled)
-                        ) {
-                            onUpgradeClicked()
-                        }
+                    if (!isBillingAllowed) return@Button
+                    // Selecting Standard Free while a live recurring subscription exists must
+                    // not clear it locally in release: Play still bills it until cancelled there.
+                    if (PaywallPolicy.requiresPlayManagementForFreeSelection(
+                            selectedTier = selectedTier,
+                            currentTier = currentTier,
+                            paymentStatus = paymentStatus,
+                            testControlsEnabled = TestControls.isEnabled
+                        )
+                    ) {
+                        openPlaySubscriptions(context)
+                        Toast.makeText(context, SUBSCRIPTION_MANAGED_BY_PLAY_TOAST, Toast.LENGTH_LONG).show()
                         onDismissRequest()
+                        return@Button
                     }
+                    onSelectTier(selectedTier, enterpriseSeats)
+                    // Standard Free is a downgrade/close, never a Play checkout.
+                    if (selectedTier != SubscriptionTier.FREE &&
+                        onLaunchBilling != null && activity != null
+                    ) {
+                        onLaunchBilling(activity, selectedTier, enterpriseSeats)
+                    }
+                    // In release builds with real Play Billing, the purchase callback (not this
+                    // synchronous call) is what grants the upgraded entitlement.
+                    if (selectedTier != SubscriptionTier.FREE &&
+                        (onLaunchBilling == null || TestControls.isEnabled)
+                    ) {
+                        onUpgradeClicked()
+                    }
+                    onDismissRequest()
                 },
                 enabled = isBillingAllowed,
                 modifier = Modifier
@@ -414,7 +428,13 @@ fun PaywallBottomSheet(
                     Icon(Icons.Default.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (currentTier == SubscriptionTier.AD_FREE) "Revert to Standard Free (Ad-Supported)" else "Cancel Subscription (Lock to Free)",
+                        // Recurring subscriptions in release are cancelled in Google Play, so
+                        // the trigger says so; test builds keep the local cancel simulation.
+                        text = when {
+                            !PaywallPolicy.isRecurring(currentTier) -> "Revert to Standard Free (Ad-Supported)"
+                            isReleaseMode -> "Manage Subscription in Google Play"
+                            else -> "Cancel Subscription (Lock to Free)"
+                        },
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp
                     )
@@ -495,7 +515,12 @@ fun PaywallBottomSheet(
     if (showCancelConfirmDialog) {
         AlertDialog(
             onDismissRequest = { showCancelConfirmDialog = false },
-            title = { Text("Cancel Subscription?", fontWeight = FontWeight.Bold) },
+            title = {
+                Text(
+                    if (isReleaseMode) "Manage Subscription in Google Play?" else "Cancel Subscription?",
+                    fontWeight = FontWeight.Bold
+                )
+            },
             text = {
                 Text(
                     if (isReleaseMode) {

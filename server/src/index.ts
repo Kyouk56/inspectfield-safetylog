@@ -15,7 +15,7 @@ import {
   USER_ROLES,
   UserRole,
 } from "./types";
-import { verifyPlayPurchase } from "./play";
+import { PurchaseVerdictCode, verifyPlayPurchase } from "./play";
 
 export interface Env {
   AUTH_REGISTRY: KVNamespace;
@@ -36,9 +36,11 @@ export interface Env {
   AUTH_RATE_LIMIT_WINDOW_SECONDS?: string;
 }
 
+const utf8Encoder = new TextEncoder();
 const CORS_METHODS = "GET, POST, PUT, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS = "Authorization, Content-Type";
-const MAX_BODY_BYTES = 65536;
+// Sized so a max roster (500 members at the field caps below) fits: ~350 KiB worst case.
+const MAX_BODY_BYTES = 512 * 1024;
 const MAX_FIELD_LENGTHS: Record<string, number> = {
   email: 320,
   password: 1024,
@@ -60,6 +62,8 @@ const NON_DOWNGRADING_REASONS = new Set([
   "Malformed service account configuration",
   "Invalid service account configuration",
 ]);
+// Verdicts that mean the bound purchase itself lapsed, so a stored entitlement may be revoked.
+const DOWNGRADING_CODES = new Set<PurchaseVerdictCode>(["not_entitled", "not_found"]);
 
 /** A client-input error that maps to a 400 response with a message. */
 class BadRequestError extends Error {}
@@ -90,14 +94,21 @@ function json(env: Env, request: Request, body: unknown, status = 200): Response
   return new Response(JSON.stringify(body), { status, headers: responseHeaders(env, request) });
 }
 
-function ttlSeconds(env: Env): number {
-  const value = Number(env.SNAPSHOT_TTL_SECONDS ?? "900");
-  return Number.isFinite(value) ? Math.min(86400, Math.max(60, Math.floor(value))) : 900;
+/** Parses an integer env var; blank, whitespace-only or non-numeric values fall back instead of parsing as 0. */
+function envInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  const trimmed = (raw ?? "").trim();
+  if (trimmed === "") return fallback;
+  const value = Number(trimmed);
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(value)));
 }
 
-function refreshGraceSeconds(env: Env): number {
-  const value = Number(env.REFRESH_GRACE_SECONDS ?? String(DEFAULT_REFRESH_GRACE_SECONDS));
-  return Number.isFinite(value) ? Math.min(604800, Math.max(60, Math.floor(value))) : DEFAULT_REFRESH_GRACE_SECONDS;
+export function ttlSeconds(env: Env): number {
+  return envInt(env.SNAPSHOT_TTL_SECONDS, 900, 60, 86400);
+}
+
+export function refreshGraceSeconds(env: Env): number {
+  return envInt(env.REFRESH_GRACE_SECONDS, DEFAULT_REFRESH_GRACE_SECONDS, 60, 604800);
 }
 
 export interface AuthRateLimitConfig {
@@ -106,13 +117,9 @@ export interface AuthRateLimitConfig {
 }
 
 export function authRateLimitConfig(env: Env): AuthRateLimitConfig {
-  const maxValue = Number(env.AUTH_RATE_LIMIT_MAX ?? String(DEFAULT_AUTH_RATE_LIMIT_MAX));
-  const windowValue = Number(env.AUTH_RATE_LIMIT_WINDOW_SECONDS ?? String(DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECONDS));
   return {
-    max: Number.isFinite(maxValue) ? Math.min(10000, Math.max(1, Math.floor(maxValue))) : DEFAULT_AUTH_RATE_LIMIT_MAX,
-    windowSeconds: Number.isFinite(windowValue)
-      ? Math.min(3600, Math.max(10, Math.floor(windowValue)))
-      : DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECONDS,
+    max: envInt(env.AUTH_RATE_LIMIT_MAX, DEFAULT_AUTH_RATE_LIMIT_MAX, 1, 10000),
+    windowSeconds: envInt(env.AUTH_RATE_LIMIT_WINDOW_SECONDS, DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECONDS, 10, 3600),
   };
 }
 
@@ -174,7 +181,8 @@ async function readBody(request: Request): Promise<Record<string, unknown>> {
   } catch {
     throw new BadRequestError("Invalid JSON body");
   }
-  if (raw.length > MAX_BODY_BYTES) throw new BadRequestError("Request body too large");
+  // Measure actual UTF-8 bytes: Content-Length can be absent, spoofed, or not count multibyte chars as UTF-16 units.
+  if (utf8Encoder.encode(raw).length > MAX_BODY_BYTES) throw new BadRequestError("Request body too large");
   let body: unknown;
   try {
     body = JSON.parse(raw);
@@ -416,8 +424,12 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
 
   const registry = registryFor(env);
   if (!result.entitled || !result.tier) {
+    // Misconfiguration/unknown SKU says nothing about the purchase: report 503 and keep the entitlement.
+    if (!result.code || NON_DOWNGRADING_REASONS.has(result.reason ?? "")) {
+      return json(env, request, { error: "verification_unavailable", reason: result.reason }, 503);
+    }
     const boundToCaller = (bindingAfterVerify ?? "").trim().toLowerCase() === callerEmail;
-    if (boundToCaller && !NON_DOWNGRADING_REASONS.has(result.reason ?? "")) {
+    if (boundToCaller && DOWNGRADING_CODES.has(result.code)) {
       // Re-verifying a lapsed/cancelled subscription revokes paid access instead of leaving stale Pro,
       // but a stored entitlement whose expiry is still in the future stays entitled (Play can report a
       // not-entitled state transiently) and is left for the expiry check to settle.
@@ -426,19 +438,26 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
       const entitledStored = existing.paymentStatus === "ACTIVE" || existing.paymentStatus === "GRACE_PERIOD";
       const expiryLapsed = existing.expiresAtMs === undefined || existing.expiresAtMs <= Date.now();
       if (recurring && entitledStored && expiryLapsed) {
-        await registry.setEntitlement(callerEmail, { tier: "FREE", paymentStatus: "CANCELLED", seats: caller.seats }, "play_store");
+        // A lifetime AD_FREE purchase survives a Pro lapse; otherwise fall back to FREE.
+        const downgrade = existing.hasAdFree === true
+          ? { tier: "AD_FREE" as const, paymentStatus: "ACTIVE" as const, seats: caller.seats, hasAdFree: true }
+          : { tier: "FREE" as const, paymentStatus: "CANCELLED" as const, seats: caller.seats };
+        await registry.setEntitlement(callerEmail, downgrade, "play_store");
       }
     }
-    return json(env, request, { error: "purchase_not_entitled", reason: result.reason }, 402);
+    return json(env, request, { error: "purchase_not_entitled", code: result.code, reason: result.reason }, 402);
   }
 
   const existingEntitlement = await registry.entitlementFor(callerEmail);
-  const blocksOverwrite =
-    result.tier === "AD_FREE" &&
+  const recurringInForce =
     (existingEntitlement.tier === "INDIVIDUAL_PRO" || existingEntitlement.tier === "ENTERPRISE") &&
-    (existingEntitlement.paymentStatus === "ACTIVE" || existingEntitlement.paymentStatus === "GRACE_PERIOD");
+    (existingEntitlement.paymentStatus === "ACTIVE" || existingEntitlement.paymentStatus === "GRACE_PERIOD") &&
+    (existingEntitlement.expiresAtMs === undefined || existingEntitlement.expiresAtMs > Date.now());
+  const blocksOverwrite = result.tier === "AD_FREE" && recurringInForce;
 
   if (!blocksOverwrite) {
+    // Lifetime AD_FREE survives a later Pro subscription, so carry it forward on every grant.
+    const hasAdFree = result.tier === "AD_FREE" || existingEntitlement.hasAdFree === true;
     await registry.setEntitlement(
       callerEmail,
       {
@@ -446,6 +465,7 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
         paymentStatus: result.paymentStatus ?? "ACTIVE",
         seats: caller.seats,
         expiresAtMs: result.expiresAtMs,
+        hasAdFree: hasAdFree || undefined,
       },
       "play_store"
     );

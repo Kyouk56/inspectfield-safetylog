@@ -17,6 +17,7 @@ import java.util.TimeZone
  */
 object ReviewSchedule {
     const val DATE_PATTERN = "MMM dd, yyyy"
+    const val TIME_PATTERN = "hh:mm a"
 
     fun frequencyDays(frequency: String): Int = when (frequency) {
         "Daily" -> 1
@@ -41,5 +42,45 @@ object ReviewSchedule {
         }
         val format = SimpleDateFormat(DATE_PATTERN, Locale.US).apply { this.timeZone = timeZone }
         return Pair(format.format(Date(cal.timeInMillis)), cal.timeInMillis)
+    }
+
+    /**
+     * Epoch millis for a formatted review date ("MMM dd, yyyy") plus an optional
+     * "hh:mm a" time, in [timeZone]. Returns null when either part is missing or does
+     * not parse strictly.
+     */
+    fun timestampFor(
+        dateText: String,
+        timeText: String?,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Long? {
+        val date = dateText.trim()
+        val time = timeText?.trim()
+        if (date.isEmpty() || time.isNullOrEmpty()) return null
+        return try {
+            val format = SimpleDateFormat("$DATE_PATTERN $TIME_PATTERN", Locale.US).apply {
+                this.timeZone = timeZone
+                isLenient = false
+            }
+            format.parse("$date $time")?.time
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Next review for an asset: the advanced due date combined with the asset's assigned
+     * review time of day (so a 09:00 AM asset stays due at 09:00 AM). Falls back to
+     * "now + frequency" when the assigned time is missing or unparsable.
+     */
+    fun nextReviewForAsset(
+        frequency: String,
+        assignedReviewTime: String?,
+        nowMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Pair<String, Long> {
+        val (date, fallbackTimestamp) = nextReview(frequency, nowMillis, timeZone)
+        val timestamp = timestampFor(date, assignedReviewTime, timeZone) ?: fallbackTimestamp
+        return Pair(date, timestamp)
     }
 }

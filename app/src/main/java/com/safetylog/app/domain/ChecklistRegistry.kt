@@ -37,6 +37,9 @@ object ChecklistRegistry {
             ?: getChecklistForType(name)
     }
 
+    /** Portable extinguisher capacities, e.g. "10lb", "2.5gal", "6 kg", "6L". */
+    private val PORTABLE_SIZE_PATTERN = Regex("(^|\\s)\\d+(\\.\\d+)?\\s*(lb|lbs|kg|gal|oz|liter|litre|lt|l)(\\s|$)")
+
     /**
      * Maps free-text equipment types to a protocol using whole tokens, not raw
      * substrings. Substring matching misclassified common names such as "Water Heater"
@@ -45,21 +48,37 @@ object ChecklistRegistry {
      * checklists and false compliance records.
      */
     fun getChecklistForType(equipmentType: String): EquipmentChecklist {
-        val tokens = equipmentType.lowercase()
+        val normalized = equipmentType.lowercase()
             .replace(Regex("[^a-z0-9]+"), " ")
-            .split(" ")
+            .trim()
+        val tokens = normalized.split(" ")
             .filter { it.isNotBlank() }
 
         fun has(token: String) = tokens.any { it == token }
         fun hasPrefix(prefix: String) = tokens.any { it.startsWith(prefix) }
 
+        // Extinguisher presets are usually named by capacity + agent ("10lb ABC Dry
+        // Chemical", "Class K Wet Chemical", "2.5gal Water Mist") without the word
+        // "extinguisher", so those designations must classify too. Every branch still
+        // requires an agent phrase: "chemical", "co2" or "water" alone stay generic
+        // (Chemical Storage Cabinet, CO2 Incubator, Water Heater).
+        // Capacities are matched on the raw lowercase text so decimals ("2.5gal") survive.
+        val hasPortableSize = PORTABLE_SIZE_PATTERN.containsMatchIn(equipmentType.lowercase())
+        val isExtinguisherAgent =
+            ((has("dry") || has("wet")) && hasPrefix("chemical")) ||
+                (has("abc") && (has("dry") || hasPrefix("chemical") || hasPrefix("powder") || hasPortableSize)) ||
+                (has("class") && has("k") && (has("wet") || hasPrefix("chemical"))) ||
+                (has("water") && hasPrefix("mist")) ||
+                (has("co2") && (hasPortableSize || hasPrefix("extinguisher") || (has("carbon") && has("dioxide")))) ||
+                (has("carbon") && has("dioxide")) ||
+                (has("clean") && has("agent")) ||
+                (has("dry") && hasPrefix("powder"))
+
         return when {
             // Most specific first: no other protocol legitimately claims these terms.
             has("aed") || hasPrefix("defibrillator") -> aedChecklist
 
-            // An extinguisher must be named as such. "chemical", "co2" and "water"
-            // alone are too generic (chemical cabinet, CO2 incubator, water pump).
-            hasPrefix("extinguisher") -> fireExtinguisherChecklist
+            hasPrefix("extinguisher") || isExtinguisherAgent -> fireExtinguisherChecklist
 
             // Eyewash stations / safety showers, including compound forms.
             hasPrefix("eyewash") ||

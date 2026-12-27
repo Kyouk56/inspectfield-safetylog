@@ -24,6 +24,8 @@ export interface EntitlementClaim {
   seats: number;
   /** Epoch ms after which a recurring subscription no longer grants paid access. */
   expiresAtMs?: number;
+  /** True once the account has bought the lifetime AD_FREE product; survives Pro lapses and expiry. */
+  hasAdFree?: boolean;
 }
 
 /** Input caps enforced on the team roster endpoint and registry. */

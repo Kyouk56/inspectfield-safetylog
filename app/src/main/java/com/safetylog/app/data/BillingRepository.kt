@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
 import com.android.billingclient.api.*
+import com.safetylog.app.util.ServerAuthorization
 import com.safetylog.app.util.TestControls
 import com.safetylog.app.data.auth.CompanyOAuthProvider
 import com.safetylog.app.data.auth.CompanyOAuthConfig
@@ -19,18 +20,35 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * How a recognised Play purchase's acknowledgement is handled:
+ *  - [ACKNOWLEDGE_NOW]: debug/local builds acknowledge immediately (Play refunds purchases
+ *    left unacknowledged for three days).
+ *  - [DEFER_UNTIL_VERIFIED]: release-like builds wait for the authorization server verdict,
+ *    so a purchase the server authoritatively rejects stays unacknowledged and Play
+ *    auto-refunds it.
+ *  - [DO_NOT_ACKNOWLEDGE]: unrecognised or already-acknowledged purchase; nothing to do.
+ */
+internal enum class AcknowledgementPlan { ACKNOWLEDGE_NOW, DEFER_UNTIL_VERIFIED, DO_NOT_ACKNOWLEDGE }
 
 class BillingRepository private constructor(
     private val context: Context?,
     private val prefs: SharedPreferences,
     private val debugMode: Boolean = TestControls.isEnabled,
-    private val secureStorage: SecureTokenStorage? = null
+    private val secureStorage: SecureTokenStorage? = null,
+    private val deferAcknowledgement: Boolean = ServerAuthorization.isConfigured && !TestControls.isEnabled
 ) : PurchasesUpdatedListener {
 
     constructor(context: Context) : this(context, context.getSharedPreferences("safetylog_prefs", Context.MODE_PRIVATE), TestControls.isEnabled, SecureTokenStorage(context))
 
     // Test-friendly constructor: allows exercising tier/entitlement logic without an Android Context.
     constructor(prefs: SharedPreferences, debugMode: Boolean = TestControls.isEnabled) : this(null, prefs, debugMode, null)
+
+    // Test seam: exercises acknowledgement deferral without an Android Context or Play client.
+    internal constructor(prefs: SharedPreferences, debugMode: Boolean, deferAcknowledgement: Boolean) :
+        this(null, prefs, debugMode, null, deferAcknowledgement)
 
     // Optional constructor accepting an explicit SecureTokenStorage (used when callers
     // share a vault instance instead of letting BillingRepository create its own).
@@ -101,6 +119,12 @@ class BillingRepository private constructor(
     // Flag: true only if company has an active Enterprise subscription and payment delivered
     private val _canUseCompanyOAuth = MutableStateFlow(_effectiveTier.value.isEnterprise && _paymentStatus.value.isGoodStanding)
     val canUseCompanyOAuth: StateFlow<Boolean> = _canUseCompanyOAuth.asStateFlow()
+
+    // Purchase tokens whose Play acknowledgement is waiting on server verification, and
+    // tokens already sent for verification in this process (queryPurchases re-delivers an
+    // unacknowledged purchase until it is acknowledged).
+    private val pendingAckTokens: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val verificationRequestedTokens: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     private val billingClient: BillingClient? = context?.let {
         BillingClient.newBuilder(it)
@@ -456,8 +480,9 @@ class BillingRepository private constructor(
         if (billingResult.responseCode == BillingClient.BillingResponseCode.OK && purchases != null) {
             for (purchase in purchases) {
                 if (purchase.purchaseState == Purchase.PurchaseState.PURCHASED) {
-                    // Acknowledgement is centralised in handleValidPurchase so purchases
-                    // discovered via queryPurchases are acknowledged too.
+                    // Acknowledgement is centralised in handleValidPurchase (immediately in
+                    // debug, after server verification in release) so purchases discovered
+                    // via queryPurchases follow the same path.
                     handleValidPurchase(purchase)
                 }
             }
@@ -465,28 +490,37 @@ class BillingRepository private constructor(
     }
 
     private fun handleValidPurchase(purchase: Purchase) {
-        val prods = purchase.products
+        handleRecognizedPurchase(
+            products = purchase.products,
+            purchaseToken = purchase.purchaseToken,
+            isAcknowledged = purchase.isAcknowledged
+        )
+    }
 
+    /**
+     * Applies a Play purchase to local state (called from onPurchasesUpdated and
+     * queryPurchases with PURCHASED state). In release-like builds the Play
+     * acknowledgement is deferred until the authorization server has verified the purchase
+     * ([acknowledgePendingPurchase]); debug builds acknowledge immediately.
+     */
+    internal fun handleRecognizedPurchase(
+        products: List<String>,
+        purchaseToken: String,
+        isAcknowledged: Boolean
+    ) {
         // Only explicitly recognised SKUs grant a paid entitlement, and only recognised
         // purchases are acknowledged. An unknown SKU must never upgrade the user to Pro,
         // and must stay unacknowledged so Play auto-refunds it.
-        val purchasedSku = recognizedSku(prods)
+        val purchasedSku = recognizedSku(products)
         if (purchasedSku == null) {
-            Log.w(TAG, "Ignoring purchase with unrecognised product IDs: $prods")
+            Log.w(TAG, "Ignoring purchase with unrecognised product IDs: $products")
             return
         }
 
-        // Acknowledge here so both onPurchasesUpdated and queryPurchases acknowledge.
-        // Unacknowledged purchases are refunded/revoked by Play after three days.
-        if (purchase.purchaseState == Purchase.PurchaseState.PURCHASED && !purchase.isAcknowledged) {
-            val params = AcknowledgePurchaseParams.newBuilder()
-                .setPurchaseToken(purchase.purchaseToken)
-                .build()
-            billingClient?.acknowledgePurchase(params) { result ->
-                if (result.responseCode != BillingClient.BillingResponseCode.OK) {
-                    Log.w(TAG, "Failed to acknowledge purchase: ${result.debugMessage}")
-                }
-            }
+        when (acknowledgementPlan(purchasedSku, isAcknowledged, deferAcknowledgement)) {
+            AcknowledgementPlan.ACKNOWLEDGE_NOW -> acknowledgePurchaseToken(purchaseToken)
+            AcknowledgementPlan.DEFER_UNTIL_VERIFIED -> pendingAckTokens.add(purchaseToken)
+            AcknowledgementPlan.DO_NOT_ACKNOWLEDGE -> Unit
         }
 
         // Do not downgrade an active Pro/Enterprise subscription to AD_FREE.
@@ -512,14 +546,45 @@ class BillingRepository private constructor(
         }
 
         try {
-            val token = purchase.purchaseToken
-            prefs.edit().putString(KEY_PURCHASE_TOKEN, token).apply()
+            prefs.edit().putString(KEY_PURCHASE_TOKEN, purchaseToken).apply()
             // Do not invoke onPurchaseVerified to overwrite an active Pro/Enterprise
             // server tier with AD_FREE.
             val shouldVerify = !(isAdFreePurchase && hasHigherActiveTier)
-            if (shouldVerify) onPurchaseVerified?.invoke(purchasedSku, token)
+            // queryPurchases re-delivers an unacknowledged purchase on every query, so
+            // request verification (and the tier re-apply above) from it only once.
+            if (shouldVerify && verificationRequestedTokens.add(purchaseToken)) {
+                onPurchaseVerified?.invoke(purchasedSku, purchaseToken)
+            }
         } catch (_: Exception) {}
     }
+
+    private fun acknowledgePurchaseToken(purchaseToken: String) {
+        val params = AcknowledgePurchaseParams.newBuilder()
+            .setPurchaseToken(purchaseToken)
+            .build()
+        billingClient?.acknowledgePurchase(params) { result ->
+            if (result.responseCode != BillingClient.BillingResponseCode.OK) {
+                Log.w(TAG, "Failed to acknowledge purchase: ${result.debugMessage}")
+            }
+        }
+    }
+
+    /**
+     * Acknowledges a purchase whose server verification was accepted (VERIFIED) or
+     * inconclusive (KEEP). Only tokens this process deferred are acknowledged here: a
+     * purchase the server authoritatively rejected stays unacknowledged so Play refunds it.
+     */
+    fun acknowledgePendingPurchase(purchaseToken: String) {
+        if (purchaseToken.isBlank()) return
+        if (!pendingAckTokens.remove(purchaseToken)) {
+            Log.w(TAG, "No deferred acknowledgement pending for this purchase token")
+            return
+        }
+        acknowledgePurchaseToken(purchaseToken)
+    }
+
+    /** Test seam: purchase tokens waiting on server verification before acknowledgement. */
+    internal fun pendingAcknowledgementTokens(): Set<String> = pendingAckTokens.toSet()
 
     /**
      * Applies a tier once the caller has a legitimate reason to do so: a purchase
@@ -547,13 +612,28 @@ class BillingRepository private constructor(
     }
 
     /**
+     * True when this release build holds a recurring subscription in good standing. Play
+     * owns that subscription: it is cancelled or changed in Google Play, never cleared by
+     * a local "Standard Free" selection.
+     */
+    val hasLiveRecurringSubscription: Boolean
+        get() = !debugMode &&
+            (_currentTier.value == SubscriptionTier.INDIVIDUAL_PRO || _currentTier.value == SubscriptionTier.ENTERPRISE) &&
+            _paymentStatus.value.isGoodStanding
+
+    /**
      * Host-facing tier change. In release builds this may only reset to FREE (cancel /
-     * refund flows); paid tiers are granted exclusively through [handleValidPurchase].
-     * DEBUG keeps the old simulation behaviour so local testing still works.
+     * refund flows) and never for a live recurring subscriber; paid tiers are granted
+     * exclusively through [handleValidPurchase]. DEBUG keeps the old simulation behaviour
+     * so local testing still works.
      */
     fun setTier(tier: SubscriptionTier, preserveOneTimeAdFree: Boolean = true) {
         if (!debugMode && tier != SubscriptionTier.FREE) {
             Log.w(TAG, "Ignoring release-build request to set paid tier directly: $tier")
+            return
+        }
+        if (tier == SubscriptionTier.FREE && hasLiveRecurringSubscription) {
+            Log.w(TAG, "Ignoring release-build request to downgrade a live recurring subscription locally")
             return
         }
         applyTier(tier, preserveOneTimeAdFree)
@@ -802,6 +882,17 @@ class BillingRepository private constructor(
             products.contains(SKU_INDIVIDUAL_PRO) -> SKU_INDIVIDUAL_PRO
             products.contains(SKU_AD_FREE) -> SKU_AD_FREE
             else -> null
+        }
+
+        /** Pure mapping from a recognised purchase to its Play acknowledgement plan. */
+        internal fun acknowledgementPlan(
+            recognizedSku: String?,
+            alreadyAcknowledged: Boolean,
+            deferUntilVerified: Boolean
+        ): AcknowledgementPlan = when {
+            recognizedSku == null || alreadyAcknowledged -> AcknowledgementPlan.DO_NOT_ACKNOWLEDGE
+            deferUntilVerified -> AcknowledgementPlan.DEFER_UNTIL_VERIFIED
+            else -> AcknowledgementPlan.ACKNOWLEDGE_NOW
         }
 
         /**

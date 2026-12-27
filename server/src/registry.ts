@@ -95,6 +95,8 @@ export class Registry {
       };
       const expiresAtMs = sanitizeExpiryMs(parsed.expiresAtMs);
       if (expiresAtMs !== undefined) claim.expiresAtMs = expiresAtMs;
+      // Only a literal true counts; anything else in a poisoned record is ignored.
+      if (parsed.hasAdFree === true) claim.hasAdFree = true;
       return claim;
     } catch {
       return { tier: "FREE", paymentStatus: "ACTIVE", seats: 1 };
@@ -147,14 +149,16 @@ export class Registry {
     // Never claim paid access past a stored subscription expiry, even if a renewal was missed.
     const expired = isRecurringTier(entitlement.tier) && statusEntitled &&
       entitlement.expiresAtMs !== undefined && entitlement.expiresAtMs <= Date.now();
+    // A lapsed Pro subscriber who also bought lifetime AD_FREE falls back to AD_FREE, not FREE.
+    const lapsedAdFree = expired && entitlement.hasAdFree === true;
     return {
       v: 1,
       sub: identity.subject,
       email,
       name: identity.name,
       role,
-      tier: entitlement.tier,
-      effectiveTier: statusEntitled && !expired ? entitlement.tier : "FREE",
+      tier: lapsedAdFree ? "AD_FREE" : entitlement.tier,
+      effectiveTier: statusEntitled && !expired ? entitlement.tier : lapsedAdFree ? "AD_FREE" : "FREE",
       paymentStatus: expired ? "CANCELLED" : entitlement.paymentStatus,
       seats: entitlement.seats,
       team,
@@ -181,6 +185,7 @@ export class Registry {
       updatedAt: Date.now(),
     };
     if (expiresAtMs !== undefined) record.expiresAtMs = expiresAtMs;
+    if (entitlement.hasAdFree === true) record.hasAdFree = true;
     await this.kv.put(await this.key("entitlement", email), JSON.stringify(record));
   }
 

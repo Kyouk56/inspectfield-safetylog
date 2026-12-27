@@ -275,6 +275,54 @@ test("claimsFor stops claiming paid access once a recurring subscription expiry 
   assert.equal(adFree.paymentStatus, "ACTIVE");
 });
 
+test("registry persists hasAdFree only when true and ignores invalid stored values", async () => {
+  const kv = fakeKv();
+  const registry = new Registry(kv, []);
+  await registry.setEntitlement("ad@example.com", { tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 1, hasAdFree: true }, "play_store");
+  assert.deepEqual(await registry.entitlementFor("ad@example.com"), {
+    tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 1, hasAdFree: true,
+  });
+
+  await registry.setEntitlement("pro@example.com", {
+    tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 2, expiresAtMs: Date.now() + 60_000, hasAdFree: true,
+  }, "play_store");
+  assert.equal((await registry.entitlementFor("pro@example.com")).hasAdFree, true);
+
+  await registry.setEntitlement("plain@example.com", { tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 2, hasAdFree: false }, "play_store");
+  assert.equal((await registry.entitlementFor("plain@example.com")).hasAdFree, undefined);
+
+  for (const bad of ["true", 1, {}, []]) {
+    await kv.put(`entitlement:${await emailDigest("poison@example.com")}`, JSON.stringify({
+      tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 1, hasAdFree: bad,
+    }));
+    assert.equal((await registry.entitlementFor("poison@example.com")).hasAdFree, undefined);
+  }
+});
+
+test("claimsFor demotes an expired Pro with lifetime AD_FREE to AD_FREE instead of FREE", async () => {
+  const kv = fakeKv();
+  const registry = new Registry(kv, []);
+  const identity = { email: "pro@example.com", subject: "google-sub", name: null };
+
+  await registry.setEntitlement("pro@example.com", {
+    tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 2, expiresAtMs: Date.now() - 1000, hasAdFree: true,
+  }, "owner");
+  const expired = await registry.claimsFor(identity, 900);
+  assert.equal(expired.tier, "AD_FREE");
+  assert.equal(expired.effectiveTier, "AD_FREE");
+  assert.equal(expired.paymentStatus, "CANCELLED");
+  assert.equal("hasAdFree" in expired, false, "hasAdFree stays in the registry, not the snapshot");
+
+  // While Pro is still in force the snapshot keeps Pro.
+  await registry.setEntitlement("pro@example.com", {
+    tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 2, expiresAtMs: Date.now() + 60_000, hasAdFree: true,
+  }, "owner");
+  const active = await registry.claimsFor(identity, 900);
+  assert.equal(active.tier, "INDIVIDUAL_PRO");
+  assert.equal(active.effectiveTier, "INDIVIDUAL_PRO");
+  assert.equal(active.paymentStatus, "ACTIVE");
+});
+
 test("registry caps the team roster size and member field lengths", async () => {
   const kv = fakeKv();
   const reg = new Registry(kv, []);

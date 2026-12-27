@@ -1,5 +1,6 @@
 package com.safetylog.app.domain
 
+import com.safetylog.app.ui.equipment.COMMON_EQUIPMENT_TYPES
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -87,5 +88,71 @@ class ChecklistRegistryTest {
         assertEquals("Emergency Eyewash & Shower", ChecklistRegistry.getChecklistForType("Eyewash Station").categoryName)
         assertEquals("Fire Door Assembly", ChecklistRegistry.getChecklistForType("Fire Exit Door").categoryName)
         assertEquals("Emergency & Exit Lighting", ChecklistRegistry.getChecklistForType("Emergency Egress Lighting").categoryName)
+    }
+
+    @Test
+    fun extinguisherAgentDesignationsMapToFireExtinguisher() {
+        val agentNames = listOf(
+            "10lb ABC Dry Chemical",
+            "20lb ABC Dry Chemical",
+            "5lb CO2 Extinguisher",
+            "Class K Wet Chemical",
+            "2.5gal Water Mist",
+            "ABC Dry Powder",
+            "Carbon Dioxide Extinguisher",
+            "Clean Agent Suppression Unit",
+            "6L CO2"
+        )
+        agentNames.forEach { type ->
+            assertEquals(
+                "'$type' must use the Fire Extinguisher checklist",
+                "Fire Extinguisher",
+                ChecklistRegistry.getChecklistForType(type).categoryName
+            )
+        }
+    }
+
+    @Test
+    fun everyCommonEquipmentPresetMapsToItsChecklist() {
+        // Guards the form dropdown presets against defaulting to the wrong protocol.
+        val expected = mapOf(
+            "10lb ABC Dry Chemical" to "Fire Extinguisher",
+            "5lb CO2 Extinguisher" to "Fire Extinguisher",
+            "20lb ABC Dry Chemical" to "Fire Extinguisher",
+            "Class K Wet Chemical" to "Fire Extinguisher",
+            "2.5gal Water Mist" to "Fire Extinguisher",
+            "Emergency Eye Wash" to "Emergency Eyewash & Shower",
+            "AED Defibrillator" to "Automated External Defibrillator",
+            "Fire Blanket Station" to "Commercial Safety Equipment"
+        )
+        assertEquals(
+            "COMMON_EQUIPMENT_TYPES changed; update the expected checklist map",
+            expected.keys,
+            COMMON_EQUIPMENT_TYPES.toSet()
+        )
+        COMMON_EQUIPMENT_TYPES.forEach { type ->
+            assertEquals(
+                "'$type' mapped to the wrong checklist",
+                expected[type],
+                ChecklistRegistry.getChecklistForType(type).categoryName
+            )
+        }
+    }
+
+    @Test
+    fun genericChemicalOrWaterWordsStillDoNotSelectExtinguisher() {
+        val general = "Commercial Safety Equipment"
+        // Each of these shares a word with an extinguisher agent but has no agent phrase.
+        listOf(
+            "Water Heater",
+            "CO2 Incubator",
+            "Chemical Storage Cabinet",
+            "Chemical Fume Hood",
+            "Industrial Water Pump",
+            "Dryer Vent Cleaning Kit",
+            "Carbon Monoxide Detector"
+        ).forEach { type ->
+            assertEquals("'$type' must stay on the general protocol", general, ChecklistRegistry.getChecklistForType(type).categoryName)
+        }
     }
 }

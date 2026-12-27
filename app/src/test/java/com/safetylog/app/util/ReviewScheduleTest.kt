@@ -54,4 +54,51 @@ class ReviewScheduleTest {
         assertEquals("Jan 08, 2026", ReviewSchedule.nextReview("Weekly", now, utc).first)
         assertEquals("Jan 01, 2027", ReviewSchedule.nextReview("Annually", now, utc).first)
     }
+
+    @Test
+    fun nextReviewForAssetUsesAssignedReviewTime() {
+        val newYork = TimeZone.getTimeZone("America/New_York")
+        val now = Calendar.getInstance(newYork).apply {
+            clear()
+            set(2026, Calendar.DECEMBER, 27, 20, 0, 0)
+        }.timeInMillis
+
+        val (date, timestamp) = ReviewSchedule.nextReviewForAsset("Monthly", "09:00 AM", now, newYork)
+        assertEquals("Jan 26, 2027", date)
+        val expected = Calendar.getInstance(newYork).apply {
+            clear()
+            set(2027, Calendar.JANUARY, 26, 9, 0, 0)
+        }.timeInMillis
+        assertEquals("due timestamp must use the asset's 09:00 AM review time", expected, timestamp)
+    }
+
+    @Test
+    fun nextReviewForAssetFallsBackWhenTimeIsMissingOrUnparsable() {
+        val utc = TimeZone.getTimeZone("UTC")
+        val now = Calendar.getInstance(utc).apply {
+            clear()
+            set(2026, Calendar.JANUARY, 1, 12, 30, 0)
+        }.timeInMillis
+        val fallback = ReviewSchedule.nextReview("Weekly", now, utc)
+
+        assertEquals(fallback, ReviewSchedule.nextReviewForAsset("Weekly", null, now, utc))
+        assertEquals(fallback, ReviewSchedule.nextReviewForAsset("Weekly", "   ", now, utc))
+        assertEquals(fallback, ReviewSchedule.nextReviewForAsset("Weekly", "25:99 XM", now, utc))
+    }
+
+    @Test
+    fun timestampForRejectsImpossibleDatesAndTimes() {
+        val utc = TimeZone.getTimeZone("UTC")
+        assertEquals(null, ReviewSchedule.timestampFor("", "09:00 AM", utc))
+        assertEquals(null, ReviewSchedule.timestampFor("Jan 26, 2027", "", utc))
+        assertEquals(null, ReviewSchedule.timestampFor("Feb 31, 2027", "09:00 AM", utc))
+        assertEquals(null, ReviewSchedule.timestampFor("Jan 26, 2027", "13:00 PM", utc))
+        assertEquals(
+            Calendar.getInstance(utc).apply {
+                clear()
+                set(2027, Calendar.JANUARY, 26, 17, 30, 0)
+            }.timeInMillis,
+            ReviewSchedule.timestampFor("Jan 26, 2027", "05:30 PM", utc)
+        )
+    }
 }

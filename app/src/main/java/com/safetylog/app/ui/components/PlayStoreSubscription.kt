@@ -4,10 +4,11 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import com.safetylog.app.BuildConfig
 
 /** Play Store subscription management page for this package. */
-const val PLAY_SUBSCRIPTIONS_URL =
-    "https://play.google.com/store/account/subscriptions?package=com.safetylog.inspection.app"
+val PLAY_SUBSCRIPTIONS_URL: String =
+    "https://play.google.com/store/account/subscriptions?package=${BuildConfig.APPLICATION_ID}"
 
 /** Release-mode copy: cancellations happen in Google Play, not inside the app. */
 const val SUBSCRIPTION_MANAGED_BY_PLAY_COPY =
@@ -15,6 +16,10 @@ const val SUBSCRIPTION_MANAGED_BY_PLAY_COPY =
 
 /** Release-mode replacement for the old "payment re-processed" success toasts. */
 const val CHECKING_PLAY_SUBSCRIPTION_TOAST = "Checking Google Play for an active subscription…"
+
+/** Shown when a release user selects Standard Free while a live recurring subscription exists. */
+const val SUBSCRIPTION_MANAGED_BY_PLAY_TOAST =
+    "Manage or cancel your subscription in Google Play. Your plan stays active until you cancel it there."
 
 /**
  * Opens the Play Store subscription management page. Falls back to a toast when no

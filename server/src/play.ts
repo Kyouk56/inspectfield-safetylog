@@ -20,6 +20,12 @@ const PRODUCT_SKUS: Record<string, SubscriptionTier> = {
 
 export type PlayPaymentStatus = "ACTIVE" | "GRACE_PERIOD";
 
+/**
+ * Authoritative per-purchase refusal codes. Only set on genuine purchase verdicts; misconfiguration
+ * (unconfigured/malformed service account, unknown SKU) returns no code and is reported as unavailable.
+ */
+export type PurchaseVerdictCode = "not_entitled" | "not_found" | "product_mismatch" | "account_mismatch";
+
 interface ServiceAccount {
   client_email: string;
   private_key: string;
@@ -29,6 +35,8 @@ export interface PurchaseVerification {
   entitled: boolean;
   tier: SubscriptionTier | null;
   reason?: string;
+  /** Set only when Play gave a definitive verdict about this purchase; unset means verification was unavailable. */
+  code?: PurchaseVerdictCode;
   /** Mapped Play subscription state ("ACTIVE" or "GRACE_PERIOD"); unset for one-time products. */
   paymentStatus?: PlayPaymentStatus;
   /** Epoch ms from the matching line item's expiryTime; unset when Play did not supply a valid one. */
@@ -171,7 +179,10 @@ export async function verifyPlayPurchase(
     : `${PLAY_API}/${androidPackage}/purchases/products/${encodeURIComponent(productId)}/tokens/${encodedToken}`;
 
   const response = await playGet(url, sa);
-  if (response.status === 404) return { entitled: false, tier: null, reason: "Purchase not found" };
+  // 410 Gone is Play's other "this purchase token does not exist" status.
+  if (response.status === 404 || response.status === 410) {
+    return { entitled: false, tier: null, reason: "Purchase not found", code: "not_found" };
+  }
   if (!response.ok) throw new Error(`Play Developer API request failed (${response.status})`);
 
   const purchase = (await response.json()) as {
@@ -185,14 +196,16 @@ export async function verifyPlayPurchase(
     const lineItems = Array.isArray(purchase.lineItems) ? purchase.lineItems : [];
     const matching = lineItems.filter((item) => item?.productId === productId);
     if (matching.length === 0) {
-      return { entitled: false, tier: null, reason: "Subscription product mismatch" };
+      return { entitled: false, tier: null, reason: "Subscription product mismatch", code: "product_mismatch" };
     }
     if (accountIdMismatch(purchase.externalAccountIdentifiers?.obfuscatedExternalAccountId, expectedAccountId)) {
-      return { entitled: false, tier: null, reason: "Account mismatch", accountMismatch: true };
+      return { entitled: false, tier: null, reason: "Account mismatch", code: "account_mismatch", accountMismatch: true };
     }
     const expiresAtMs = latestExpiryMs(matching);
     const paymentStatus = playPaymentStatus(purchase.subscriptionState, expiresAtMs);
-    if (!paymentStatus) return { entitled: false, tier: null, reason: "Subscription is not active" };
+    if (!paymentStatus) {
+      return { entitled: false, tier: null, reason: "Subscription is not active", code: "not_entitled" };
+    }
     return {
       entitled: true,
       tier: subscriptionTier,
@@ -200,9 +213,11 @@ export async function verifyPlayPurchase(
       expiresAtMs,
     };
   }
-  if (purchase.purchaseState !== 0) return { entitled: false, tier: null, reason: "Product was not purchased" };
+  if (purchase.purchaseState !== 0) {
+    return { entitled: false, tier: null, reason: "Product was not purchased", code: "not_entitled" };
+  }
   if (accountIdMismatch(purchase.obfuscatedExternalAccountId, expectedAccountId)) {
-    return { entitled: false, tier: null, reason: "Account mismatch", accountMismatch: true };
+    return { entitled: false, tier: null, reason: "Account mismatch", code: "account_mismatch", accountMismatch: true };
   }
   return { entitled: true, tier: productTier ?? null, paymentStatus: "ACTIVE" };
 }

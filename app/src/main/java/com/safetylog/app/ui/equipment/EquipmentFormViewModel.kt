@@ -17,15 +17,18 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.*
 
+/** Default type for a new asset; its checklist is derived from the classifier so the two agree. */
+internal const val DEFAULT_NEW_ASSET_TYPE = "10lb ABC Dry Chemical"
+
 @androidx.compose.runtime.Immutable
 data class EquipmentFormUiState(
     val id: Long = 0,
     val tagId: String = "",
     val locationDescription: String = "",
-    val equipmentType: String = "10lb ABC Dry Chemical",
+    val equipmentType: String = DEFAULT_NEW_ASSET_TYPE,
     val serialNumber: String = "",
     val installDate: String = "",
-    val assignedChecklist: String = "Fire Extinguisher",
+    val assignedChecklist: String = ChecklistRegistry.getChecklistForType(DEFAULT_NEW_ASSET_TYPE).categoryName,
     // True once the checklist is a deliberate choice (user-picked or saved on the asset), so
     // equipment-type edits stop re-suggesting a checklist over it.
     val isChecklistManuallySelected: Boolean = false,
@@ -72,6 +75,7 @@ class EquipmentFormViewModel(
             if (item != null) {
                 val suggestedChecklist = ChecklistRegistry.getChecklistForType(item.equipmentType).categoryName
                 val loadedChecklist = item.assignedChecklist.ifBlank { suggestedChecklist }
+                val loadedFrequency = item.reviewFrequency.ifBlank { "Monthly" }
                 _uiState.update {
                     it.copy(
                         id = item.id,
@@ -84,8 +88,8 @@ class EquipmentFormViewModel(
                         // A saved checklist that differs from the type's suggestion was chosen
                         // deliberately, so later type edits must not replace it.
                         isChecklistManuallySelected = !loadedChecklist.equals(suggestedChecklist, ignoreCase = true),
-                        reviewFrequency = item.reviewFrequency.ifBlank { "Monthly" },
-                        assignedReviewDate = item.assignedReviewDate.ifBlank { calculateDefaultReviewDate("Monthly") },
+                        reviewFrequency = loadedFrequency,
+                        assignedReviewDate = item.assignedReviewDate.ifBlank { calculateDefaultReviewDate(loadedFrequency) },
                         assignedReviewTime = item.assignedReviewTime.ifBlank { "09:00 AM" },
                         reminderEnabled = item.reminderEnabled,
                         reminderLeadDays = item.reminderLeadDays,
@@ -196,7 +200,9 @@ class EquipmentFormViewModel(
 
     fun saveEquipment() {
         if (!canMutate()) {
-            _uiState.update { it.copy(errorMessage = "You do not have permission to add or edit assets right now. Sign in and try again.") }
+            // The gate fails closed offline or without a fresh signed snapshot, so point
+            // the user at reconnecting/signing in rather than blaming their role.
+            _uiState.update { it.copy(errorMessage = MUTATION_BLOCKED_MESSAGE) }
             return
         }
         val state = _uiState.value
@@ -251,6 +257,11 @@ class EquipmentFormViewModel(
                 _uiState.update { it.copy(errorMessage = "Error saving equipment: ${e.message}") }
             }
         }
+    }
+
+    companion object {
+        internal const val MUTATION_BLOCKED_MESSAGE =
+            "You can't add or edit assets without a verified session. Reconnect and sign in, then try again."
     }
 
     class Factory(

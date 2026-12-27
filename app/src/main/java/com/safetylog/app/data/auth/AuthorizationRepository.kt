@@ -4,6 +4,7 @@ import com.safetylog.app.util.ServerAuthorization
 import com.safetylog.app.util.TestControls
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,12 +34,11 @@ class AuthorizationRepository(
         if (!ServerAuthorization.isConfigured) return
         refreshJob?.cancel()
         refreshJob = scope.launch {
-            while (isActive) {
-                delay(AUTO_REFRESH_INTERVAL_MS)
-                val current = _snapshot.value ?: continue
-                val result = refresh()
-                if (current.isExpired && result is ApiResult.HttpError && result.code == 401) break
-            }
+            runAutoRefreshLoop(
+                intervalMs = AUTO_REFRESH_INTERVAL_MS,
+                hasSnapshot = { _snapshot.value != null },
+                refresh = { refresh() }
+            )
         }
     }
 
@@ -66,7 +66,7 @@ class AuthorizationRepository(
         }
     }
 
-    suspend fun exchange(idToken: String, nonce: String?): ApiResult<AuthorizationSnapshot> =
+    suspend fun exchange(idToken: String, nonce: String): ApiResult<AuthorizationSnapshot> =
         when (val result = api.exchange(idToken, nonce)) {
             is ApiResult.Success -> store(result.value)
             is ApiResult.HttpError -> result
@@ -147,8 +147,26 @@ class AuthorizationRepository(
         // Keep refreshJob alive so auto-refresh can recover on subsequent sign-in.
     }
 
-    private companion object {
-        const val AUTO_REFRESH_INTERVAL_MS = 5 * 60 * 1000L
+    companion object {
+        private const val AUTO_REFRESH_INTERVAL_MS = 5 * 60 * 1000L
+
+        /**
+         * Auto-refresh loop: every interval it refreshes while a snapshot is cached. It
+         * never exits on a failed or 401 refresh — a rejected (expired) snapshot means the
+         * session must be re-established, and the loop has to pick up the new snapshot once
+         * the user signs in again instead of leaving the app stale for the process lifetime.
+         */
+        internal suspend fun runAutoRefreshLoop(
+            intervalMs: Long,
+            hasSnapshot: () -> Boolean,
+            refresh: suspend () -> ApiResult<AuthorizationSnapshot>
+        ) {
+            while (currentCoroutineContext().isActive) {
+                delay(intervalMs)
+                if (!hasSnapshot()) continue
+                refresh()
+            }
+        }
     }
 
     private fun store(token: String): ApiResult<AuthorizationSnapshot> {

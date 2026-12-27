@@ -17,18 +17,23 @@ enum class PurchaseVerificationAction {
 /**
  * Maps a purchase-verification result onto the local-grant decision.
  *
- * Only an authoritative client rejection revokes the grant: a 4xx status that means the
- * server refused this purchase (400 already-claimed, 402, 403, 409, 422, ...). Transient
- * or non-authoritative answers never cost the payer a purchase Play already acknowledged:
+ * Only an authoritative verdict on this purchase revokes the grant. The server contract is:
+ *  - 402 `purchase_not_entitled` (with a `code`) and the other explicit client refusals
+ *    (400 already-claimed, 403, 409, 422) mean the purchase itself was refused.
+ *  - 503 `verification_unavailable` means the server is misconfigured or Play is
+ *    unreachable; it says nothing about the purchase.
  *  - 401: the cached snapshot expired/was rejected; it is not a verdict on the purchase
  *    (AuthorizationRepository refreshes once and retries before this policy runs).
- *  - 429 and any status outside 4xx (5xx, unexpected): server-side/transient failure.
- *  - InvalidResponse: a signed-out payer has no snapshot to verify with.
- *  - NetworkError: the server proves nothing when unreachable.
- * When the server is configured, the signed snapshot still overrides the local tier
+ *  - 429: rate limited; the answer will come on a later attempt.
+ *  - Any other status, InvalidResponse (signed-out payer has no snapshot) or
+ *    NetworkError (server unreachable) proves nothing about the purchase.
+ * When the server is configured the signed snapshot still overrides the local tier
  * wherever it is consulted, so a kept grant is reconciled by the next refresh/verification.
  */
 object PurchaseVerificationPolicy {
+
+    /** HTTP statuses that are an authoritative refusal of the purchase being verified. */
+    private val AUTHORITATIVE_REJECTION_CODES = setOf(400, 402, 403, 409, 422)
 
     fun decide(result: ApiResult<*>): PurchaseVerificationAction = when (result) {
         is ApiResult.Success -> PurchaseVerificationAction.VERIFIED
@@ -40,9 +45,9 @@ object PurchaseVerificationPolicy {
         is ApiResult.NetworkError, is ApiResult.InvalidResponse -> PurchaseVerificationAction.KEEP_LOCAL_GRANT
     }
 
-    /** Client-rejection 4xx only; 401 (stale snapshot) and 429 (rate limit) are not verdicts. */
+    /** Allow-list, not "any 4xx": 503/401/429 and unlisted statuses never revert a payer's grant. */
     internal fun isAuthoritativeRejection(code: Int): Boolean =
-        code in 400..499 && code != 401 && code != 429
+        code in AUTHORITATIVE_REJECTION_CODES
 
     /** Log-safe diagnostic; never includes the purchase token or the snapshot. */
     fun reason(result: ApiResult<*>): String = when (result) {

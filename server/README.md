@@ -64,6 +64,9 @@ Worker `[vars]` (see `wrangler.example.toml`):
 | `AUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds (clamped 10..3600) |
 | `ALLOWED_ORIGINS` | unset (`*`) | Optional comma-separated CORS origin allowlist; unset keeps the wildcard used by the mobile client |
 
+Numeric variables that are unset, blank, whitespace-only or non-numeric fall back to their
+defaults instead of parsing as `0`; set values are then clamped to the listed range.
+
 ## API
 
 | Method | Path | Auth | Purpose |
@@ -85,7 +88,20 @@ All authenticated responses are `Cache-Control: no-store`. `POST /v1/auth/email`
 `Retry-After`; tuned by `AUTH_RATE_LIMIT_MAX` / `AUTH_RATE_LIMIT_WINDOW_SECONDS`; put a
 Cloudflare WAF rate-limit rule in front as the primary control). `POST /v1/auth/exchange`
 rejects a missing or blank `nonce` with `400`, and accepts a token whose `nonce` claim equals
-the raw nonce or `sha256Hex(nonce)`.
+the raw nonce or `sha256Hex(nonce)`. Request bodies are capped at 512 KiB of UTF-8 bytes
+(sized so a 500-member roster at the field caps fits); larger bodies get `400 bad_request`.
+
+`POST /v1/purchases/verify` refusal contract:
+
+- `402` `{error: "purchase_not_entitled", code, reason}` — Play gave a definitive verdict about
+  this purchase. `code` is `not_entitled` (subscription/product not active, expired, on hold,
+  paused or pending), `not_found` (Play 404/410), `product_mismatch` or `account_mismatch`.
+  Only `not_entitled` / `not_found` on a token already bound to the caller can downgrade a
+  lapsed stored entitlement (see below).
+- `503` `{error: "verification_unavailable", reason}` — our own configuration is
+  unavailable/broken (`Play verification is not configured`, `Unknown product id`, malformed or
+  invalid service account). Never modifies the stored entitlement.
+- `403` `{error: "purchase_token_replay"}` — the token is bound to another account.
 
 ## Security notes
 
@@ -107,3 +123,10 @@ the raw nonce or `sha256Hex(nonce)`.
   (`paymentStatus: ACTIVE`) until that expiry; once it passes (or a re-verification reports the
   subscription is no longer active) the snapshot drops to `effectiveTier: FREE` with
   `paymentStatus: CANCELLED`.
+- Lifetime `AD_FREE` (`safetylog_adfree_299`) is remembered as `hasAdFree` on the stored
+  entitlement. It is carried forward when the account later buys Pro/Enterprise, and a Pro
+  lapse or expiry demotes back to `AD_FREE` (not `FREE`): the lapse write stores
+  `tier: AD_FREE, paymentStatus: ACTIVE` and `claimsFor` reports `effectiveTier: AD_FREE` with
+  `paymentStatus: CANCELLED` for an expired recurring record. An expired stored Pro does not
+  block a new `AD_FREE` purchase; only a Pro that is still in force (ACTIVE/GRACE_PERIOD with
+  no expiry or a future one) protects itself from an `AD_FREE` overwrite.

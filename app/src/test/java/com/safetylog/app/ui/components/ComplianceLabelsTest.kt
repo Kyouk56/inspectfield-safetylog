@@ -3,6 +3,7 @@ package com.safetylog.app.ui.components
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.safetylog.app.BuildConfig
 
 class ComplianceLabelsTest {
 
@@ -49,6 +50,12 @@ class ComplianceLabelsTest {
     @Test
     fun releaseCancellationPointsAtPlayStoreForThisPackage() {
         assertTrue(PLAY_SUBSCRIPTIONS_URL.startsWith("https://play.google.com/store/account/subscriptions"))
+        // Derived from the build's application id, so a package rename cannot leave the
+        // Play subscription link pointing at another app.
+        assertTrue(
+            "Play subscriptions URL must carry this build's application id",
+            PLAY_SUBSCRIPTIONS_URL.contains("package=${BuildConfig.APPLICATION_ID}")
+        )
         assertTrue(PLAY_SUBSCRIPTIONS_URL.contains("com.safetylog.inspection.app"))
         assertTrue(SUBSCRIPTION_MANAGED_BY_PLAY_COPY.contains("Google Play"))
     }

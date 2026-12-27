@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import worker, { Env } from "../src/index";
+import worker, { Env, authRateLimitConfig, refreshGraceSeconds, ttlSeconds } from "../src/index";
 import { deleteCredential, setCredential } from "../src/credentials";
 import { issueSnapshot, readSnapshot } from "../src/snapshot";
 import { SnapshotPayload } from "../src/types";
@@ -419,8 +419,13 @@ test("ALLOWED_ORIGINS echoes only allowlisted origins and defaults to wildcard",
 
 test("auth routes are rate limited per client IP with 429 and Retry-After", async () => {
   // A 3600s window keeps the bucket stable for the duration of the test.
-  const env: Env = { ...makeEnv(), AUTH_RATE_LIMIT_MAX: "2", AUTH_RATE_LIMIT_WINDOW_SECONDS: "3600" };
-  const headers = { "CF-Connecting-IP": "203.0.113.7" };
+  const env: Env = {
+    ...makeEnv(),
+    AUTH_RATE_LIMIT_MAX: "2",
+    AUTH_RATE_LIMIT_WINDOW_SECONDS: "3600",
+    ALLOWED_ORIGINS: "https://app.example.com",
+  };
+  const headers = { "CF-Connecting-IP": "203.0.113.7", Origin: "https://app.example.com" };
   const attempt = () => req(env, "/v1/auth/email", "POST", { email: "nobody@example.com", password: "password1234" }, undefined, headers);
 
   assert.equal((await attempt()).status, 401);
@@ -428,6 +433,9 @@ test("auth routes are rate limited per client IP with 429 and Retry-After", asyn
   const limited = await attempt();
   assert.equal(limited.status, 429);
   assert.deepEqual(await limited.json(), { error: "rate_limited" });
+  assert.equal(limited.headers.get("Access-Control-Allow-Origin"), "https://app.example.com");
+  assert.equal(limited.headers.get("Vary"), "Origin");
+  assert.equal(limited.headers.get("Cache-Control"), "no-store");
   const retryAfter = Number(limited.headers.get("Retry-After"));
   assert.ok(Number.isFinite(retryAfter) && retryAfter >= 1 && retryAfter <= 3600);
 
@@ -530,7 +538,7 @@ test("request bodies and fields are capped", async () => {
   const env = makeEnv(kv, "owner@example.com");
   const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
 
-  const oversized = await req(env, "/v1/auth/email", "POST", JSON.stringify({ email: "a@b.com", password: "p".repeat(70_000) }));
+  const oversized = await req(env, "/v1/auth/email", "POST", JSON.stringify({ email: "a@b.com", password: "p".repeat(512 * 1024) }));
   assert.equal(oversized.status, 400);
   assert.equal((await oversized.json() as { error: string }).error, "bad_request");
 
@@ -549,6 +557,39 @@ test("request bodies and fields are capped", async () => {
   assert.equal((await req(env, "/v1/admin/team", "PUT", { members: [{ id: "i".repeat(129), email: "m@example.com", name: "M", role: "USER" }] }, ownerTok)).status, 400);
   assert.equal((await req(env, "/v1/admin/team", "PUT", { members: [{ id: "1", email: "m@example.com", name: "n".repeat(201), role: "USER" }] }, ownerTok)).status, 400);
   assert.equal((await req(env, "/v1/admin/team", "PUT", { members: [{ id: "1", email: `${"e".repeat(320)}@example.com`, name: "M", role: "USER" }] }, ownerTok)).status, 400);
+});
+
+test("request body cap is 512 KiB of UTF-8 and fits a full roster", async () => {
+  const kv = fakeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
+
+  const tooLarge = await req(env, "/v1/auth/email", "POST", JSON.stringify({ email: "a@b.com", password: "password1234", extra: "x".repeat(512 * 1024) }));
+  assert.equal(tooLarge.status, 400);
+  assert.deepEqual(await tooLarge.json(), { error: "bad_request", message: "Request body too large" });
+
+  // 300k multibyte chars fit in 512k UTF-16 code units but not in 512 KiB of UTF-8 bytes.
+  const multibyte = await req(env, "/v1/auth/email", "POST", JSON.stringify({ email: "a@b.com", password: "password1234", extra: "é".repeat(300_000) }));
+  assert.equal(multibyte.status, 400);
+  assert.equal((await multibyte.json() as { message: string }).message, "Request body too large");
+
+  // Just under the cap is read and processed normally (unknown email -> 401, not 400).
+  const underCap = await req(env, "/v1/auth/email", "POST", JSON.stringify({ email: "a@b.com", password: "password1234", extra: "x".repeat(500_000) }));
+  assert.equal(underCap.status, 401);
+
+  // A 500-member roster with maximum-length member fields still fits under the cap.
+  const members = Array.from({ length: 500 }, (_, i) => ({
+    id: `i${i}`.padEnd(128, "d"),
+    email: `${`m${i}`.padEnd(309, "e")}@x.example`,
+    name: "n".repeat(200),
+    role: "USER",
+    isActive: true,
+  }));
+  const roster = await req(env, "/v1/admin/team", "PUT", { members }, ownerTok);
+  assert.equal(roster.status, 200);
+  const body = await roster.json() as { count: number; snapshot: string };
+  assert.equal(body.count, 500);
+  assert.equal((await readSnapshot(body.snapshot, env))?.team.length, 500);
 });
 
 test("/v1/purchases/verify downgrades a lapsed subscription but ignores misconfiguration failures", async () => {
@@ -589,14 +630,19 @@ test("/v1/purchases/verify downgrades a lapsed subscription but ignores misconfi
     accountId = "f".repeat(64);
     const mismatch = await verify("tok-2");
     assert.equal(mismatch.status, 402);
-    assert.equal((await mismatch.json() as { reason: string }).reason, "Account mismatch");
+    const mismatchBody = await mismatch.json() as { error: string; code: string; reason: string };
+    assert.equal(mismatchBody.error, "purchase_not_entitled");
+    assert.equal(mismatchBody.code, "account_mismatch");
+    assert.equal(mismatchBody.reason, "Account mismatch");
     assert.equal((await registry.entitlementFor("buyer@example.com")).tier, "INDIVIDUAL_PRO");
     accountId = undefined;
 
-    // Misconfiguration reasons never downgrade a paying subscriber.
+    // Misconfiguration reasons never downgrade a paying subscriber and are reported as 503, not 402.
     const unknownSku = await verify("tok-3", "not_a_real_product");
-    assert.equal(unknownSku.status, 402);
-    assert.equal((await unknownSku.json() as { reason: string }).reason, "Unknown product id");
+    assert.equal(unknownSku.status, 503);
+    const unknownBody = await unknownSku.json() as { error: string; reason: string };
+    assert.equal(unknownBody.error, "verification_unavailable");
+    assert.equal(unknownBody.reason, "Unknown product id");
     assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
       tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 5, expiresAtMs: Date.parse("2030-01-01T00:00:00.000Z"),
     });
@@ -608,6 +654,9 @@ test("/v1/purchases/verify downgrades a lapsed subscription but ignores misconfi
     playState = "SUBSCRIPTION_STATE_EXPIRED";
     const lapsed = await verify("tok-1");
     assert.equal(lapsed.status, 402);
+    const lapsedBody = await lapsed.json() as { error: string; code: string };
+    assert.equal(lapsedBody.error, "purchase_not_entitled");
+    assert.equal(lapsedBody.code, "not_entitled");
     assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
       tier: "FREE", paymentStatus: "CANCELLED", seats: 5,
     });
@@ -615,6 +664,258 @@ test("/v1/purchases/verify downgrades a lapsed subscription but ignores misconfi
     globalThis.fetch = originalFetch;
     resetPlayAccessTokenCache();
   }
+});
+
+test("misconfiguration returns 503 verification_unavailable and never downgrades a bound lapsed token", async () => {
+  const kv = fakeKv();
+  const env: Env = { ...makeEnv(kv, "owner@example.com"), GOOGLE_SERVICE_ACCOUNT_JSON: serviceAccountJson() };
+  const registry = new Registry(kv, ["owner@example.com"]);
+  const userToken = await issueSnapshot(claims({
+    sub: "google-sub-4", email: "buyer@example.com", role: "USER", tier: "FREE", effectiveTier: "FREE",
+  }), env);
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    if (String(input).includes("oauth2.googleapis.com/token")) {
+      return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+    }
+    return new Response(JSON.stringify({
+      subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+      lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2030-01-01T00:00:00.000Z" }],
+    }), { status: 200 });
+  }) as typeof fetch;
+  resetPlayAccessTokenCache();
+  try {
+    const verify = (productId: string, target: Env = env) =>
+      req(target, "/v1/purchases/verify", "POST", { purchaseToken: "tok-bound", productId }, userToken);
+
+    assert.equal((await verify("safetylog_pro_monthly_99")).status, 200);
+    // Force the stored expiry into the past so the genuine-lapse downgrade path would fire if allowed.
+    await registry.setEntitlement("buyer@example.com", {
+      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 5, expiresAtMs: Date.now() - 1000,
+    }, "play_store");
+    const stored = await registry.entitlementFor("buyer@example.com");
+
+    const unknownSku = await verify("not_a_real_product");
+    assert.equal(unknownSku.status, 503);
+    assert.deepEqual(await unknownSku.json(), { error: "verification_unavailable", reason: "Unknown product id" });
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), stored);
+
+    const unconfigured: Env = { ...env, GOOGLE_SERVICE_ACCOUNT_JSON: undefined };
+    const notConfigured = await verify("safetylog_pro_monthly_99", unconfigured);
+    assert.equal(notConfigured.status, 503);
+    assert.deepEqual(await notConfigured.json(), { error: "verification_unavailable", reason: "Play verification is not configured" });
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), stored);
+
+    const malformed: Env = { ...env, GOOGLE_SERVICE_ACCOUNT_JSON: "{not json" };
+    const malformedRes = await verify("safetylog_pro_monthly_99", malformed);
+    assert.equal(malformedRes.status, 503);
+    assert.equal((await malformedRes.json() as { error: string; reason: string }).reason, "Malformed service account configuration");
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), stored);
+
+    const invalid: Env = { ...env, GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({ client_email: "", private_key: "" }) };
+    const invalidRes = await verify("safetylog_pro_monthly_99", invalid);
+    assert.equal(invalidRes.status, 503);
+    assert.equal((await invalidRes.json() as { error: string; reason: string }).reason, "Invalid service account configuration");
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), stored);
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetPlayAccessTokenCache();
+  }
+});
+
+test("/v1/purchases/verify preserves lifetime AD_FREE across a Pro subscription lapse", async () => {
+  const kv = fakeKv();
+  const env: Env = { ...makeEnv(kv, "owner@example.com"), GOOGLE_SERVICE_ACCOUNT_JSON: serviceAccountJson() };
+  const registry = new Registry(kv, ["owner@example.com"]);
+  const userToken = await issueSnapshot(claims({
+    sub: "google-sub-5", email: "buyer@example.com", role: "USER", tier: "FREE", effectiveTier: "FREE",
+  }), env);
+
+  const originalFetch = globalThis.fetch;
+  let playBody: Record<string, unknown> = {};
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    if (String(input).includes("oauth2.googleapis.com/token")) {
+      return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+    }
+    return new Response(JSON.stringify(playBody), { status: 200 });
+  }) as typeof fetch;
+  resetPlayAccessTokenCache();
+  try {
+    const verify = (token: string, productId: string) =>
+      req(env, "/v1/purchases/verify", "POST", { purchaseToken: token, productId }, userToken);
+
+    // Lifetime AD_FREE purchase.
+    playBody = { purchaseState: 0 };
+    const adFree = await verify("tok-adfree", "safetylog_adfree_299");
+    assert.equal(adFree.status, 200);
+    assert.equal((await adFree.json() as { tier: string }).tier, "AD_FREE");
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+      tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 5, hasAdFree: true,
+    });
+
+    // A later Pro subscription keeps the lifetime AD_FREE marker.
+    playBody = {
+      subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+      lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2030-01-01T00:00:00.000Z" }],
+    };
+    const pro = await verify("tok-pro", "safetylog_pro_monthly_99");
+    assert.equal(pro.status, 200);
+    assert.equal((await pro.json() as { tier: string }).tier, "INDIVIDUAL_PRO");
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 5,
+      expiresAtMs: Date.parse("2030-01-01T00:00:00.000Z"), hasAdFree: true,
+    });
+
+    // Pro lapses: re-verifying the bound Pro token after the stored expiry passes falls back to AD_FREE.
+    await registry.setEntitlement("buyer@example.com", {
+      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 5, expiresAtMs: Date.now() - 1000, hasAdFree: true,
+    }, "play_store");
+    playBody = {
+      subscriptionState: "SUBSCRIPTION_STATE_EXPIRED",
+      lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2020-01-01T00:00:00.000Z" }],
+    };
+    const lapsed = await verify("tok-pro", "safetylog_pro_monthly_99");
+    assert.equal(lapsed.status, 402);
+    assert.equal((await lapsed.json() as { code: string }).code, "not_entitled");
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+      tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 5, hasAdFree: true,
+    });
+    const snapshot = await registry.claimsFor({ email: "buyer@example.com", subject: "google-sub-5", name: null }, 900);
+    assert.equal(snapshot.tier, "AD_FREE");
+    assert.equal(snapshot.effectiveTier, "AD_FREE");
+    assert.equal(snapshot.paymentStatus, "ACTIVE");
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetPlayAccessTokenCache();
+  }
+});
+
+test("/v1/purchases/verify: expired Pro does not block AD_FREE; mismatch keeps entitlement; Play 404/410 downgrade", async () => {
+  const kv = fakeKv();
+  const env: Env = { ...makeEnv(kv, "owner@example.com"), GOOGLE_SERVICE_ACCOUNT_JSON: serviceAccountJson() };
+  const registry = new Registry(kv, ["owner@example.com"]);
+  const userToken = await issueSnapshot(claims({
+    sub: "google-sub-6", email: "buyer@example.com", role: "USER", tier: "FREE", effectiveTier: "FREE",
+  }), env);
+
+  const originalFetch = globalThis.fetch;
+  let playStatus = 200;
+  let playBody: Record<string, unknown> = {};
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    if (String(input).includes("oauth2.googleapis.com/token")) {
+      return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+    }
+    return new Response(JSON.stringify(playBody), { status: playStatus });
+  }) as typeof fetch;
+  resetPlayAccessTokenCache();
+  try {
+    const verify = (token: string, productId: string) =>
+      req(env, "/v1/purchases/verify", "POST", { purchaseToken: token, productId }, userToken);
+
+    // An expired-but-stored-ACTIVE Pro must not block buying lifetime AD_FREE.
+    await registry.setEntitlement("buyer@example.com", {
+      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 5, expiresAtMs: Date.now() - 1000,
+    }, "play_store");
+    playBody = { purchaseState: 0 };
+    const adFree = await verify("tok-adfree", "safetylog_adfree_299");
+    assert.equal(adFree.status, 200);
+    assert.equal((await adFree.json() as { tier: string }).tier, "AD_FREE");
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+      tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 5, hasAdFree: true,
+    });
+
+    // Bind a Pro token, then force the stored expiry into the past to exercise genuine verdicts.
+    playBody = {
+      subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+      lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2030-01-01T00:00:00.000Z" }],
+    };
+    assert.equal((await verify("tok-pro", "safetylog_pro_monthly_99")).status, 200);
+    const resetToLapsedPro = () => registry.setEntitlement("buyer@example.com", {
+      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 5, expiresAtMs: Date.now() - 1000, hasAdFree: true,
+    }, "play_store");
+
+    // Product mismatch is a 402 verdict but not a lapse, so the stored entitlement is left alone.
+    await resetToLapsedPro();
+    const lapsedPro = await registry.entitlementFor("buyer@example.com");
+    playBody = {
+      subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+      lineItems: [{ productId: "some_other_sku", expiryTime: "2030-01-01T00:00:00.000Z" }],
+    };
+    const mismatch = await verify("tok-pro", "safetylog_pro_monthly_99");
+    assert.equal(mismatch.status, 402);
+    const mismatchBody = await mismatch.json() as { error: string; code: string };
+    assert.equal(mismatchBody.error, "purchase_not_entitled");
+    assert.equal(mismatchBody.code, "product_mismatch");
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), lapsedPro);
+
+    // Play 404 and 410 are authoritative not_found verdicts and do downgrade (to AD_FREE when owned).
+    for (const status of [404, 410]) {
+      await resetToLapsedPro();
+      playStatus = status;
+      playBody = {};
+      const gone = await verify("tok-pro", "safetylog_pro_monthly_99");
+      assert.equal(gone.status, 402, `Play ${status} maps to 402 not_found`);
+      const goneBody = await gone.json() as { error: string; code: string };
+      assert.equal(goneBody.error, "purchase_not_entitled");
+      assert.equal(goneBody.code, "not_found");
+      assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+        tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 5, hasAdFree: true,
+      });
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetPlayAccessTokenCache();
+  }
+});
+
+test("numeric env config falls back on blank or non-numeric values and clamps", async () => {
+  const base = makeEnv();
+  const blank: Env = {
+    ...base, SNAPSHOT_TTL_SECONDS: "   ", REFRESH_GRACE_SECONDS: "", AUTH_RATE_LIMIT_MAX: " ", AUTH_RATE_LIMIT_WINDOW_SECONDS: "",
+  };
+  assert.equal(ttlSeconds(blank), 900);
+  assert.equal(refreshGraceSeconds(blank), 86400);
+  assert.deepEqual(authRateLimitConfig(blank), { max: 20, windowSeconds: 60 });
+
+  const nonNumeric: Env = {
+    ...base, SNAPSHOT_TTL_SECONDS: "15m", REFRESH_GRACE_SECONDS: "soon",
+    AUTH_RATE_LIMIT_MAX: "many", AUTH_RATE_LIMIT_WINDOW_SECONDS: "1e999",
+  };
+  assert.equal(ttlSeconds(nonNumeric), 900);
+  assert.equal(refreshGraceSeconds(nonNumeric), 86400);
+  assert.deepEqual(authRateLimitConfig(nonNumeric), { max: 20, windowSeconds: 60 });
+
+  const lowerClamp: Env = {
+    ...base, SNAPSHOT_TTL_SECONDS: "1", REFRESH_GRACE_SECONDS: "5",
+    AUTH_RATE_LIMIT_MAX: "0", AUTH_RATE_LIMIT_WINDOW_SECONDS: "1",
+  };
+  assert.equal(ttlSeconds(lowerClamp), 60);
+  assert.equal(refreshGraceSeconds(lowerClamp), 60);
+  assert.deepEqual(authRateLimitConfig(lowerClamp), { max: 1, windowSeconds: 10 });
+
+  const upperClamp: Env = {
+    ...base, SNAPSHOT_TTL_SECONDS: "999999", REFRESH_GRACE_SECONDS: "99999999",
+    AUTH_RATE_LIMIT_MAX: "50000", AUTH_RATE_LIMIT_WINDOW_SECONDS: "99999",
+  };
+  assert.equal(ttlSeconds(upperClamp), 86400);
+  assert.equal(refreshGraceSeconds(upperClamp), 604800);
+  assert.deepEqual(authRateLimitConfig(upperClamp), { max: 10000, windowSeconds: 3600 });
+
+  // Behaviourally: blank vars must give a full 900s snapshot and the default 20-request allowance,
+  // not Number("") === 0 (instant expiry / lockout after one request).
+  const kv = fakeKv();
+  const env: Env = {
+    ...makeEnv(kv, "owner@example.com"),
+    SNAPSHOT_TTL_SECONDS: "", AUTH_RATE_LIMIT_MAX: "", AUTH_RATE_LIMIT_WINDOW_SECONDS: "",
+  };
+  await setCredential(kv, "tech@example.com", "password1234", "USER");
+  const signIn = () => req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "password1234" }, undefined, { "CF-Connecting-IP": "203.0.113.50" });
+  const first = await signIn();
+  assert.equal(first.status, 200);
+  assert.equal((await signIn()).status, 200, "default allowance is 20, not 1");
+  const payload = await readSnapshot((await first.json() as { snapshot: string }).snapshot, env);
+  assert.equal((payload?.exp ?? 0) - (payload?.iat ?? 0), 900);
 });
 
 test("/v1/purchases/verify does not downgrade a bound entitlement whose stored expiry is still in the future", async () => {
@@ -654,6 +955,9 @@ test("/v1/purchases/verify does not downgrade a bound entitlement whose stored e
       playState = state;
       const res = await verify("tok-keep");
       assert.equal(res.status, 402, `${state} still reports purchase_not_entitled`);
+      const body = await res.json() as { error: string; code: string };
+      assert.equal(body.error, "purchase_not_entitled");
+      assert.equal(body.code, "not_entitled");
       assert.deepEqual(await registry.entitlementFor("buyer@example.com"), stored, `${state} must not downgrade`);
     }
   } finally {

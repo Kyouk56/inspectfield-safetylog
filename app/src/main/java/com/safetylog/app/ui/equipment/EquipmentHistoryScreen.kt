@@ -42,6 +42,7 @@ import com.safetylog.app.data.model.EquipmentItem
 import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.SafetyBannerAd
 import com.safetylog.app.ui.components.rememberAuthoritativeRole
+import com.safetylog.app.ui.components.rememberEffectiveAdFree
 import com.safetylog.app.ui.theme.*
 import com.safetylog.app.util.InspectionPdfGenerator
 import com.safetylog.app.util.TestControls
@@ -75,7 +76,8 @@ fun EquipmentHistoryScreen(
     val isDark = MaterialTheme.colorScheme.background == DarkSurfaceBase
 
     val canShare by billingRepository.canShareBetweenAccounts.collectAsStateWithLifecycle()
-    val isAdFree by billingRepository.isAdFree.collectAsStateWithLifecycle()
+    val localIsAdFree by billingRepository.isAdFree.collectAsStateWithLifecycle()
+    val isAdFree = rememberEffectiveAdFree(localIsAdFree)
     val currentTier by billingRepository.currentTier.collectAsStateWithLifecycle()
     val enterpriseSeats by billingRepository.enterpriseSeats.collectAsStateWithLifecycle()
     val paymentStatus by billingRepository.paymentStatus.collectAsStateWithLifecycle()

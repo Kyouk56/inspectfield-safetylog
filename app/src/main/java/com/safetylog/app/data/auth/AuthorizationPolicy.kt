@@ -74,4 +74,16 @@ object AuthorizationPolicy {
         snapshot: AuthorizationSnapshot?,
         localRole: UserRole?
     ): UserRole = if (serverConfigured && snapshot != null) snapshot.role else localRole ?: UserRole.USER
+
+    /**
+     * Ad-free banner gating for read-only screens: the signed snapshot's effective tier
+     * wins whenever the server is configured and a snapshot is cached (a server-provisioned
+     * paid tier must hide ads even before any local Play purchase is recorded, and a
+     * lapsed server tier must show them); otherwise the local billing flag applies.
+     */
+    fun resolveEffectiveAdFree(
+        serverConfigured: Boolean,
+        snapshot: AuthorizationSnapshot?,
+        localAdFree: Boolean
+    ): Boolean = if (serverConfigured && snapshot != null) snapshot.effectiveTier.isAdFree else localAdFree
 }

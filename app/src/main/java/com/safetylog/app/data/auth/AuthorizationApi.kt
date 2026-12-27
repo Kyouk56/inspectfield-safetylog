@@ -86,10 +86,18 @@ class HttpAuthorizationTransport(baseUrl: String) : AuthorizationTransport {
 /** Typed client for the SafetyLog authorization worker. Never parses client-provided roles. */
 class AuthorizationApi(private val transport: AuthorizationTransport) {
 
-    suspend fun exchange(idToken: String, nonce: String?): ApiResult<String> {
+    /**
+     * Exchanges a verified Google ID token for a signed snapshot. The server binds the
+     * credential to the nonce the app generated for the sign-in request, so a blank nonce
+     * can never verify; fail locally instead of sending a request that cannot pass.
+     */
+    suspend fun exchange(idToken: String, nonce: String): ApiResult<String> {
+        if (nonce.isBlank()) {
+            return ApiResult.InvalidResponse("Google sign-in nonce is required for token exchange")
+        }
         val body = JSONObject()
             .put("idToken", idToken)
-            .apply { if (!nonce.isNullOrBlank()) put("nonce", nonce) }
+            .put("nonce", nonce)
             .toString()
         return safeRequest("POST", "/v1/auth/exchange", body, null)
     }

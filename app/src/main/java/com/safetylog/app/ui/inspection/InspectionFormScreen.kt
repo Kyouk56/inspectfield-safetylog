@@ -31,6 +31,7 @@ import com.safetylog.app.domain.ChecklistRegistry
 import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.SafetyBannerAd
 import com.safetylog.app.ui.components.SignaturePad
+import com.safetylog.app.ui.components.rememberEffectiveAdFree
 import com.safetylog.app.ui.theme.*
 import java.io.File
 import java.io.FileOutputStream
@@ -54,6 +55,9 @@ fun InspectionFormScreen(
     onNavigateBack: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    // uiState.isAdFree already folds in the signed snapshot; re-resolving here keeps the
+    // banner consistent with the other screens sharing rememberEffectiveAdFree.
+    val isAdFree = rememberEffectiveAdFree(uiState.isAdFree)
     val snackbarHostState = remember { SnackbarHostState() }
     val isDark = MaterialTheme.colorScheme.background == DarkSurfaceBase
     val context = LocalContext.current
@@ -158,9 +162,9 @@ fun InspectionFormScreen(
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
-            if (!uiState.isAdFree) {
+            if (!isAdFree) {
                 SafetyBannerAd(
-                    isAdFree = uiState.isAdFree,
+                    isAdFree = isAdFree,
                     onRemoveAdsClicked = viewModel::openPaywall
                 )
             }

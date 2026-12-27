@@ -98,6 +98,31 @@ class PlayBillingAndPolicyTest {
     }
 
     @Test
+    fun testManifestDoesNotRequestCameraPermission() {
+        // The privacy policy states the app does not request CAMERA; the manifest must agree.
+        val candidates = listOf(
+            File("src/main/AndroidManifest.xml"),
+            File("app/src/main/AndroidManifest.xml"),
+            File("../app/src/main/AndroidManifest.xml")
+        )
+        val activeManifest = candidates.firstOrNull { it.exists() }
+        assertNotNull("AndroidManifest.xml must exist in one of the candidate locations", activeManifest)
+        val manifest = activeManifest!!.readText()
+        assertFalse(
+            "Manifest must not request android.permission.CAMERA",
+            manifest.contains("android.permission.CAMERA")
+        )
+        assertFalse(
+            "Manifest must not declare a uses-permission entry mentioning camera",
+            Regex("<uses-permission[^>]*camera", RegexOption.IGNORE_CASE).containsMatchIn(manifest)
+        )
+        assertTrue(
+            "Manifest keeps the optional camera hardware feature (file-picker photos only)",
+            manifest.contains("android.hardware.camera")
+        )
+    }
+
+    @Test
     fun testHostedHtmlPrivacyPolicyDisclosures() {
         val htmlCandidates = listOf(
             File("../docs/index.html"),

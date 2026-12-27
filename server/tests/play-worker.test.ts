@@ -16,12 +16,26 @@ test("Play verification rejects invalid service account configuration", async ()
   const result = await verifyPlayPurchase(JSON.stringify({ client_email: "", private_key: "" }), "pkg", "token", "safetylog_pro_monthly_99");
   assert.equal(result.entitled, false);
   assert.match(result.reason ?? "", /Invalid service account/);
+  assert.equal(result.code, undefined, "misconfiguration is unavailable, not a purchase verdict");
 });
 
 test("Play verification rejects unknown product ids", async () => {
   const result = await verifyPlayPurchase(makeServiceAccount(), "pkg", "token", "not_a_sku");
   assert.equal(result.entitled, false);
   assert.match(result.reason ?? "", /Unknown product/);
+  assert.equal(result.code, undefined);
+});
+
+test("Play verification treats missing configuration and malformed JSON as unavailable, not a verdict", async () => {
+  const unconfigured = await verifyPlayPurchase(undefined, "pkg", "token", "safetylog_pro_monthly_99");
+  assert.equal(unconfigured.entitled, false);
+  assert.match(unconfigured.reason ?? "", /not configured/);
+  assert.equal(unconfigured.code, undefined);
+
+  const malformed = await verifyPlayPurchase("{not json", "pkg", "token", "safetylog_pro_monthly_99");
+  assert.equal(malformed.entitled, false);
+  assert.match(malformed.reason ?? "", /Malformed service account/);
+  assert.equal(malformed.code, undefined);
 });
 
 test("Play subscriptionsv2 requires expected productId in lineItems", async () => {
@@ -47,6 +61,7 @@ test("Play subscriptionsv2 requires expected productId in lineItems", async () =
     const result = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-1", "safetylog_pro_monthly_99");
     assert.equal(result.entitled, false);
     assert.match(result.reason ?? "", /product mismatch/i);
+    assert.equal(result.code, "product_mismatch");
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -160,6 +175,7 @@ test("Play subscriptionsv2 maps ACTIVE and IN_GRACE_PERIOD and reads the matchin
       const ended = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-ended", "safetylog_pro_monthly_99");
       assert.equal(ended.entitled, false);
       assert.match(ended.reason ?? "", /not active/i);
+      assert.equal(ended.code, "not_entitled");
     } finally {
       endedMock.restore();
     }
@@ -242,6 +258,7 @@ test("Play subscriptionsv2 keeps a CANCELED subscription entitled until the line
       try {
         const held = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-hold", "safetylog_pro_monthly_99");
         assert.equal(held.entitled, false, `${state} must not be entitled`);
+        assert.equal(held.code, "not_entitled");
       } finally {
         holdMock.restore();
       }
@@ -265,6 +282,7 @@ test("Play verification rejects an obfuscatedAccountId that does not match the c
     const mismatch = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-1", "safetylog_pro_monthly_99", expected);
     assert.equal(mismatch.entitled, false);
     assert.equal(mismatch.reason, "Account mismatch");
+    assert.equal(mismatch.code, "account_mismatch");
     assert.equal(mismatch.accountMismatch, true);
   } finally {
     mock.restore();
@@ -307,6 +325,7 @@ test("Play verification rejects an obfuscatedAccountId that does not match the c
     const mismatch = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-4", "safetylog_adfree_299", expected);
     assert.equal(mismatch.entitled, false);
     assert.equal(mismatch.reason, "Account mismatch");
+    assert.equal(mismatch.code, "account_mismatch");
     const unbound = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-4", "safetylog_adfree_299");
     assert.equal(unbound.entitled, true, "no expected account id skips the check");
   } finally {
@@ -358,5 +377,35 @@ test("Play 401 on a freshly issued token is not retried", async () => {
     assert.equal(mock.playAuth.length, 1);
   } finally {
     mock.restore();
+  }
+});
+
+test("Play 404 and 410 report a not_found verdict instead of throwing", async () => {
+  resetPlayAccessTokenCache();
+  for (const status of [404, 410]) {
+    const mock = mockPlay({ purchase: {}, playResponses: [{ status }] });
+    try {
+      const result = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-gone", "safetylog_pro_monthly_99");
+      assert.equal(result.entitled, false, `Play ${status}`);
+      assert.equal(result.reason, "Purchase not found");
+      assert.equal(result.code, "not_found");
+    } finally {
+      mock.restore();
+      resetPlayAccessTokenCache();
+    }
+  }
+});
+
+test("Play one-time products in any purchaseState other than 0 are not_entitled", async () => {
+  resetPlayAccessTokenCache();
+  const mock = mockPlay({ purchase: { purchaseState: 1 } });
+  try {
+    const result = await verifyPlayPurchase(makeServiceAccount(), "pkg", "tok-canceled-product", "safetylog_adfree_299");
+    assert.equal(result.entitled, false);
+    assert.equal(result.reason, "Product was not purchased");
+    assert.equal(result.code, "not_entitled");
+  } finally {
+    mock.restore();
+    resetPlayAccessTokenCache();
   }
 });

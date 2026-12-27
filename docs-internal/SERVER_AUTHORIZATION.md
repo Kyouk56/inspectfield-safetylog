@@ -130,6 +130,20 @@ Server-side hardening on these routes (all fail closed):
   `expiryTime` and `GRACE_PERIOD` state; cancel-at-period-end (`SUBSCRIPTION_STATE_CANCELED`
   with a future expiry) stays entitled (`ACTIVE`) until Play's expiry, and paid access is
   dropped once that expiry passes.
+- `/v1/purchases/verify` refusal contract: `402 {error: "purchase_not_entitled", code, reason}`
+  for genuine purchase verdicts (`code`: `not_entitled`, `not_found` for Play 404/410,
+  `product_mismatch`, `account_mismatch`); `403 purchase_token_replay` for a token bound to
+  another account; `503 {error: "verification_unavailable", reason}` when our own
+  configuration is missing/broken (unconfigured/malformed/invalid service account, unknown
+  product id) — a `503` never modifies the stored entitlement. Only `not_entitled`/`not_found`
+  on a bound token with a lapsed stored expiry can downgrade.
+- Lifetime `AD_FREE` is stored as `hasAdFree` on the entitlement record (not a snapshot claim).
+  It survives a later Pro/Enterprise purchase and a Pro lapse/expiry: the downgrade writes
+  `AD_FREE/ACTIVE`, an expired recurring record with `hasAdFree` reports `tier` and
+  `effectiveTier` `AD_FREE` with `paymentStatus: CANCELLED`, and an already-expired stored Pro
+  no longer blocks a new `AD_FREE` purchase.
+- Request bodies are capped at 512 KiB of UTF-8 bytes (fits a 500-member roster at the field
+  caps); numeric env vars that are blank or non-numeric fall back to their defaults.
 
 ## Offline behavior
 

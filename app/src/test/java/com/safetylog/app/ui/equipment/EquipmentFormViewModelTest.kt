@@ -3,6 +3,8 @@ package com.safetylog.app.ui.equipment
 import com.safetylog.app.data.dao.EquipmentDao
 import com.safetylog.app.data.dao.EquipmentWithLatestInspection
 import com.safetylog.app.data.model.EquipmentItem
+import com.safetylog.app.domain.ChecklistRegistry
+import com.safetylog.app.util.ReviewSchedule
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -98,9 +100,80 @@ class EquipmentFormViewModelTest {
         assertEquals("Automated External Defibrillator", vm.uiState.value.assignedChecklist)
     }
 
+    @Test
+    fun newAssetDefaultChecklistMatchesClassifierForDefaultType() {
+        val state = EquipmentFormUiState()
+        assertEquals(
+            ChecklistRegistry.getChecklistForType(state.equipmentType).categoryName,
+            state.assignedChecklist
+        )
+        assertEquals("Fire Extinguisher", state.assignedChecklist)
+    }
+
+    @Test
+    fun existingAssetWithBlankReviewDateUsesItsOwnFrequency() {
+        val dao = FakeEquipmentDao(
+            mutableListOf(
+                EquipmentItem(
+                    id = 9L,
+                    tagId = "FE-9",
+                    locationDescription = "Dock",
+                    equipmentType = "10lb ABC Dry Chemical",
+                    reviewFrequency = "Quarterly",
+                    assignedReviewDate = ""
+                )
+            )
+        )
+        val vm = EquipmentFormViewModel(9L, dao, null, canMutate = { true })
+        assertEquals("Quarterly", vm.uiState.value.reviewFrequency)
+        assertEquals(ReviewSchedule.nextReview("Quarterly").first, vm.uiState.value.assignedReviewDate)
+    }
+
+    @Test
+    fun saveWithoutVerifiedSessionIsRejectedWithClearMessage() {
+        val dao = FakeEquipmentDao()
+        val vm = EquipmentFormViewModel(null, dao, null, canMutate = { false })
+        vm.onTagIdChanged("FE-100")
+        vm.onLocationChanged("Main Hallway")
+
+        vm.saveEquipment()
+
+        assertEquals(EquipmentFormViewModel.MUTATION_BLOCKED_MESSAGE, vm.uiState.value.errorMessage)
+        assertTrue(
+            "message must tell the user to reconnect and sign in",
+            vm.uiState.value.errorMessage!!.contains("Reconnect and sign in")
+        )
+        assertFalse(vm.uiState.value.isSavedSuccess)
+        assertTrue("nothing may be persisted without a verified session", dao.items().isEmpty())
+    }
+
+    @Test
+    fun duplicateTagShowsFriendlyErrorInsteadOfPersisting() {
+        val dao = FakeEquipmentDao(
+            mutableListOf(
+                EquipmentItem(
+                    id = 3L,
+                    tagId = "FE-1",
+                    locationDescription = "East Hallway",
+                    equipmentType = "10lb ABC Dry Chemical"
+                )
+            )
+        )
+        val vm = EquipmentFormViewModel(null, dao, null, canMutate = { true })
+        vm.onTagIdChanged("  fe-1 ")
+        vm.onLocationChanged("West Hallway")
+
+        vm.saveEquipment()
+
+        assertEquals("Tag ID 'FE-1' is already registered.", vm.uiState.value.errorMessage)
+        assertEquals("duplicate save must not insert a second row", 1, dao.items().size)
+        assertFalse(vm.uiState.value.isSavedSuccess)
+    }
+
     private class FakeEquipmentDao(
         private val items: MutableList<EquipmentItem> = mutableListOf()
     ) : EquipmentDao {
+        fun items(): List<EquipmentItem> = items
         override fun getEquipmentSummaries(): Flow<List<EquipmentWithLatestInspection>> = flowOf(emptyList())
         override suspend fun upsertEquipment(item: EquipmentItem): Long {
             items.add(item)

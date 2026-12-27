@@ -14,7 +14,6 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -50,9 +49,14 @@ fun SignaturePad(
     val coroutineScope = rememberCoroutineScope()
     val paths = remember { mutableStateListOf<Path>() }
     var currentPath by remember { mutableStateOf<Path?>(null) }
-    // Kept across configuration changes so a rotation does not drop the captured state.
-    var isConfirmed by rememberSaveable { mutableStateOf(false) }
+    // Confirmation lives only for this composition. After process death a restored pad could
+    // otherwise show "Signature Captured" while the ViewModel's signaturePath is null; the
+    // ViewModel path is the single source of truth for a captured signature.
+    var isConfirmed by remember { mutableStateOf(false) }
     val hasExistingSignature = !existingSignaturePath.isNullOrBlank()
+    LaunchedEffect(existingSignaturePath) {
+        if (existingSignaturePath.isNullOrBlank()) isConfirmed = false
+    }
     val isCaptured = isConfirmed || hasExistingSignature
     var drawTrigger by remember { mutableLongStateOf(0L) }
     var canvasSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }

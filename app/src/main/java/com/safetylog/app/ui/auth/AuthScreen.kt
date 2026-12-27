@@ -27,6 +27,7 @@ import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.PrivacyPolicyDialog
 import com.safetylog.app.ui.components.SafetyBannerAd
 import com.safetylog.app.ui.components.rememberAuthoritativeRole
+import com.safetylog.app.ui.components.rememberEffectiveAdFree
 import com.safetylog.app.ui.theme.*
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -38,6 +39,7 @@ fun AuthScreen(
     onNavigateBack: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val isAdFree = rememberEffectiveAdFree(uiState.isAdFree)
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
     var showCorporateSsoInput by remember { mutableStateOf(false) }
@@ -129,9 +131,9 @@ fun AuthScreen(
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
-            if (!uiState.isAdFree) {
+            if (!isAdFree) {
                 SafetyBannerAd(
-                    isAdFree = uiState.isAdFree,
+                    isAdFree = isAdFree,
                     onRemoveAdsClicked = { showPaywall = true }
                 )
             }

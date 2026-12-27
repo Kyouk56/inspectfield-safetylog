@@ -105,8 +105,16 @@ class InspectionViewModel(
                 _uiState.update { it.copy(userRole = role) }
             }
         }
+        // Ad-free gating follows the signed snapshot when the server is configured, so a
+        // server-provisioned or lapsed tier is reflected without a local Play purchase.
         viewModelScope.launch {
-            billingRepository.isAdFree.collect { adFree ->
+            combine(billingRepository.isAdFree, authorizationRepository.snapshot) { localAdFree, signed ->
+                AuthorizationPolicy.resolveEffectiveAdFree(
+                    serverConfigured = ServerAuthorization.isConfigured,
+                    snapshot = signed,
+                    localAdFree = localAdFree
+                )
+            }.collect { adFree ->
                 _uiState.update { it.copy(isAdFree = adFree) }
             }
         }
@@ -195,8 +203,12 @@ class InspectionViewModel(
         _uiState.update { it.copy(errorMessage = null) }
     }
 
-    private fun calculateNextReviewDate(frequency: String): Pair<String, Long> =
-        ReviewSchedule.nextReview(frequency)
+    /** Next due date + timestamp honouring the asset's configured review time of day. */
+    private fun calculateNextReviewForAsset(equipment: EquipmentItem): Pair<String, Long> =
+        ReviewSchedule.nextReviewForAsset(
+            frequency = equipment.reviewFrequency,
+            assignedReviewTime = equipment.assignedReviewTime
+        )
 
     fun saveInspection(forcedSignaturePath: String? = null) {
         val currentState = _uiState.value
@@ -258,7 +270,7 @@ class InspectionViewModel(
 
                 // Automatically advance asset's next review date according to assigned frequency
                 if (currentEq != null) {
-                    val (nextDate, nextTimestamp) = calculateNextReviewDate(currentEq.reviewFrequency)
+                    val (nextDate, nextTimestamp) = calculateNextReviewForAsset(currentEq)
                     val updatedEquipment = currentEq.copy(
                         assignedReviewDate = nextDate,
                         nextReviewTimestamp = nextTimestamp
@@ -325,9 +337,19 @@ class InspectionViewModel(
 
     fun launchBillingFlow(activity: android.app.Activity, tier: com.safetylog.app.data.auth.SubscriptionTier = com.safetylog.app.data.auth.SubscriptionTier.INDIVIDUAL_PRO, seats: Int = 1) {
         if (!launchesPlayBillingFlow(tier)) {
-            // Standard Free is a downgrade/close path, not a Play checkout: apply it locally
-            // and close the paywall without asking Play or reporting "Billing is unavailable".
-            billingRepository.setTier(SubscriptionTier.FREE)
+            // Standard Free is a downgrade/close path, not a Play checkout. Applying it
+            // locally is only safe in test builds or when no live recurring subscription
+            // exists; a release subscriber must cancel in Google Play instead.
+            if (billingRepository.hasLiveRecurringSubscription) {
+                com.safetylog.app.ui.components.openPlaySubscriptions(activity)
+                android.widget.Toast.makeText(
+                    activity,
+                    com.safetylog.app.ui.components.SUBSCRIPTION_MANAGED_BY_PLAY_TOAST,
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            } else {
+                billingRepository.setTier(SubscriptionTier.FREE)
+            }
             _uiState.update { it.copy(showPaywall = false) }
             return
         }

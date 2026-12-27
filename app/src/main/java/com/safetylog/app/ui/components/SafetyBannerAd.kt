@@ -15,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -26,6 +27,7 @@ import com.google.android.gms.ads.AdSize
 import com.google.android.gms.ads.AdView
 import com.google.android.gms.ads.LoadAdError
 import com.safetylog.app.BuildConfig
+import com.safetylog.app.util.AdMobInitializer
 import com.safetylog.app.ui.theme.SafetyAmber
 import com.safetylog.app.ui.theme.SafetyOrange
 import com.safetylog.app.ui.theme.Slate200
@@ -56,8 +58,17 @@ fun SafetyBannerAd(
 ) {
     if (isAdFree) return
 
+    val context = LocalContext.current
     var adMobLoaded by remember { mutableStateOf(false) }
     var adMobFailed by remember { mutableStateOf(false) }
+    // The ads SDK is initialized lazily here (once) rather than at app start, so a paid
+    // tier never initializes it and a lapsed subscription still gets a working banner.
+    var adsInitialized by remember { mutableStateOf(false) }
+    LaunchedEffect(isAdFree, adUnitId) {
+        if (!isAdFree) {
+            AdMobInitializer.ensureInitialized(context) { adsInitialized = true }
+        }
+    }
 
     Surface(
         modifier = modifier
@@ -83,7 +94,9 @@ fun SafetyBannerAd(
                 contentAlignment = Alignment.Center
             ) {
                 // 1. Live Google Mobile Ads AdView (always laid out at 50.dp height so AdMob never fails with 0x0 measurement)
-                if (!adMobFailed) {
+                // Built only once the SDK reports initialized; the built-in banner below
+                // covers the frames before that.
+                if (!adMobFailed && adsInitialized) {
                     AndroidView(
                         modifier = Modifier
                             .fillMaxWidth()

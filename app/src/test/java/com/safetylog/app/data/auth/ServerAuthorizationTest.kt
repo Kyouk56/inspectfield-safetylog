@@ -108,9 +108,47 @@ class ServerAuthorizationTest {
                 throw java.io.IOException("Simulated network drop")
             }
         })
-        assertTrue(ioErrorApi.exchange("id", null) is ApiResult.NetworkError)
+        assertTrue(ioErrorApi.exchange("id", "nonce-123") is ApiResult.NetworkError)
         assertTrue(ioErrorApi.refresh(token) is ApiResult.NetworkError)
         assertTrue(ioErrorApi.verifyPurchase("tok", "sku", token) is ApiResult.NetworkError)
+    }
+
+    @Test
+    fun exchangeRequiresNonBlankNonceAndAlwaysSendsIt() = runBlocking {
+        val token = sign(claims())
+        val transport = FakeTransport(TransportResponse(200, "{\"snapshot\":\"$token\"}"))
+        val api = AuthorizationApi(transport)
+
+        // The server requires the nonce bound into the Google credential.
+        val blank = api.exchange("google-id-token", "   ")
+        assertTrue(blank is ApiResult.InvalidResponse)
+        assertNull("a blank nonce must not be sent to the server", transport.lastBody)
+
+        val ok = api.exchange("google-id-token", "nonce-abc")
+        assertTrue(ok is ApiResult.Success)
+        val body = JSONObject(transport.lastBody!!)
+        assertEquals("nonce-abc", body.getString("nonce"))
+        assertEquals("google-id-token", body.getString("idToken"))
+    }
+
+    @Test
+    fun adFreeGatingPrefersSignedSnapshotWhenServerConfigured() {
+        val free = AuthorizationSnapshot.parseAndVerify(
+            sign(JSONObject(claims()).put("tier", "FREE").put("effectiveTier", "FREE").toString()),
+            publicKeyBase64
+        )!!
+        val pro = AuthorizationSnapshot.parseAndVerify(
+            sign(JSONObject(claims()).put("tier", "INDIVIDUAL_PRO").put("effectiveTier", "INDIVIDUAL_PRO").toString()),
+            publicKeyBase64
+        )!!
+
+        // Server configured + snapshot cached: the snapshot beats the local billing flag.
+        assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, pro, localAdFree = false))
+        assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(true, free, localAdFree = true))
+        // No snapshot or no server: local billing flag decides.
+        assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(true, null, localAdFree = true))
+        assertTrue(AuthorizationPolicy.resolveEffectiveAdFree(false, free, localAdFree = true))
+        assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(false, pro, localAdFree = false))
     }
 
     @Test

@@ -59,6 +59,8 @@ export const MAX_TEAM_MEMBERS = 500;
 export const MAX_TEAM_MEMBER_ID_LENGTH = 128;
 export const MAX_TEAM_MEMBER_EMAIL_LENGTH = 320;
 export const MAX_TEAM_MEMBER_NAME_LENGTH = 200;
+/** Largest accepted team addedEpochMs (13 digits): keeps the field bounded in the 1 MiB roster. */
+export const MAX_ADDED_EPOCH_MS = 9_999_999_999_999;
 
 /** Claims carried inside the signed RS256 snapshot JWT. */
 export interface SnapshotPayload {

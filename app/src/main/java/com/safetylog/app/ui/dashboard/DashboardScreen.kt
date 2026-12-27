@@ -371,7 +371,12 @@ fun DashboardScreen(
             // Rejected server session: premium entitlements stay locked until re-auth.
             if (uiState.sessionRejected) {
                 item {
-                    SessionExpiredBanner(onSignInAgain = viewModel::signOut)
+                    SessionExpiredBanner(
+                        onSignInAgain = {
+                            viewModel.signOut()
+                            onNavigateToAuth()
+                        }
+                    )
                 }
             }
 

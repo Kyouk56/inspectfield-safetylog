@@ -167,6 +167,39 @@ test("registry sanitizes non-finite seat counts", async () => {
   assert.equal((await reg.entitlementFor("user@example.com")).seats, 1);
 });
 
+test("registry bounds addedEpochMs to 13 digits and falls back to now", async () => {
+  const kv = fakeKv();
+  const reg = new Registry(kv, []);
+  const before = Date.now();
+  await reg.setTeam([
+    { id: "1", email: "a@example.com", name: "A", role: "USER", isActive: true, addedEpochMs: 9_999_999_999_999 },
+    { id: "2", email: "b@example.com", name: "B", role: "USER", isActive: true, addedEpochMs: 10_000_000_000_000 },
+    { id: "3", email: "c@example.com", name: "C", role: "USER", isActive: true, addedEpochMs: -5 },
+    { id: "4", email: "d@example.com", name: "D", role: "USER", isActive: true, addedEpochMs: Number.POSITIVE_INFINITY },
+    { id: "5", email: "e@example.com", name: "E", role: "USER", isActive: true, addedEpochMs: 1700000000123.9 },
+  ]);
+  const after = Date.now();
+  const stored = await reg.getTeam();
+  assert.equal(stored[0]?.addedEpochMs, 9_999_999_999_999);
+  for (const member of stored.slice(1, 4)) {
+    assert.ok(
+      typeof member.addedEpochMs === "number" && member.addedEpochMs >= before && member.addedEpochMs <= after,
+      `${member.id} should fall back to now, got ${String(member.addedEpochMs)}`
+    );
+  }
+  assert.equal(stored[4]?.addedEpochMs, 1700000000123);
+
+  // A poisoned stored record with an out-of-range value is dropped instead of echoed in the snapshot.
+  await kv.put(`team:${await reg.sha256Hex("default")}`, JSON.stringify([
+    { id: "1", email: "a@example.com", name: "A", role: "USER", isActive: true, addedEpochMs: 1e300 },
+    { id: "2", email: "b@example.com", name: "B", role: "USER", isActive: true, addedEpochMs: 1700000000123 },
+  ]));
+  const poisoned = await reg.getTeam();
+  assert.equal(poisoned.length, 2);
+  assert.equal(poisoned[0]?.addedEpochMs, undefined);
+  assert.equal(poisoned[1]?.addedEpochMs, 1700000000123);
+});
+
 test("registry getTeam aliases team and populates missing addedEpochMs", async () => {
   const kv = fakeKv();
   const reg = new Registry(kv, []);

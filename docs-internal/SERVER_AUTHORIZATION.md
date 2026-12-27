@@ -66,7 +66,7 @@ Optional Worker `[vars]` tuning (all omitted by default; see `server/wrangler.ex
 | `AUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds (clamped 10..3600) |
 | `PURCHASE_VERIFY_RATE_LIMIT_MAX` | `20` | Max `/v1/purchases/verify` requests per account (email hash) per window, checked after request validation and before Play is called (clamped 1..10000) |
 | `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds for purchase verification (clamped 10..3600) |
-| `ALLOWED_ORIGINS` | unset (`*`) | Optional comma-separated CORS origin allowlist; unset keeps the wildcard for the mobile client (when set, responses add `Access-Control-Expose-Headers: Retry-After`) |
+| `ALLOWED_ORIGINS` | unset (`*`) | Optional comma-separated CORS origin allowlist; unset keeps the wildcard for the mobile client (every response, wildcard or allowlisted, carries `Access-Control-Expose-Headers: Retry-After`) |
 
 Then add to `gradle.properties`, or supply as environment variables / CLI `-P` properties
 (precedence: `-P` > env > `gradle.properties`) for every build that should use
@@ -126,9 +126,9 @@ Server-side hardening on these routes (all fail closed):
   within `REFRESH_GRACE_SECONDS` (default 86400 = 24h).
 - `/v1/auth/email` and `/v1/auth/exchange` are rate limited per client IP
   (`AUTH_RATE_LIMIT_MAX` default 20, clamped 1..10000 / `AUTH_RATE_LIMIT_WINDOW_SECONDS`
-  default 60, clamped 10..3600, 429 + `Retry-After`). When `ALLOWED_ORIGINS` is configured,
-  responses also carry `Access-Control-Expose-Headers: Retry-After` so browser clients can
-  read the retry hint.
+  default 60, clamped 10..3600, 429 + `Retry-After`). Every response — wildcard CORS and an
+  `ALLOWED_ORIGINS` allowlist alike — carries `Access-Control-Expose-Headers: Retry-After` so
+  browser clients can read the retry hint.
 - `/v1/purchases/verify` is rate limited per account after snapshot auth and request-body
   validation (so malformed `400`s do not burn quota), and before any Play call: the
   fixed-window bucket is keyed by the SHA-256 of the caller's (lowercased) snapshot
@@ -150,8 +150,8 @@ Server-side hardening on these routes (all fail closed):
   unavailable"`: unusable private key, Google OAuth token failure, Play 401/403/5xx after the
   single token retry, network error). A `503` — of either kind — never modifies the stored
   entitlement and never binds the token; it is never a `500`. Only `not_entitled`/`not_found`
-  on a token bound to the caller can modify the stored entitlement: a lapsed recurring tier
-  downgrades and a bound `AD_FREE` token revokes lifetime ownership (see below).
+  on a token bound to the caller can modify the stored entitlement: a recurring tier that is no
+  longer in force downgrades and a bound `AD_FREE` token revokes lifetime ownership (see below).
 - Lifetime `AD_FREE` is stored as `hasAdFree` on the entitlement record (not a snapshot claim).
   It survives a later Pro/Enterprise purchase and a Pro lapse/expiry: the downgrade writes
   `AD_FREE/ACTIVE`, and an already-expired stored Pro no longer blocks a new `AD_FREE`
@@ -162,31 +162,44 @@ Server-side hardening on these routes (all fail closed):
   `INDIVIDUAL_PRO` / `ENTERPRISE` that falls back to the lifetime product reports
   `tier: AD_FREE, effectiveTier: AD_FREE, paymentStatus: CANCELLED` (and a
   `{tier: FREE, paymentStatus: CANCELLED, hasAdFree: true}` or
-  `{tier: AD_FREE, paymentStatus: CANCELLED}` record snaps to `AD_FREE`). A recurring tier is
-  reported as `tier` only while it is the effective tier; an expired recurring record without
-  the lifetime product keeps its stored `tier` (`INDIVIDUAL_PRO` / `ENTERPRISE`) with
-  `effectiveTier: FREE`. A lapsed expiry masks `paymentStatus` to `CANCELLED` only when the
-  stored status was entitled (`ACTIVE` / `GRACE_PERIOD`); a stored `PAYMENT_FAILED` is reported
-  as-is.
+  `{tier: AD_FREE, paymentStatus: CANCELLED}` record snaps to `AD_FREE`). `tier` is the realized
+  tier except that an expired recurring record without lifetime AD_FREE keeps its stored
+  `tier` (`INDIVIDUAL_PRO` / `ENTERPRISE`) for display with `effectiveTier: FREE`. A lapsed
+  expiry masks `paymentStatus` to `CANCELLED` only when the stored status was entitled
+  (`ACTIVE` / `GRACE_PERIOD`); a stored `PAYMENT_FAILED` is retained and reported as-is (as is a
+  stored `CANCELLED`).
+  One in-force predicate (`recurringInForce()`, `server/src/index.ts`) governs every Play write
+  path: a recurring tier is in force while its stored status is `ACTIVE`/`GRACE_PERIOD` and it
+  has no expiry (an admin-granted tier) or an expiry still in the future. A `not_entitled` /
+  `not_found` verdict therefore downgrades only a recurring tier that is no longer in force, and
+  an admin-granted tier with no expiry is never wiped by a Play `ON_HOLD`/`PAUSED` report.
   Ownership is revocable: re-verifying a bound `AD_FREE` token that Play reports as
-  `not_entitled` / `not_found` (refund or revocation) clears `hasAdFree` — an active/grace
-  recurring tier that has not expired survives with the marker removed, otherwise the record
-  becomes `{tier: FREE, paymentStatus: CANCELLED}` with the stored seat count. A Pro token
-  lapse never clears a still-owned lifetime `AD_FREE` (it downgrades to `AD_FREE`).
+  `not_entitled` / `not_found` (refund or revocation) clears `hasAdFree` — a recurring tier in
+  force (ACTIVE/GRACE_PERIOD with no expiry or a future one) survives with the marker removed,
+  otherwise the record becomes `{tier: FREE, paymentStatus: CANCELLED}` with the stored seat
+  count. A Pro token lapse never clears a still-owned lifetime `AD_FREE` (it downgrades to
+  `AD_FREE`).
   Verifying `AD_FREE` while a recurring tier is in force only records the marker (tier, status,
   seats and expiry are left alone); `POST /v1/admin/entitlement` preserves the marker on
   `AD_FREE` or recurring writes, and an admin write of `tier: FREE` deliberately revokes
-  lifetime ownership (no marker is stored). When it rewrites the same recurring tier it also
-  carries the stored `expiresAtMs` forward (a seat/status edit cannot strip a subscription's
-  expiry); changing tier clears the stale expiry. Purchase grants and lapse downgrades use the
-  stored seat count, not the caller snapshot's.
+  lifetime ownership (no marker is stored). That revocation lasts until the next successful Play
+  verification: re-verifying an owned `safetylog_adfree_299` purchase grants `AD_FREE`/
+  `hasAdFree` again, so a durable revocation requires refunding/revoking the Play purchase (the
+  next re-verification of that bound token then clears ownership). When it rewrites the same
+  recurring tier it also carries the stored `expiresAtMs` forward (a seat/status edit cannot
+  strip a subscription's expiry); changing tier clears the stale expiry. Purchase grants and
+  lapse downgrades use the stored seat count, not the caller snapshot's.
 - Request bodies are capped at 1 MiB of UTF-8 bytes (fits a 500-member roster at the field
-  caps, ~991 KiB worst case with 3-byte CJK characters in every field); the count is taken
-  while the body streams, so a missing or understated `Content-Length` cannot smuggle a larger
-  body, and a body past the cap gets `400 bad_request`. Team member `id`/`name`/`email` values
-  with C0 control characters (`\u0000-\u001F`, `\u007F`) or lone UTF-16 surrogates are rejected
-  (`400 invalid_members`), so JSON escaping (`\uXXXX`, 6 bytes per unit) can never expand a
-  max-length roster past the cap. Numeric env vars that are blank or
+  caps: the tested roster with 3-byte CJK characters in every field is ≈976 KiB, and the worst
+  case with every bounded field at its cap — longest role, 13-digit `addedEpochMs` — is
+  ≈998 KiB, still under 1 MiB); the count is taken while the body streams, so a missing or
+  understated `Content-Length` cannot smuggle a larger body, and a body past the cap gets
+  `400 bad_request`. Team member `id`/`name`/`email` values with C0 control characters
+  (`\u0000-\u001F`, `\u007F`) or lone UTF-16 surrogates are rejected (`400 invalid_members`), so
+  JSON escaping (`\uXXXX`, 6 bytes per unit) can never expand a max-length roster past the cap;
+  `addedEpochMs`, when supplied, must be a finite number in `0..9_999_999_999_999` (13 digits,
+  else `400 invalid_members`), and an absent/null value or an out-of-range value written
+  straight to the registry falls back to the current time. Numeric env vars that are blank or
   non-numeric fall back to their defaults; rate-limit maxima clamp to 1..10000 and windows to
   10..3600.
 

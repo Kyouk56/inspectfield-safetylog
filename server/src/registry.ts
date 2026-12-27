@@ -1,5 +1,6 @@
 import {
   EntitlementClaim,
+  MAX_ADDED_EPOCH_MS,
   MAX_TEAM_MEMBER_EMAIL_LENGTH,
   MAX_TEAM_MEMBER_ID_LENGTH,
   MAX_TEAM_MEMBER_NAME_LENGTH,
@@ -22,6 +23,12 @@ const MAX_ENTITLEMENT_EXPIRY_MS = Date.UTC(2100, 0, 1);
 function sanitizeExpiryMs(value: unknown): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined;
   return Math.min(MAX_ENTITLEMENT_EXPIRY_MS, Math.max(1, Math.floor(value)));
+}
+
+/** Accept only finite 13-digit epoch-ms values (0..9_999_999_999_999); anything else is invalid. */
+function sanitizeAddedEpochMs(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > MAX_ADDED_EPOCH_MS) return undefined;
+  return Math.floor(value);
 }
 
 /**
@@ -121,7 +128,7 @@ export class Registry {
           name: typeof o.name === "string" ? o.name : String(o.name ?? ""),
           role: o.role as UserRole,
           isActive: typeof o.isActive === "boolean" ? o.isActive : true,
-          addedEpochMs: typeof o.addedEpochMs === "number" && Number.isFinite(o.addedEpochMs) ? o.addedEpochMs : undefined,
+          addedEpochMs: sanitizeAddedEpochMs(o.addedEpochMs),
         });
       }
       return out;
@@ -226,8 +233,8 @@ export class Registry {
       if (id.length > MAX_TEAM_MEMBER_ID_LENGTH || hasUnsafeTextChars(id)) throw new Error("invalid_team_member");
       const name = typeof o.name === "string" ? o.name : String(o.name ?? "");
       if (name.length > MAX_TEAM_MEMBER_NAME_LENGTH || hasUnsafeTextChars(name)) throw new Error("invalid_team_member");
-      const added = o.addedEpochMs;
-      const addedEpochMs = typeof added === "number" && Number.isFinite(added) ? added : Date.now();
+      // Out-of-range, non-numeric or missing addedEpochMs falls back to now instead of being stored.
+      const addedEpochMs = sanitizeAddedEpochMs(o.addedEpochMs) ?? Date.now();
       return {
         id,
         email: o.email.trim(),

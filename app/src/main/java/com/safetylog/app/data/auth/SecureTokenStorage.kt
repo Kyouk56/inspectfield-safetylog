@@ -80,6 +80,7 @@ class SecureTokenStorage(private val context: Context) {
         private const val PREF_CUSTOM_GOOGLE_CLIENT_ID = "sec_custom_google_client_id"
         private const val PREF_FORCE_SANDBOX_AUTH = "sec_force_sandbox_auth"
         private const val PREF_AUTH_SNAPSHOT = "sec_authz_snapshot_jwt"
+        private const val PREF_AUTH_SESSION_REJECTED = "sec_authz_session_rejected"
     }
 
     /** Encrypted cache of the server-signed authorization snapshot. */
@@ -90,6 +91,21 @@ class SecureTokenStorage(private val context: Context) {
             securePrefs.edit().remove(PREF_AUTH_SNAPSHOT).apply()
         } else {
             securePrefs.edit().putString(PREF_AUTH_SNAPSHOT, token).apply()
+        }
+    }
+
+    /**
+     * Persisted marker that the server rejected the cached session (repeated 401s on
+     * auto-refresh). Kept across process death: with no snapshot left, a rejected session
+     * would otherwise silently fall back to trusting local paid flags after a restart.
+     */
+    fun getSessionRejected(): Boolean = securePrefs.getBoolean(PREF_AUTH_SESSION_REJECTED, false)
+
+    fun setSessionRejected(rejected: Boolean) {
+        if (rejected) {
+            securePrefs.edit().putBoolean(PREF_AUTH_SESSION_REJECTED, true).apply()
+        } else {
+            securePrefs.edit().remove(PREF_AUTH_SESSION_REJECTED).apply()
         }
     }
 
@@ -550,6 +566,7 @@ class SecureTokenStorage(private val context: Context) {
         cachedAuthToken = null
         val savedClientId = getCustomGoogleClientId()
         val savedSandboxForced = isSandboxAuthForced()
+        val savedSessionRejected = getSessionRejected()
         val deviceId = securePrefs.getString("device_unique_id", null)
         securePrefs.edit().clear().apply()
         if (savedClientId != null) {
@@ -557,6 +574,11 @@ class SecureTokenStorage(private val context: Context) {
         }
         if (savedSandboxForced) {
             setSandboxAuthForced(true)
+        }
+        // A rejected server session stays rejected until a fresh snapshot is stored: a local
+        // sign-out is not a new server session, so the marker must not be wiped with the rest.
+        if (savedSessionRejected) {
+            setSessionRejected(true)
         }
         if (deviceId != null) {
             securePrefs.edit().putString("device_unique_id", deviceId).apply()

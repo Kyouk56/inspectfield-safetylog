@@ -35,6 +35,15 @@ enum class PurchaseVerificationAction {
  * verdict: the app re-requests verification with bounded in-process retries after KEEP,
  * and a verification that could not start because no snapshot was cached leaves the
  * purchase pending instead of acknowledging it.
+ *
+ * Known trade-off (KEEP acknowledges, retries can later reject): an inconclusive verdict
+ * acknowledges the purchase so a paying customer is not auto-refunded by Play during a
+ * server outage, and then retries with a bounded budget. If such a retry later receives an
+ * authoritative 402/403, the local grant is rolled back and the token is recorded as
+ * rejected, but the Play purchase was already acknowledged and is therefore NOT refunded
+ * automatically — an operator has to refund it in Play Console or the server has to revoke
+ * it. The alternative (staying unacknowledged until a verdict) would auto-refund every
+ * legitimate payer during any outage, so the acknowledgement-first order is deliberate.
  */
 object PurchaseVerificationPolicy {
 

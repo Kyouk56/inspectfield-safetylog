@@ -7,6 +7,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import com.safetylog.app.data.BillingRepository
 import com.safetylog.app.data.SafetyLogDatabase
@@ -68,6 +71,15 @@ class SafetyLogApp : Application() {
     val reminderManager by lazy { com.safetylog.app.data.reminder.InspectionReminderManager(this) }
     val networkMonitor by lazy { com.safetylog.app.util.NetworkMonitor(this) }
 
+    /**
+     * True once sequential startup finished on the IO coroutine: cached snapshot restored,
+     * auto-refresh started, and [billingRepository] constructed (its Keystore decrypts run
+     * there, never on main). The UI waits for this before touching app-scoped lazy state so
+     * no composable can race the initializer.
+     */
+    private val _startupReady = MutableStateFlow(false)
+    val startupReady: StateFlow<Boolean> = _startupReady.asStateFlow()
+
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -91,23 +103,61 @@ class SafetyLogApp : Application() {
         // constructed, because its Play connection callback runs queryPurchases and a
         // purchase verified before the snapshot exists would have no snapshot to
         // authenticate with. Construction decrypts the Keystore-backed webhook secret /
-        // roster synchronously here (in this background coroutine, never on main).
+        // roster synchronously here (in this background coroutine, never on main). The UI
+        // is held behind startupReady until this finishes, so the lazy billingRepository is
+        // already initialized on IO when the first composable touches it.
         appScope.launch {
-            authorizationRepository.restoreCachedSnapshot()
-            authorizationRepository.startAutoRefresh(appScope)
-            val billing = billingRepository
-            // Re-run the query once the snapshot is restored: if a Play purchase was
-            // delivered before the restore finished, verification found no snapshot and
-            // left it pending (unacknowledged) instead of acknowledging it — this query
-            // re-delivers and verifies it against the restored snapshot.
-            billing.queryPurchases()
-            // The ads SDK is NOT initialized here: SafetyBannerAd initializes it lazily the
-            // first time a banner composes for a non-ad-free user, so paid tiers never
-            // initialize it and a subscription lapse still gets working ads.
+            try {
+                authorizationRepository.restoreCachedSnapshot()
+                authorizationRepository.startAutoRefresh(appScope)
+                val billing = billingRepository
+                // Play acknowledgement failures schedule a bounded re-ack on this scope.
+                billing.onAcknowledgementRetryNeeded = { token, delayMs ->
+                    scheduleAcknowledgementRetry(token, delayMs)
+                }
+                // A verified purchase that could not be verified yet because no signed
+                // snapshot was restored (or the payer signed in later) is retried as soon
+                // as a snapshot is stored, instead of waiting for the next process start.
+                authorizationRepository.onSnapshotStored = { onSnapshotStored() }
+                // Re-run the query once the snapshot is restored: if a Play purchase was
+                // delivered before the restore finished, verification found no snapshot and
+                // left it pending (unacknowledged) instead of acknowledging it — this query
+                // re-delivers and verifies it against the restored snapshot.
+                billing.queryPurchases()
+                // The ads SDK is NOT initialized here: SafetyBannerAd initializes it lazily the
+                // first time a banner composes for a non-ad-free user, so paid tiers never
+                // initialize it and a subscription lapse still gets working ads.
+            } catch (e: Exception) {
+                // Never leave the UI stuck behind the readiness gate: log and let the rest of
+                // the app run with whatever state is available.
+                Log.e("SafetyLogApp", "Startup initialization failed; continuing with partial state", e)
+            } finally {
+                _startupReady.value = true
+            }
         }
 
         // NOTE: No mock or seed data is automatically created by default.
         // Mock data is only generated when an Owner-Admin explicitly enables Test View.
+    }
+
+    /**
+     * Called after [authorizationRepository] stores a new signed snapshot. Play is only
+     * re-queried when a purchase verification was actually waiting on a snapshot (it could
+     * not run because none was cached, e.g. the payer signed in after buying), so routine
+     * auto-refresh snapshots never trigger repeated purchase verification.
+     */
+    private fun onSnapshotStored() {
+        if (billingRepository.takeSnapshotDependentWork()) {
+            billingRepository.queryPurchases()
+        }
+    }
+
+    /** Runs a bounded Play acknowledgement retry on the application scope. */
+    private fun scheduleAcknowledgementRetry(purchaseToken: String, delayMs: Long) {
+        appScope.launch {
+            delay(delayMs)
+            billingRepository.retryPendingAcknowledgement(purchaseToken)
+        }
     }
 
     /**
@@ -133,7 +183,9 @@ class SafetyLogApp : Application() {
         }
         when (PurchaseVerificationPolicy.decide(result)) {
             PurchaseVerificationAction.VERIFIED -> {
-                billingRepository.clearVerificationRetryState(purchaseToken)
+                // Records the server verdict, releases the in-flight verification claim and
+                // clears the retry budget, then acknowledges the deferred Play purchase.
+                billingRepository.markPurchaseVerified(purchaseToken)
                 billingRepository.acknowledgePendingPurchase(purchaseToken)
             }
             PurchaseVerificationAction.REVERT_LOCAL_GRANT -> {
@@ -150,8 +202,11 @@ class SafetyLogApp : Application() {
                 if (PurchaseVerificationPolicy.isMissingSnapshot(result)) {
                     // The cached snapshot was not restored (or the payer is signed out):
                     // no server verdict was reached, so do not acknowledge and do not mark
-                    // verified — leave the token pending for the next Play delivery to retry.
-                    billingRepository.releaseVerificationRequest(purchaseToken)
+                    // verified — remember the token so the next stored snapshot re-queries
+                    // Play for it, and retry on the bounded schedule while the snapshot is
+                    // still missing.
+                    billingRepository.markVerificationMissingSnapshot(purchaseToken)
+                    scheduleVerificationRetry(productId, purchaseToken)
                     Log.w(
                         "SafetyLogApp",
                         "Purchase verification skipped (${PurchaseVerificationPolicy.reason(result)}); leaving purchase pending"

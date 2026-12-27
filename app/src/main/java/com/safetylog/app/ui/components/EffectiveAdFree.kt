@@ -2,6 +2,7 @@ package com.safetylog.app.ui.components
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -34,10 +35,18 @@ internal fun rememberEffectiveAdFree(localAdFree: Boolean): Boolean {
     val sessionRejected by rejectedFlow.collectAsStateWithLifecycle(
         initialValue = authorizationRepository?.sessionRejected?.value == true
     )
+    // Re-check the bounded offline grace when it expires, not only on a state change.
+    val nowEpochSeconds by produceState(
+        initialValue = AuthorizationPolicy.currentEpochSeconds(),
+        authorizationRepository
+    ) {
+        AuthorizationPolicy.graceTickFlow().collect { value = it }
+    }
     return AuthorizationPolicy.resolveEffectiveAdFree(
         serverConfigured = ServerAuthorization.isConfigured,
         snapshot = snapshot,
         localAdFree = localAdFree,
+        nowEpochSeconds = nowEpochSeconds,
         sessionRejected = sessionRejected
     )
 }
@@ -63,10 +72,17 @@ internal fun rememberAuthoritativeSharing(localAllowsSharing: Boolean): Boolean 
     val sessionRejected by rejectedFlow.collectAsStateWithLifecycle(
         initialValue = authorizationRepository?.sessionRejected?.value == true
     )
+    val nowEpochSeconds by produceState(
+        initialValue = AuthorizationPolicy.currentEpochSeconds(),
+        authorizationRepository
+    ) {
+        AuthorizationPolicy.graceTickFlow().collect { value = it }
+    }
     return AuthorizationPolicy.allowsSharingEntitlement(
         serverConfigured = ServerAuthorization.isConfigured,
         snapshot = snapshot,
         localAllowsSharing = localAllowsSharing,
+        nowEpochSeconds = nowEpochSeconds,
         sessionRejected = sessionRejected
     )
 }

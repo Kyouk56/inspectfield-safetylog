@@ -136,6 +136,12 @@ private data class AuthState(
     val roleOverride: UserRole?
 )
 
+private data class SnapshotState(
+    val signed: com.safetylog.app.data.auth.AuthorizationSnapshot?,
+    val sessionRejected: Boolean,
+    val nowEpochSeconds: Long
+)
+
 class DashboardViewModel(
     private val equipmentDao: EquipmentDao,
     private val inspectionDao: InspectionDao,
@@ -191,23 +197,50 @@ class DashboardViewModel(
         AuthState(authUser, isTestView, online, assigned, roleOverride)
     }
 
+    // Snapshot + rejection + the shared grace ticker: the tick re-evaluates the bounded
+    // offline-grace boundary even when no other observable state changes, so a snapshot
+    // stops being authoritative as soon as its grace expires (not only on the next event).
+    private val snapshotStateFlow: Flow<SnapshotState> = combine(
+        authorizationRepository.snapshot,
+        authorizationRepository.sessionRejected,
+        AuthorizationPolicy.graceTickFlow()
+    ) { signed, sessionRejected, nowEpochSeconds ->
+        SnapshotState(signed, sessionRejected, nowEpochSeconds)
+    }
+
     val uiState: StateFlow<DashboardUiState> = combine(
         equipmentCoreFlow,
         entitlementFlow,
         authStateFlow,
-        authorizationRepository.snapshot,
-        authorizationRepository.sessionRejected
-    ) { core, entitlement, auth, signed, sessionRejectedRaw ->
-        // When configured, the server-signed snapshot is the ONLY source of truth.
-        // Local preferences are ignored entirely rather than merged. A rejected session
-        // (repeated 401s) trusts nothing local and locks premium features until re-auth.
-        val serverRejected = ServerAuthorization.isConfigured && sessionRejectedRaw
-        val authoritative = ServerAuthorization.isConfigured && signed != null && !serverRejected
-        val tier = if (authoritative) signed.tier else entitlement.subscription.tier
-        val effective = if (authoritative) signed.effectiveTier else entitlement.subscription.effective
-        val payStatus = if (authoritative) signed.paymentStatus else entitlement.subscription.payStatus
-        val members = if (authoritative) signed.team else entitlement.team.members
-        val seats = if (authoritative) signed.seats else entitlement.team.seats
+        snapshotStateFlow
+    ) { core, entitlement, auth, snapshotState ->
+        val signed = snapshotState.signed
+        val sessionRejectedRaw = snapshotState.sessionRejected
+        val nowEpochSeconds = snapshotState.nowEpochSeconds
+        // When configured, the server-signed snapshot is the ONLY source of truth while it
+        // is authoritative — the same bounded offline grace as the policy helpers
+        // (OFFLINE_GRACE_SECONDS past its own expiry). Past the grace the snapshot is stale
+        // and every snapshot-driven field falls back to the local billing/auth state. A
+        // rejected session (repeated 401s) trusts nothing local and locks premium features.
+        val serverConfigured = ServerAuthorization.isConfigured
+        val serverRejected = serverConfigured && sessionRejectedRaw
+        val fields = AuthorizationPolicy.dashboardSnapshotFields(
+            serverConfigured = serverConfigured,
+            snapshot = signed,
+            sessionRejected = sessionRejectedRaw,
+            localTier = entitlement.subscription.tier,
+            localEffectiveTier = entitlement.subscription.effective,
+            localPaymentStatus = entitlement.subscription.payStatus,
+            localTeam = entitlement.team.members,
+            localSeats = entitlement.team.seats,
+            nowEpochSeconds = nowEpochSeconds
+        )
+        val authoritative = fields.authoritative
+        val tier = fields.tier
+        val effective = fields.effectiveTier
+        val payStatus = fields.paymentStatus
+        val members = fields.team
+        val seats = fields.seats
         val authUser = auth.authUser
 
         // 1. Determine baseline natural role (ignored when a signed decision exists)
@@ -228,7 +261,7 @@ class DashboardViewModel(
             if (serverRejected) {
                 // A rejected server session has no role until the user signs in again.
                 UserRole.USER
-            } else if (authoritative) {
+            } else if (authoritative && signed != null) {
                 signed.role
             } else if (authUser == null || ServerAuthorization.isConfigured) {
                 // Never let stale legacy persisted roles elevate an unauthenticated/unverified release user.
@@ -239,7 +272,7 @@ class DashboardViewModel(
         } else {
             if (serverRejected) {
                 UserRole.USER
-            } else if (authoritative) {
+            } else if (authoritative && signed != null) {
                 signed.role
             } else {
                 com.safetylog.app.data.auth.AuthorizationConfig.sanitizeRole(naturalRole, authUser?.email)
@@ -249,7 +282,7 @@ class DashboardViewModel(
         val role = if (!TestControls.isEnabled) {
             auth.roleOverride?.takeIf { it.ordinal >= authoritativeRole.ordinal } ?: authoritativeRole
         } else {
-            if (authoritative) {
+            if (authoritative && signed != null) {
                 signed.role
             } else {
                 com.safetylog.app.data.auth.AuthorizationConfig.sanitizeRole(auth.roleOverride ?: naturalRole, authUser?.email)
@@ -264,9 +297,10 @@ class DashboardViewModel(
             // unlocks Pro quotas, matching BillingRepository.isProUser. Routed through the
             // shared policy so a rejected session grants no Pro from local flags.
             isProUser = AuthorizationPolicy.isProEntitlement(
-                serverConfigured = ServerAuthorization.isConfigured,
+                serverConfigured = serverConfigured,
                 snapshot = signed,
                 localIsPro = AuthorizationPolicy.isProTier(entitlement.subscription.effective),
+                nowEpochSeconds = nowEpochSeconds,
                 sessionRejected = sessionRejectedRaw
             ),
             subscriptionTier = tier,
@@ -276,15 +310,17 @@ class DashboardViewModel(
             // snapshot can grant ad-free within the bounded offline grace, never hides a
             // local paid grant, and with no snapshot the local billing flag decides.
             isAdFree = AuthorizationPolicy.resolveEffectiveAdFree(
-                serverConfigured = ServerAuthorization.isConfigured,
+                serverConfigured = serverConfigured,
                 snapshot = signed,
                 localAdFree = entitlement.subscription.effective.isAdFree,
+                nowEpochSeconds = nowEpochSeconds,
                 sessionRejected = sessionRejectedRaw
             ),
             canShareBetweenAccounts = AuthorizationPolicy.allowsSharingEntitlement(
-                serverConfigured = ServerAuthorization.isConfigured,
+                serverConfigured = serverConfigured,
                 snapshot = signed,
                 localAllowsSharing = entitlement.subscription.effective.allowsSharing,
+                nowEpochSeconds = nowEpochSeconds,
                 sessionRejected = sessionRejectedRaw
             ),
             canUseCompanyOAuth = !serverRejected && effective.isEnterprise && payStatus.isGoodStanding,
@@ -519,7 +555,10 @@ class DashboardViewModel(
         }
         syncSeatsFromSnapshot()
         val previous = billingRepository.teamMembers.value
-        val result = billingRepository.addTeamMember(email, name, role)
+        // Roster saves Keystore-encrypt the member list; keep that off Main.
+        val result = withContext(Dispatchers.IO) {
+            billingRepository.addTeamMember(email, name, role)
+        }
         if (result.isFailure) return result
         val serverError = syncRosterToServer()
         if (serverError != null) {
@@ -555,7 +594,10 @@ class DashboardViewModel(
         }
         syncSeatsFromSnapshot()
         val previous = billingRepository.teamMembers.value
-        val result = billingRepository.updateTeamMember(id, email, name, role, isActive)
+        // Roster saves Keystore-encrypt the member list; keep that off Main.
+        val result = withContext(Dispatchers.IO) {
+            billingRepository.updateTeamMember(id, email, name, role, isActive)
+        }
         if (result.isFailure) return result
         val serverError = syncRosterToServer()
         if (serverError != null) {
@@ -584,7 +626,10 @@ class DashboardViewModel(
             return Result.failure(IllegalStateException("Managers cannot remove Account Admins."))
         }
         val previous = billingRepository.teamMembers.value
-        val result = billingRepository.removeTeamMember(id)
+        // Roster saves Keystore-encrypt the member list; keep that off Main.
+        val result = withContext(Dispatchers.IO) {
+            billingRepository.removeTeamMember(id)
+        }
         if (result.isFailure) return result
         val serverError = syncRosterToServer()
         if (serverError != null) {

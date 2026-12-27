@@ -2,6 +2,7 @@ package com.safetylog.app.ui.components
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -35,10 +36,18 @@ internal fun rememberAuthoritativeRole(localRole: UserRole?): UserRole {
     val sessionRejected by rejectedFlow.collectAsStateWithLifecycle(
         initialValue = authorizationRepository?.sessionRejected?.value == true
     )
+    // Re-check the bounded offline grace when it expires, not only on a state change.
+    val nowEpochSeconds by produceState(
+        initialValue = AuthorizationPolicy.currentEpochSeconds(),
+        authorizationRepository
+    ) {
+        AuthorizationPolicy.graceTickFlow().collect { value = it }
+    }
     return AuthorizationPolicy.resolveReadOnlyRole(
         serverConfigured = ServerAuthorization.isConfigured,
         snapshot = snapshot,
         localRole = localRole,
+        nowEpochSeconds = nowEpochSeconds,
         sessionRejected = sessionRejected
     )
 }

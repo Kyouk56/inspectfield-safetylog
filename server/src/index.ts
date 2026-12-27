@@ -5,6 +5,8 @@ import { readSnapshot, issueSnapshot } from "./snapshot";
 import {
   canManageBilling,
   canManageTeam,
+  EntitlementClaim,
+  MAX_ADDED_EPOCH_MS,
   MAX_TEAM_MEMBER_EMAIL_LENGTH,
   MAX_TEAM_MEMBER_ID_LENGTH,
   MAX_TEAM_MEMBER_NAME_LENGTH,
@@ -47,7 +49,8 @@ const utf8Decoder = new TextDecoder();
 const CORS_METHODS = "GET, POST, PUT, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS = "Authorization, Content-Type";
 // Sized so a max roster (500 members at the field caps below) fits even when every field holds
-// 3-byte UTF-8 characters: ~991 KiB worst case, so 1 MiB leaves headroom.
+// 3-byte UTF-8 characters: the tested CJK roster is ~976 KiB and the worst case with every bounded
+// field (longest role, 13-digit addedEpochMs) is ~998 KiB, so 1 MiB still leaves headroom.
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_FIELD_LENGTHS: Record<string, number> = {
   email: 320,
@@ -74,7 +77,9 @@ const NON_DOWNGRADING_REASONS = new Set([
 ]);
 // Verdicts that mean the bound purchase itself lapsed, so a stored entitlement may be revoked.
 const DOWNGRADING_CODES = new Set<PurchaseVerdictCode>(["not_entitled", "not_found"]);
-// Validation errors registry.setTeam raises for client-supplied input.
+// Validation errors registry.setTeam raises for client-supplied input. The /v1/admin/team route
+// validates members first, so this mapping is unreachable defense-in-depth: it keeps a future
+// registry-only check a 400 instead of letting it surface as a 500.
 const TEAM_VALIDATION_ERRORS = new Set([
   "invalid_members",
   "invalid_team_members",
@@ -95,6 +100,8 @@ function responseHeaders(env: Env, request: Request): Record<string, string> {
   const headers: Record<string, string> = {
     "Access-Control-Allow-Methods": CORS_METHODS,
     "Access-Control-Allow-Headers": CORS_ALLOW_HEADERS,
+    // Let browser clients read the rate-limit retry hint on 429 responses, in both CORS modes.
+    "Access-Control-Expose-Headers": "Retry-After",
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
   };
@@ -104,8 +111,6 @@ function responseHeaders(env: Env, request: Request): Record<string, string> {
     return headers;
   }
   headers["Vary"] = "Origin";
-  // Let allowlisted browser clients read the rate-limit retry hint on 429 responses.
-  headers["Access-Control-Expose-Headers"] = "Retry-After";
   const origin = request.headers.get("Origin");
   if (origin && allowed.includes(origin)) headers["Access-Control-Allow-Origin"] = origin;
   return headers;
@@ -457,6 +462,12 @@ async function setTeam(request: Request, env: Env): Promise<Response> {
         (typeof member.name !== "string" || member.name.length > MAX_TEAM_MEMBER_NAME_LENGTH || hasUnsafeTextChars(member.name))) {
       return json(env, request, { error: "invalid_members" }, 400);
     }
+    // addedEpochMs is echoed into the signed snapshot, so bound it to 13 digits like the other fields.
+    if (member.addedEpochMs !== undefined && member.addedEpochMs !== null &&
+        (typeof member.addedEpochMs !== "number" || !Number.isFinite(member.addedEpochMs) ||
+         member.addedEpochMs < 0 || member.addedEpochMs > MAX_ADDED_EPOCH_MS)) {
+      return json(env, request, { error: "invalid_members" }, 400);
+    }
   }
   if (members.some((member) => member.role === "OWNER")) return json(env, request, { error: "owner_role_unassignable" }, 400);
   if (members.some((member) => member.role === "ACCOUNT_ADMIN") && !canManageBilling(caller.role)) {
@@ -480,6 +491,20 @@ async function setTeam(request: Request, env: Env): Promise<Response> {
     ttlSeconds(env)
   );
   return json(env, request, { ok: true, count: members.length, snapshot: await issueSnapshot(claims, env) });
+}
+
+function storedStatusEntitled(status: EntitlementClaim["paymentStatus"]): boolean {
+  return status === "ACTIVE" || status === "GRACE_PERIOD";
+}
+
+/**
+ * The one in-force predicate for a recurring tier, used by every Play write path: an entitled
+ * status with either no Play expiry (admin-granted tier) or an expiry still in the future.
+ */
+function recurringInForce(entitlement: EntitlementClaim): boolean {
+  return isRecurringTier(entitlement.tier) &&
+    storedStatusEntitled(entitlement.paymentStatus) &&
+    (entitlement.expiresAtMs === undefined || entitlement.expiresAtMs > Date.now());
 }
 
 async function sha256Hex(value: string): Promise<string> {
@@ -539,18 +564,16 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
     const boundToCaller = (bindingAfterVerify ?? "").trim().toLowerCase() === callerEmail;
     if (boundToCaller && DOWNGRADING_CODES.has(result.code)) {
       // Re-verifying a lapsed/cancelled purchase revokes paid access instead of leaving stale Pro,
-      // but a stored entitlement whose expiry is still in the future stays entitled (Play can report a
-      // not-entitled state transiently) and is left for the expiry check to settle.
+      // but a recurring tier that is still in force (future expiry, or an admin-granted tier with
+      // no expiry at all) stays entitled (Play can report a not-entitled state transiently) and is
+      // left for the expiry check to settle.
       const existing = await registry.entitlementFor(callerEmail);
-      const recurring = isRecurringTier(existing.tier);
-      const entitledStored = existing.paymentStatus === "ACTIVE" || existing.paymentStatus === "GRACE_PERIOD";
-      const expiryInFuture = existing.expiresAtMs !== undefined && existing.expiresAtMs > Date.now();
+      const inForce = recurringInForce(existing);
       if (productId === AD_FREE_PRODUCT_ID && ownsAdFree(existing)) {
         // A refunded/revoked lifetime AD_FREE purchase removes lifetime ownership so ad-free is
         // revocable. A recurring tier still in force survives with only the marker removed;
         // otherwise the account falls back to FREE. Seats come from the stored record.
-        const keepRecurring = recurring && entitledStored && (expiryInFuture || existing.expiresAtMs === undefined);
-        const revoked = keepRecurring
+        const revoked = inForce
           ? {
               tier: existing.tier,
               paymentStatus: existing.paymentStatus,
@@ -559,8 +582,9 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
             }
           : { tier: "FREE" as const, paymentStatus: "CANCELLED" as const, seats: existing.seats };
         await registry.setEntitlement(callerEmail, revoked, "play_store");
-      } else if (recurring && entitledStored && !expiryInFuture) {
-        // A lapsed Pro/Enterprise downgrades; a still-owned lifetime AD_FREE survives the lapse.
+      } else if (isRecurringTier(existing.tier) && storedStatusEntitled(existing.paymentStatus) && !inForce) {
+        // A lapsed (expired) Pro/Enterprise downgrades; a still-owned lifetime AD_FREE survives the
+        // lapse. An admin-granted recurring tier without an expiry is in force and never lands here.
         // Seats come from the stored record, not the (up to a TTL old) caller snapshot.
         const downgrade = ownsAdFree(existing)
           ? { tier: "AD_FREE" as const, paymentStatus: "ACTIVE" as const, seats: existing.seats, hasAdFree: true }
@@ -572,11 +596,7 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
   }
 
   const existingEntitlement = await registry.entitlementFor(callerEmail);
-  const recurringInForce =
-    (existingEntitlement.tier === "INDIVIDUAL_PRO" || existingEntitlement.tier === "ENTERPRISE") &&
-    (existingEntitlement.paymentStatus === "ACTIVE" || existingEntitlement.paymentStatus === "GRACE_PERIOD") &&
-    (existingEntitlement.expiresAtMs === undefined || existingEntitlement.expiresAtMs > Date.now());
-  const blocksOverwrite = result.tier === "AD_FREE" && recurringInForce;
+  const blocksOverwrite = result.tier === "AD_FREE" && recurringInForce(existingEntitlement);
 
   if (blocksOverwrite) {
     // Lifetime AD_FREE bought while a recurring tier is in force only records the marker: the

@@ -1,5 +1,9 @@
 package com.safetylog.app.data.auth
 
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+
 /**
  * Pure policy for privileged actions and entitlements. Kept free of Android/BuildConfig
  * dependencies so the rules can be unit tested directly.
@@ -8,12 +12,14 @@ package com.safetylog.app.data.auth
  *  - a signed snapshot is the last decision the server issued for this account, so it
  *    drives read-only role and entitlement display/enforcement even after it expires —
  *    but the offline grace is bounded: a snapshot is only authoritative until
- *    [OFFLINE_GRACE_SECONDS] after its own expiry, after which the local rule decides
- *    again instead of honouring an indefinitely stale server decision;
- *  - while authoritative it can grant ad-free / Pro, but it never hides a local paid grant;
- *  - when the server rejected the session (repeated 401s on auto-refresh) nothing local is
- *    trusted: Pro/sharing/ad-free are false and the role is USER until a successful
- *    sign-in stores a new snapshot;
+ *    [OFFLINE_GRACE_SECONDS] after its own expiry;
+ *  - within that grace it can grant ad-free / Pro, but it never hides a local paid grant;
+ *  - with no snapshot, or once the grace has passed, the snapshot is stale and the local
+ *    rule decides again (a server-configured release build still only grants elevated
+ *    roles through a signed decision);
+ *  - separately, when the server rejected the session (repeated 401s on auto-refresh)
+ *    nothing local is trusted AT ALL: Pro/sharing/ad-free are false and the role is USER
+ *    until a successful sign-in stores a new snapshot;
  *  - only privileged mutations additionally require an unexpired snapshot plus
  *    connectivity ([privilegedActionAllowed]).
  */
@@ -26,8 +32,28 @@ object AuthorizationPolicy {
      */
     const val OFFLINE_GRACE_SECONDS: Long = 24L * 3600
 
+    /** Default cadence of [graceTickFlow]: a minute is fine-grained enough for a 24h window. */
+    const val GRACE_TICK_INTERVAL_MS: Long = 60_000L
+
     /** Epoch seconds; overridable in helpers so the grace boundary is testable. */
     fun currentEpochSeconds(): Long = System.currentTimeMillis() / 1000L
+
+    /**
+     * Emits the current epoch seconds, then again every [intervalMs]. Screens that hold a
+     * grace evaluation in cached state collect this so the [OFFLINE_GRACE_SECONDS] boundary
+     * is re-checked even when no other observable state changes. Cancellation-safe: the
+     * loop ends when the collector is cancelled.
+     */
+    fun graceTickFlow(
+        intervalMs: Long = GRACE_TICK_INTERVAL_MS,
+        nowEpochSeconds: () -> Long = { currentEpochSeconds() }
+    ): Flow<Long> = flow {
+        require(intervalMs > 0L) { "graceTickFlow interval must be positive" }
+        while (true) {
+            emit(nowEpochSeconds())
+            delay(intervalMs)
+        }
+    }
 
     /**
      * A privileged mutation is allowed only when:
@@ -67,6 +93,69 @@ object AuthorizationPolicy {
         val candidate = snapshot ?: return null
         return candidate.takeIf {
             nowEpochSeconds <= it.expiresAtEpochSeconds + OFFLINE_GRACE_SECONDS
+        }
+    }
+
+    /**
+     * Snapshot-derived fields the dashboard shows. `authoritative` is true only while the
+     * signed snapshot may decide them; past the offline grace (or with no snapshot, or a
+     * rejected session) every field falls back to the supplied local state.
+     */
+    data class DashboardSnapshotFields(
+        val tier: SubscriptionTier,
+        val effectiveTier: SubscriptionTier,
+        val paymentStatus: PaymentStatus,
+        val team: List<TeamMember>,
+        val seats: Int,
+        val authoritative: Boolean
+    )
+
+    /**
+     * Dashboard display decision for the snapshot-driven fields (tier, effective tier,
+     * payment status, team roster, seats). Uses the same bounded grace as the policy
+     * helpers ([cachedAuthoritativeSnapshot]) so Dashboard and quota/ad-free helpers never
+     * disagree about whether the cached snapshot is still authoritative.
+     */
+    fun dashboardSnapshotFields(
+        serverConfigured: Boolean,
+        snapshot: AuthorizationSnapshot?,
+        sessionRejected: Boolean,
+        localTier: SubscriptionTier,
+        localEffectiveTier: SubscriptionTier,
+        localPaymentStatus: PaymentStatus,
+        localTeam: List<TeamMember>,
+        localSeats: Int,
+        nowEpochSeconds: Long = currentEpochSeconds()
+    ): DashboardSnapshotFields {
+        if (serverConfigured && sessionRejected) {
+            return DashboardSnapshotFields(
+                tier = localTier,
+                effectiveTier = localEffectiveTier,
+                paymentStatus = localPaymentStatus,
+                team = localTeam,
+                seats = localSeats,
+                authoritative = false
+            )
+        }
+        val authoritative = cachedAuthoritativeSnapshot(serverConfigured, snapshot, nowEpochSeconds)
+        return if (authoritative != null) {
+            DashboardSnapshotFields(
+                tier = authoritative.tier,
+                effectiveTier = authoritative.effectiveTier,
+                paymentStatus = authoritative.paymentStatus,
+                team = authoritative.team,
+                seats = authoritative.seats,
+                authoritative = true
+            )
+        } else {
+            DashboardSnapshotFields(
+                tier = localTier,
+                effectiveTier = localEffectiveTier,
+                paymentStatus = localPaymentStatus,
+                team = localTeam,
+                seats = localSeats,
+                authoritative = false
+            )
         }
     }
 
@@ -129,9 +218,13 @@ object AuthorizationPolicy {
      * (a server-provisioned paid tier hides ads before any local Play purchase is recorded),
      * and it keeps granting it while offline within [OFFLINE_GRACE_SECONDS] of its expiry.
      * It never hides a local paid grant, so the result is the OR of the authoritative
-     * snapshot's effective tier and the local billing flag. Past the grace, with no
-     * snapshot, or while the server session is rejected, the local flag decides alone
-     * (a rejected session grants no ad-free at all).
+     * snapshot's effective tier and the local billing flag.
+     *
+     * Two distinct fallbacks that must not be conflated:
+     *  - past the grace, or with no snapshot at all: the snapshot is stale/absent, so the
+     *    local billing flag decides alone;
+     *  - a server-rejected session: nothing local is trusted, so the result is false even
+     *    when the local billing flag is set.
      */
     fun resolveEffectiveAdFree(
         serverConfigured: Boolean,

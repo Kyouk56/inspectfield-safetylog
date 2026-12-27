@@ -436,10 +436,101 @@ class AuthorizationAutoRefreshTest {
 
     private class FakeSnapshotStore(initial: String? = null) : AuthorizationSnapshotStore {
         var token: String? = initial
+        var rejected: Boolean = false
         override fun getSnapshotToken(): String? = token
         override fun setSnapshotToken(token: String?) {
             this.token = token
         }
+        override fun getSessionRejected(): Boolean = rejected
+        override fun setSessionRejected(rejected: Boolean) {
+            this.rejected = rejected
+        }
+    }
+
+    @Test
+    fun rejectedSessionPersistsAcrossProcessRestartAndClearsOnNewSnapshot() = runTest {
+        val token = signedSnapshotToken()
+        var transportResponse = TransportResponse(200, "{\"snapshot\":\"$token\"}")
+        val transport = ScriptedTransport { transportResponse }
+        val store = FakeSnapshotStore()
+        val first = AuthorizationRepository(
+            api = AuthorizationApi(transport),
+            snapshotStore = store,
+            publicKeySpkiBase64 = snapshotPublicKey
+        )
+
+        // Sign-in stores a snapshot, then the server rejects the session (repeated 401s).
+        assertTrue(first.exchange("google-id-token", "nonce-1") is ApiResult.Success)
+        first.rejectSession()
+        assertTrue(first.sessionRejected.value)
+        assertNull(store.token)
+        assertTrue("the rejection marker must be persisted", store.rejected)
+
+        // Process restart: a fresh repository on the same store has no cached snapshot, but
+        // the persisted marker must still make sessionRejected true so local entitlements
+        // are not trusted again (no snapshot means the refresh loop can never detect a 401).
+        val restarted = AuthorizationRepository(
+            api = AuthorizationApi(transport),
+            snapshotStore = store,
+            publicKeySpkiBase64 = snapshotPublicKey
+        )
+        restarted.restoreCachedSnapshot()
+        assertTrue("persisted rejection must survive process death", restarted.sessionRejected.value)
+        assertNull(restarted.snapshot.value)
+
+        // A successful sign-in stores a new snapshot and clears the persisted marker.
+        transportResponse = TransportResponse(200, "{\"snapshot\":\"$token\"}")
+        assertTrue(restarted.exchange("google-id-token", "nonce-2") is ApiResult.Success)
+        assertFalse(restarted.sessionRejected.value)
+        assertFalse("store success clears the persisted marker", store.rejected)
+        assertEquals(token, store.token)
+    }
+
+    @Test
+    fun validSnapshotRestoredClearsAStaleRejectionMarker() {
+        val store = FakeSnapshotStore(initial = signedSnapshotToken())
+        store.rejected = true
+        val repository = AuthorizationRepository(
+            api = AuthorizationApi(ScriptedTransport { TransportResponse(200, "{}") }),
+            snapshotStore = store,
+            publicKeySpkiBase64 = snapshotPublicKey
+        )
+
+        repository.restoreCachedSnapshot()
+
+        assertNotNull("a valid signed snapshot is a server decision", repository.snapshot.value)
+        assertFalse(repository.sessionRejected.value)
+        assertFalse("the stale marker must not outlive the restored snapshot", store.rejected)
+    }
+
+    @Test
+    fun storedSnapshotInvokesTheHookAndAFailingHookDoesNotFailStorage() = runTest {
+        val token = signedSnapshotToken()
+        val transport = ScriptedTransport { TransportResponse(200, "{\"snapshot\":\"$token\"}") }
+        val repository = AuthorizationRepository(
+            api = AuthorizationApi(transport),
+            snapshotStore = FakeSnapshotStore(),
+            publicKeySpkiBase64 = snapshotPublicKey
+        )
+        var hookCalls = 0
+        repository.onSnapshotStored = { hookCalls++ }
+
+        // A new snapshot from sign-in or refresh notifies the hook (the app decides whether
+        // any purchase verification is waiting).
+        assertTrue(repository.exchange("google-id-token", "nonce-1") is ApiResult.Success)
+        assertEquals(1, hookCalls)
+        assertTrue(repository.refresh() is ApiResult.Success)
+        assertEquals(2, hookCalls)
+
+        // Restoring the cached snapshot is not a new server decision.
+        repository.restoreCachedSnapshot()
+        assertEquals(2, hookCalls)
+
+        // A throwing hook is logged and never fails the sign-in.
+        repository.onSnapshotStored = { throw IllegalStateException("hook failed") }
+        assertTrue(repository.exchange("google-id-token", "nonce-2") is ApiResult.Success)
+        assertNotNull(repository.snapshot.value)
+        assertFalse(repository.sessionRejected.value)
     }
 
     @Test

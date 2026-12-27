@@ -48,7 +48,7 @@
 ### J7 Billing
 - J7.1 Play purchase -> entitlement granted only via server verification.
 - J7.2 Lapsed subscription demotes to Free.
-- J7.3 Refunded ad-free license cleared (bound `safetylog_adfree_299` token re-verifying as not entitled revokes lifetime ownership; active Pro kept without the marker).
+- J7.3 Refunded ad-free license cleared (bound `safetylog_adfree_299` token re-verifying as not entitled revokes lifetime ownership; an in-force Pro/Enterprise — ACTIVE or GRACE_PERIOD, with no expiry or a future one — is kept without the marker; admin `tier: FREE` revokes ownership until the next successful Play verification of the owned purchase, so durable revocation needs a Play refund/revocation).
 - J7.4 Purchase-token replay blocked cross-account.
 
 ### J8 Admin / Roles

@@ -1,6 +1,11 @@
 package com.safetylog.app.data.auth
 
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -326,6 +331,137 @@ class ServerAuthorizationTest {
             UserRole.MANAGER,
             AuthorizationPolicy.resolveReadOnlyRole(false, enterprise, UserRole.MANAGER, sessionRejected = true)
         )
+    }
+
+    @Test
+    fun dashboardSnapshotFieldsHonourTheSameOfflineGraceAsTheHelpers() {
+        // Enterprise/manager snapshot expired 30s ago: inside the 24h grace it decides the
+        // dashboard; one second past exp+24h every field falls back to the local state.
+        val enterprise = AuthorizationSnapshot.parseAndVerify(sign(claims(expOffset = -30)), publicKeyBase64)!!
+        val localTeam = listOf(
+            TeamMember(
+                id = "local-1",
+                email = "local@example.com",
+                name = "Local Inspector",
+                role = UserRole.USER,
+                addedEpochMs = 1L,
+                isActive = true
+            )
+        )
+        val graceEnd = enterprise.expiresAtEpochSeconds + AuthorizationPolicy.OFFLINE_GRACE_SECONDS
+
+        val inGrace = AuthorizationPolicy.dashboardSnapshotFields(
+            serverConfigured = true,
+            snapshot = enterprise,
+            sessionRejected = false,
+            localTier = SubscriptionTier.FREE,
+            localEffectiveTier = SubscriptionTier.FREE,
+            localPaymentStatus = PaymentStatus.CANCELLED,
+            localTeam = localTeam,
+            localSeats = 2,
+            nowEpochSeconds = graceEnd
+        )
+        assertTrue(inGrace.authoritative)
+        assertEquals(SubscriptionTier.ENTERPRISE, inGrace.tier)
+        assertEquals(SubscriptionTier.ENTERPRISE, inGrace.effectiveTier)
+        assertEquals(PaymentStatus.ACTIVE, inGrace.paymentStatus)
+        assertEquals(12, inGrace.seats)
+        assertEquals(enterprise.team, inGrace.team)
+
+        // exp + 24h + 1s: the snapshot is stale, so no dashboard field may come from it.
+        val beyond = graceEnd + 1
+        val past = AuthorizationPolicy.dashboardSnapshotFields(
+            serverConfigured = true,
+            snapshot = enterprise,
+            sessionRejected = false,
+            localTier = SubscriptionTier.FREE,
+            localEffectiveTier = SubscriptionTier.FREE,
+            localPaymentStatus = PaymentStatus.CANCELLED,
+            localTeam = localTeam,
+            localSeats = 2,
+            nowEpochSeconds = beyond
+        )
+        assertFalse("past the grace the snapshot must not be authoritative", past.authoritative)
+        assertEquals(SubscriptionTier.FREE, past.tier)
+        assertEquals(SubscriptionTier.FREE, past.effectiveTier)
+        assertEquals(PaymentStatus.CANCELLED, past.paymentStatus)
+        assertEquals(localTeam, past.team)
+        assertEquals(2, past.seats)
+
+        // The quota/ad-free/role helpers agree at the same instant (Dashboard and
+        // Inspection cannot disagree about a stale snapshot).
+        assertFalse(AuthorizationPolicy.isProEntitlement(true, enterprise, localIsPro = false, nowEpochSeconds = beyond))
+        assertFalse(AuthorizationPolicy.allowsSharingEntitlement(true, enterprise, localAllowsSharing = false, nowEpochSeconds = beyond))
+        assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(true, enterprise, localAdFree = false, nowEpochSeconds = beyond))
+        assertEquals(
+            UserRole.USER,
+            AuthorizationPolicy.resolveReadOnlyRole(true, enterprise, localRole = null, nowEpochSeconds = beyond)
+        )
+
+        // A rejected session trusts nothing from the snapshot either, and the helpers grant
+        // nothing from the local flags.
+        val rejected = AuthorizationPolicy.dashboardSnapshotFields(
+            serverConfigured = true,
+            snapshot = enterprise,
+            sessionRejected = true,
+            localTier = SubscriptionTier.INDIVIDUAL_PRO,
+            localEffectiveTier = SubscriptionTier.INDIVIDUAL_PRO,
+            localPaymentStatus = PaymentStatus.ACTIVE,
+            localTeam = localTeam,
+            localSeats = 2
+        )
+        assertFalse(rejected.authoritative)
+        assertFalse(AuthorizationPolicy.isProEntitlement(true, enterprise, localIsPro = true, sessionRejected = true))
+        assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(true, enterprise, localAdFree = true, sessionRejected = true))
+
+        // Without a configured server the local state always decides.
+        val localOnly = AuthorizationPolicy.dashboardSnapshotFields(
+            serverConfigured = false,
+            snapshot = enterprise,
+            sessionRejected = false,
+            localTier = SubscriptionTier.AD_FREE,
+            localEffectiveTier = SubscriptionTier.AD_FREE,
+            localPaymentStatus = PaymentStatus.ACTIVE,
+            localTeam = localTeam,
+            localSeats = 2,
+            nowEpochSeconds = graceEnd
+        )
+        assertFalse(localOnly.authoritative)
+        assertEquals(SubscriptionTier.AD_FREE, localOnly.effectiveTier)
+        assertEquals(localTeam, localOnly.team)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun graceTickFlowEmitsImmediatelyThenOnIntervalAndStopsWhenCancelled() = runTest {
+        var now = 1_000L
+        val ticks = mutableListOf<Long>()
+        val job = backgroundScope.launch {
+            AuthorizationPolicy.graceTickFlow(intervalMs = 60_000L, nowEpochSeconds = { now })
+                .collect { ticks += it }
+        }
+        runCurrent()
+        assertEquals("first tick is immediate so the caller starts with the current time", listOf(1_000L), ticks)
+
+        now = 61_000L
+        advanceTimeBy(59_999L)
+        runCurrent()
+        assertEquals("no tick before the interval elapses", listOf(1_000L), ticks)
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(listOf(1_000L, 61_000L), ticks)
+
+        now = 121_000L
+        advanceTimeBy(60_000L)
+        runCurrent()
+        assertEquals(listOf(1_000L, 61_000L, 121_000L), ticks)
+
+        job.cancel()
+        now = 181_000L
+        advanceTimeBy(60_000L)
+        runCurrent()
+        assertEquals("a cancelled ticker stops emitting", listOf(1_000L, 61_000L, 121_000L), ticks)
+        assertEquals(60_000L, AuthorizationPolicy.GRACE_TICK_INTERVAL_MS)
     }
 
     @Test

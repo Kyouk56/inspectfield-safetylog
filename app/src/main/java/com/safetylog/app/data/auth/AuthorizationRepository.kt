@@ -1,5 +1,6 @@
 package com.safetylog.app.data.auth
 
+import android.util.Log
 import com.safetylog.app.util.PurchaseVerificationPolicy
 import com.safetylog.app.util.ServerAuthorization
 import com.safetylog.app.util.TestControls
@@ -14,15 +15,22 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** Persistence seam for the cached signed snapshot token (production: [SecureTokenStorage]). */
+/**
+ * Persistence seam for the cached signed snapshot token and the session-rejected marker
+ * (production: [SecureTokenStorage]).
+ */
 internal interface AuthorizationSnapshotStore {
     fun getSnapshotToken(): String?
     fun setSnapshotToken(token: String?)
+    fun getSessionRejected(): Boolean
+    fun setSessionRejected(rejected: Boolean)
 }
 
 private class SecureTokenSnapshotStore(private val secureStorage: SecureTokenStorage) : AuthorizationSnapshotStore {
     override fun getSnapshotToken(): String? = secureStorage.getAuthorizationSnapshot()
     override fun setSnapshotToken(token: String?) = secureStorage.setAuthorizationSnapshot(token)
+    override fun getSessionRejected(): Boolean = secureStorage.getSessionRejected()
+    override fun setSessionRejected(rejected: Boolean) = secureStorage.setSessionRejected(rejected)
 }
 
 /**
@@ -65,6 +73,14 @@ class AuthorizationRepository internal constructor(
 
     private var refreshJob: Job? = null
 
+    /**
+     * Invoked after a NEW signed snapshot is stored ([store]). The app wires this to retry
+     * Play purchase verifications that were waiting for a snapshot (bounded, no-op when
+     * nothing is pending, so routine refresh snapshots do not re-query Play). Runs on the
+     * caller's thread/context; exceptions are logged and never fail the sign-in.
+     */
+    var onSnapshotStored: (() -> Unit)? = null
+
     /** Keep the signed decision fresh while the app is alive, so long sessions don't
      * silently lose their authoritative role/tier after the snapshot TTL expires. */
     fun startAutoRefresh(scope: CoroutineScope) {
@@ -97,15 +113,26 @@ class AuthorizationRepository internal constructor(
         get() = TestControls.isEnabled && !ServerAuthorization.isConfigured
 
     fun restoreCachedSnapshot() {
-        val token = snapshotStore.getSnapshotToken() ?: return
-        val parsed = AuthorizationSnapshot.parseAndVerify(token, publicKeySpkiBase64)
-        if (parsed != null) {
-            // Retain even expired snapshots so refresh/grace evaluation can occur.
-            _snapshot.value = parsed
-            _sessionRejected.value = false
-        } else {
-            snapshotStore.setSnapshotToken(null)
+        // Restore the persisted rejected-session marker even when no snapshot is cached:
+        // rejectSession() dropped the snapshot, and after a process restart the missing
+        // snapshot alone must not silently re-enable local entitlements.
+        var persistedRejected = snapshotStore.getSessionRejected()
+        val token = snapshotStore.getSnapshotToken()
+        if (token != null) {
+            val parsed = AuthorizationSnapshot.parseAndVerify(token, publicKeySpkiBase64)
+            if (parsed != null) {
+                // Retain even expired snapshots so refresh/grace evaluation can occur.
+                _snapshot.value = parsed
+                if (persistedRejected) {
+                    // A valid signed snapshot is a server decision: it supersedes the marker.
+                    persistedRejected = false
+                    snapshotStore.setSessionRejected(false)
+                }
+            } else {
+                snapshotStore.setSnapshotToken(null)
+            }
         }
+        _sessionRejected.value = persistedRejected
     }
 
     suspend fun exchange(idToken: String, nonce: String): ApiResult<AuthorizationSnapshot> =
@@ -191,17 +218,20 @@ class AuthorizationRepository internal constructor(
 
     /**
      * The server kept rejecting the cached snapshot (repeated 401s): drop it and remember
-     * the session was rejected so policy helpers stop trusting local paid flags/roles
-     * until a successful sign-in stores a new snapshot ([store] clears the flag).
+     * the session was rejected — in memory and persisted across process death — so policy
+     * helpers stop trusting local paid flags/roles until a successful sign-in stores a new
+     * snapshot ([store] clears the flag).
      */
     internal fun rejectSession() {
         _sessionRejected.value = true
+        snapshotStore.setSessionRejected(true)
         _snapshot.value = null
         snapshotStore.setSnapshotToken(null)
         // Keep refreshJob alive so auto-refresh can recover on subsequent sign-in.
     }
 
     companion object {
+        private const val TAG = "AuthorizationRepository"
         private const val AUTO_REFRESH_INTERVAL_MS = 5 * 60 * 1000L
 
         /**
@@ -309,7 +339,15 @@ class AuthorizationRepository internal constructor(
         // A newly issued snapshot clears any session rejection and resets the auto-refresh
         // backoff and wakes a backed-off loop.
         _sessionRejected.value = false
+        snapshotStore.setSessionRejected(false)
         snapshotGeneration.value = snapshotGeneration.value + 1
+        onSnapshotStored?.let { hook ->
+            try {
+                hook()
+            } catch (e: Exception) {
+                Log.w(TAG, "onSnapshotStored hook failed", e)
+            }
+        }
         return ApiResult.Success(parsed)
     }
 }

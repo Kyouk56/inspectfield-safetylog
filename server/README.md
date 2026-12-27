@@ -85,9 +85,9 @@ defaults instead of parsing as `0`; set values are then clamped to the listed ra
 | `PUT` | `/v1/admin/team` | OWNER / ACCOUNT_ADMIN / MANAGER snapshot | `{members: [...]}` |
 | `POST` | `/v1/purchases/verify` | snapshot bearer | `{purchaseToken, productId}` → verify with Play, update entitlement |
 
-All authenticated responses are `Cache-Control: no-store`. When `ALLOWED_ORIGINS` is set,
-responses also carry `Access-Control-Expose-Headers: Retry-After` so browser clients can read
-the rate-limit retry hint. `POST /v1/auth/email` and
+All authenticated responses are `Cache-Control: no-store`. Every response — wildcard CORS and
+`ALLOWED_ORIGINS` allowlist alike — carries `Access-Control-Expose-Headers: Retry-After` so
+browser clients can read the rate-limit retry hint. `POST /v1/auth/email` and
 `POST /v1/auth/exchange` are rate limited per client IP (best effort in KV, `429` +
 `Retry-After`; tuned by `AUTH_RATE_LIMIT_MAX` / `AUTH_RATE_LIMIT_WINDOW_SECONDS`; put a
 Cloudflare WAF rate-limit rule in front as the primary control). `POST /v1/purchases/verify`
@@ -99,12 +99,16 @@ default 60, clamp 10..3600). `POST /v1/auth/exchange`
 rejects a missing or blank `nonce` with `400`, and accepts a token whose `nonce` claim equals
 the raw nonce or `sha256Hex(nonce)`. Request bodies are capped at 1 MiB of UTF-8 bytes
 (sized so a 500-member roster at the field caps fits even with 3-byte CJK characters in every
-field: ~991 KiB worst case); the byte count is taken while the body streams in, so a missing or
-understated `Content-Length` cannot smuggle a larger one, and a body past the cap gets
-`400 bad_request` (`Request body too large`). Team member `id`/`name`/`email` values containing
-C0 control characters (`\u0000-\u001F`, `\u007F`) or lone UTF-16 surrogates are rejected
-(`400 invalid_members`), so JSON escaping (`\uXXXX`, 6 bytes per unit) can never expand a
-max-length roster past that cap.
+field: the tested roster is ≈976 KiB, and the worst case with every bounded field at its cap —
+longest role, 13-digit `addedEpochMs` — is ≈998 KiB, under 1 MiB); the byte count is taken
+while the body streams in, so a missing or understated `Content-Length` cannot smuggle a larger
+one, and a body past the cap gets `400 bad_request` (`Request body too large`). Team member
+`id`/`name`/`email` values containing C0 control characters (`\u0000-\u001F`, `\u007F`) or lone
+UTF-16 surrogates are rejected (`400 invalid_members`), so JSON escaping (`\uXXXX`, 6 bytes per
+unit) can never expand a max-length roster past that cap. `addedEpochMs`, when supplied, must be
+a finite number in `0..9_999_999_999_999` (13 digits; anything else is `400 invalid_members`); an
+absent/null value — or an out-of-range value written straight to the registry — falls back to
+the current time.
 
 `POST /v1/purchases/verify` refusal contract:
 
@@ -112,8 +116,8 @@ max-length roster past that cap.
   this purchase. `code` is `not_entitled` (subscription/product not active, expired, on hold,
   paused or pending), `not_found` (Play 404/410), `product_mismatch` or `account_mismatch`.
   Only `not_entitled` / `not_found` on a token already bound to the caller can modify the
-  stored entitlement: a lapsed recurring tier downgrades and a bound `AD_FREE` token revokes
-  lifetime ownership (see below).
+  stored entitlement: a recurring tier that is no longer in force downgrades and a bound
+  `AD_FREE` token revokes lifetime ownership (see below).
 - `503` `{error: "verification_unavailable", reason}` — no verdict could be reached about the
   purchase. Either our configuration is unavailable/broken (`Play verification is not
   configured`, `Unknown product id`, malformed or invalid service account), or verification
@@ -158,25 +162,34 @@ max-length roster past that cap.
   also reports `tier: AD_FREE`, so a lapsed `INDIVIDUAL_PRO` / `ENTERPRISE` that falls back to
   the lifetime product reports `tier: AD_FREE, effectiveTier: AD_FREE, paymentStatus: CANCELLED`
   and a `{tier: FREE, paymentStatus: CANCELLED, hasAdFree: true}` or
-  `{tier: AD_FREE, paymentStatus: CANCELLED}` record snaps to `AD_FREE` too. A recurring tier
-  is reported as `tier` only while it is the effective tier; an expired recurring record
-  without the lifetime product keeps its stored `tier` for display with `effectiveTier: FREE`.
+  `{tier: AD_FREE, paymentStatus: CANCELLED}` record snaps to `AD_FREE` too. `tier` is the
+  realized tier except that an expired recurring record without lifetime AD_FREE keeps its
+  stored `tier` (`INDIVIDUAL_PRO` / `ENTERPRISE`) for display with `effectiveTier: FREE`.
   A lapsed expiry masks `paymentStatus` to `CANCELLED` only when the stored status was entitled
-  (`ACTIVE` / `GRACE_PERIOD`); a stored `PAYMENT_FAILED` is reported as-is. An expired stored Pro
-  does not block a new `AD_FREE` purchase; only a Pro that is still in force
-  (ACTIVE/GRACE_PERIOD with no expiry or a future one) protects itself from an `AD_FREE`
-  overwrite, and that purchase still records `hasAdFree` without changing the active tier,
-  status, seats or expiry.
+  (`ACTIVE` / `GRACE_PERIOD`); a stored `PAYMENT_FAILED` is retained and reported as-is (as is a
+  stored `CANCELLED`).
+  One in-force predicate (`recurringInForce()` in `src/index.ts`) governs every Play write path:
+  a recurring tier is in force while its stored status is `ACTIVE`/`GRACE_PERIOD` and it has no
+  expiry (an admin-granted tier) or an expiry still in the future. An expired stored Pro does not
+  block a new `AD_FREE` purchase, and a `not_entitled`/`not_found` verdict downgrades only a
+  recurring tier that is no longer in force (an ACTIVE/GRACE_PERIOD tier whose expiry has
+  passed); only an in-force Pro (ACTIVE/GRACE_PERIOD with no expiry or a future one) protects
+  itself from an `AD_FREE` overwrite, and that purchase still records `hasAdFree` without
+  changing the active tier, status, seats or expiry.
   Ownership is revocable: re-verifying a bound `AD_FREE` token that Play reports as
-  `not_entitled` / `not_found` (refund/revocation) clears `hasAdFree`; an active/grace
-  recurring tier that is not expired survives with the marker removed, otherwise the record
-  becomes `{tier: FREE, paymentStatus: CANCELLED}` with the stored seat count. A Pro token
-  lapse never clears a still-owned lifetime `AD_FREE` (it downgrades to `AD_FREE`).
+  `not_entitled` / `not_found` (refund/revocation) clears `hasAdFree`; a recurring tier in force
+  (ACTIVE/GRACE_PERIOD with no expiry or a future one) survives with the marker removed,
+  otherwise the record becomes `{tier: FREE, paymentStatus: CANCELLED}` with the stored seat
+  count. A Pro token lapse never clears a still-owned lifetime `AD_FREE` (it downgrades to
+  `AD_FREE`).
   `POST /v1/admin/entitlement` preserves the marker only when it writes `AD_FREE` or a
   recurring tier, and an admin write of `tier: FREE` deliberately revokes lifetime ownership
-  (no marker is stored). When it rewrites the **same** recurring tier it also carries the
-  stored `expiresAtMs` forward (so a seats/status edit cannot turn a timed Pro into a
-  perpetual one); changing tier clears the stale expiry.
+  (no marker is stored). That revocation lasts until the next successful Play verification:
+  re-verifying an owned `safetylog_adfree_299` purchase grants `AD_FREE`/`hasAdFree` again, so a
+  durable revocation requires refunding/revoking the Play purchase (the next re-verification of
+  that bound token then clears ownership). When it rewrites the **same** recurring
+  tier it also carries the stored `expiresAtMs` forward (so a seats/status edit cannot turn a
+  timed Pro into a perpetual one); changing tier clears the stale expiry.
 - Purchase grants and lapse downgrades write the **stored** seat count, not `seats` from the
   caller's snapshot: a snapshot can be a full TTL (default 15 min) old and the registry is the
   authority.

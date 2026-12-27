@@ -7,11 +7,31 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -36,10 +56,11 @@ import com.safetylog.app.ui.theme.SafetyLogTheme
 import kotlinx.coroutines.flow.MutableStateFlow
 
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.safetylog.app.ui.theme.AppThemeMode
+import com.safetylog.app.ui.theme.SafetyOrange
+import com.safetylog.app.ui.theme.SafetyOrangeDark
 import com.safetylog.app.ui.theme.ThemeManager
 
 class MainActivity : ComponentActivity() {
@@ -109,27 +130,79 @@ class MainActivity : ComponentActivity() {
             val pendingNotification by pendingNotificationData.collectAsStateWithLifecycle()
             val effectiveEquipmentId = pendingNotification?.first ?: -1L
             val effectiveAction = pendingNotification?.second
+            // Startup restores the cached signed snapshot and constructs the billing
+            // repository on IO; wait for it before building the nav graph so no screen can
+            // touch the lazy app state while its initializer is still running (or run the
+            // Keystore decrypt on main).
+            val startupReady by app.startupReady.collectAsStateWithLifecycle()
 
             SafetyLogTheme(darkTheme = isDarkTheme) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    SafetyLogNavGraph(
-                        app = app,
-                        isDarkTheme = isDarkTheme,
-                        themeMode = themeMode,
-                        initialEquipmentId = effectiveEquipmentId,
-                        initialAction = effectiveAction,
-                        onNotificationConsumed = {
-                            pendingNotificationData.value = null
-                            intent?.removeExtra("equipmentId")
-                        },
-                        onToggleTheme = { ThemeManager.toggleTheme() },
-                        onThemeModeChange = { ThemeManager.setThemeMode(it) }
-                    )
+                    if (startupReady) {
+                        SafetyLogNavGraph(
+                            app = app,
+                            isDarkTheme = isDarkTheme,
+                            themeMode = themeMode,
+                            initialEquipmentId = effectiveEquipmentId,
+                            initialAction = effectiveAction,
+                            onNotificationConsumed = {
+                                pendingNotificationData.value = null
+                                intent?.removeExtra("equipmentId")
+                            },
+                            onToggleTheme = { ThemeManager.toggleTheme() },
+                            onThemeModeChange = { ThemeManager.setThemeMode(it) }
+                        )
+                    } else {
+                        StartupLoadingScreen()
+                    }
                 }
             }
+        }
+    }
+}
+
+/** Lightweight splash shown until app startup finished (snapshot restore + billing init on IO). */
+@Composable
+private fun StartupLoadingScreen() {
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(64.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(
+                        Brush.linearGradient(colors = listOf(SafetyOrange, SafetyOrangeDark))
+                    )
+                    .shadow(4.dp, RoundedCornerShape(16.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Shield,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(36.dp)
+                )
+            }
+            Text(
+                text = "SafetyLog",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Black,
+                letterSpacing = (-0.5).sp
+            )
+            CircularProgressIndicator(
+                modifier = Modifier.size(24.dp),
+                strokeWidth = 2.dp,
+                color = SafetyOrange
+            )
         }
     }
 }

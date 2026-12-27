@@ -52,3 +52,9 @@ User rules: full granular code review + repair -> DevOps review + repair -> UAT 
 - Findings: server 1 blocker + 2 major + 4 minor; Android 1 high + 4 medium + 4 low. Repair commit `073468e` (server 74->78 tests; Android 203->211 tests).
 - Verified: Android 211 tests 0 fail + debug/release assemble green; server typecheck + 78/78 tests; default debug APK installed/launched on emulator (dashboard + banner verified).
 - Not pushed/merged. Residual: Worker deploy pending; real Google/Play flows + Play Console offer config unverified; main-thread lazy billing init fallback remains theoretical.
+## 2026-12-27 — Round 6 audit pipeline (branch `air/full-audit-repair`, commit `474e782`)
+
+- Rules repeated -> sixth pass: 2 reviewers -> parallel server/Android repair coders.
+- Findings: server 1 major + 4 minor; Android 3 high + 5 medium + 4 low. Repair commit `474e782` (server 78->82 tests; Android 211->222 tests).
+- Verified: Android 222 tests 0 fail + debug/release assemble; server typecheck + 82/82 tests; default debug APK installed/launched on emulator, startup readiness gate verified visually (dashboard loads, banner visible).
+- Not pushed/merged. Residual: Worker deploy pending; real Google/Play flows + Play Console config unverified; ack-then-late-reject needs Play Console refund (documented).

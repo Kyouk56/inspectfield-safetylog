@@ -58,7 +58,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      SAFETYLOG_KEYSTORE_FILE: "${{ runner.temp }}/ci-release.jks"
       SAFETYLOG_KEYSTORE_PASSWORD: "ci-pass-123456"
       SAFETYLOG_KEY_ALIAS: "ci_release"
       SAFETYLOG_KEY_PASSWORD: "ci-pass-123456"
@@ -92,5 +91,6 @@ jobs:
             -validity 30 \
             -dname "CN=CI,O=SafetyLog,C=US" \
             -storetype PKCS12
+          echo "SAFETYLOG_KEYSTORE_FILE=$RUNNER_TEMP/ci-release.jks" >> "$GITHUB_ENV"
       - name: Validate release config and assemble signed release
         run: ./gradlew :app:validateReleaseConfig :app:assembleRelease --no-daemon

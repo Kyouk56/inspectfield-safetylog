@@ -40,3 +40,9 @@ User rules: full granular code review + repair -> DevOps review + repair -> UAT 
 - Findings: server 1 blocker + 4 major + 3 minor; Android 3 high + 5 medium + 3 low. Repair commit `388a118`.
 - Verified: server typecheck + 69/69 tests (+ wrangler dev streamed-body smoke); Android 191 tests 0 fail + debug/release assemble green; runtime UAT smoke pending emulator note.
 - Residual: Worker deploy pending; on-device Google/Play flow + Play Console offer config unverified; admin AD_FREE grant implies lifetime by design.
+## 2026-12-27 — Round 4 audit pipeline (branch `air/full-audit-repair`, commit `5c3fc21`)
+
+- Rules repeated -> fourth pass: 2 reviewers -> parallel server/Android repair coders.
+- Findings: server 1 major + 4 minor; Android 1 high + 3 medium + 3 low. Repair commit `5c3fc21` (server 69->74 tests; Android 191->203 tests).
+- Verified: Android 203 tests 0 fail + debug/release assemble; server typecheck + 74/74 tests; clean-clone CI sim (server + Android debug) green; default debug APK installed on emulator.
+- Not pushed/merged. Residual: Worker deploy pending; real Google/Play flows + Play Console offer config unverified.

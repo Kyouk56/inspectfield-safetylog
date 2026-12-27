@@ -28,3 +28,9 @@ User rules: full granular code review + repair -> DevOps review + repair -> UAT 
 - Commits: `3cac214` (code), `c02f162` (DevOps), `94e3e9a` (.gitattributes LF from UAT finding), docs commit. Not pushed/merged.
 - Verification: Android 146 tests 0 fail + debug/release assemble green; server typecheck + 53/53 tests; Docker image build + in-container assembleDebug 4m53s green; emulator UAT flows incl. CRUD, inspection/signature/PDF/cascade delete, notification, export; Pages internal docs moved to docs-internal/.
 - Residual: deployed Worker not updated (needs owner `wrangler deploy`); emulator retains UAT state; fresh-inspection "DEFICIENT" wording for unverified checks (product decision); git history purge of old secrets remains a human action.
+## 2026-12-27 — Round 2 audit pipeline (branch `air/full-audit-repair`)
+
+- Rules repeated by user -> second pass on repaired state: swarm review (2 reviewers: Android, server+contract) -> parallel repair coders -> clean-clone CI job simulation -> emulator UAT -> regression.
+- Findings: server 1 major + 7 minor; Android 1 high + 4 medium + 6 low + test gaps. Commit `ac48ea5` (server 53->63 tests, Android 146->175 tests).
+- Verification: clean-clone CI sim all 3 jobs green (server 63 tests, android debug 47 tasks, android release 54 tasks); final local regression Android 175 tests 0 fail + debug/release assemble green; server typecheck + 63/63; round-2 emulator UAT (classifier preset -> Fire Extinguisher protocol; Enterprise->Free paywall simulation + lazy ads init) passed; default debug APK installed.
+- Not pushed/merged. Docs commit follows.

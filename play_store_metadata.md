@@ -62,14 +62,14 @@ Inspect up to 5 safety assets free every calendar month, or upgrade to SafetyLog
 
 ---
 
-## 4. Release Notes / What's New (v1.0.6 - Build 9)
+## 4. Release Notes / What's New (v1.0.21 - Build 24)
 
-*Character count: 465 / 500 max*
+*Character count: 486 / 500 max*
 
 ```text
-• Seamless Self-Service Billing: Unlocked instant Ad-Free, Individual Pro, and Enterprise license activation for all account holders.
-• Multi-Seat Organization Elevation: Purchasing Enterprise automatically elevates the account holder to Account Admin.
-• Corporate Role Security: Subordinate team members are protected while organization billing is strictly managed by Admins and Owner.
-• End-to-End Inspection Flow: In-app paywall integration directly from inspection limit verification.
+• Reliability & Bug Fixes: Resolved inspection date handling, reminder scheduling and PDF signature edge cases across devices.
+• Security Hardening: Server-verified roles and entitlements, stronger purchase-token validation, and encrypted local storage updates.
+• Billing Accuracy: Subscription status, grace periods and cancellations now stay in sync with Google Play.
+• Privacy & Compliance: Clearer data-deletion and permission disclosures; release builds ship without test controls.
 ```
 

@@ -11,7 +11,7 @@
 - J1.1 Google sign-in -> server verifies ID token -> snapshot issued; role/tier from KV.
 - J1.2 Email inspector sign-in (PBKDF2) -> snapshot; wrong password rejected.
 - J1.3 Owner creates/revokes inspector credential; role sync.
-- J1.4 Offline refresh within 15-min TTL; expired snapshot rejected; 7-day grace refresh.
+- J1.4 Offline refresh within 15-min TTL; expired snapshot rejected; 24h grace refresh (`REFRESH_GRACE_SECONDS` default 86400).
 - J1.5 Sign-out clears session; no token leak in UI.
 
 ### J2 Equipment CRUD
@@ -65,7 +65,7 @@
 - J10.1 CI green on push/PR.
 - J10.2 Release build fails without keystore creds.
 - J10.3 Schema export committed.
-- J10.4 Docker build (fix android-37).
+- J10.4 Docker build (`Dockerfile.android` installs `platforms;android-37.2` + `build-tools;36.0.0`; `.dockerignore` keeps keystores/secrets out of the context).
 
 ## Automation coverage gaps
 Existing tests: ChecklistRegistry, AlarmCodes, PackageCrypto, TeamSyncEngine, EntitlementManager,

@@ -43,11 +43,11 @@ the app is usable for inspections but no privileged action is possible.
 
 ## Deploy the server
 
-See `server/README.md` for the full walkthrough. Short version:
+See `server/README.md` for the full walkthrough (Node 24+ required). Short version:
 
 ```bash
 cd server
-npm install
+npm ci
 cp wrangler.example.toml wrangler.toml
 # create the KV namespace and put its id in wrangler.toml
 npm run keys                                   # prints the two base64 key values
@@ -57,7 +57,17 @@ npx wrangler secret put GOOGLE_SERVICE_ACCOUNT_JSON
 npm run deploy
 ```
 
-Then add to `gradle.properties` (or environment variables) of every build that should use
+Optional Worker `[vars]` tuning (all omitted by default; see `server/wrangler.example.toml`):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `REFRESH_GRACE_SECONDS` | `86400` (24h) | Seconds an expired snapshot can still be exchanged at `/v1/auth/refresh` (clamped 60..604800) |
+| `AUTH_RATE_LIMIT_MAX` | `20` | Max `/v1/auth/email` + `/v1/auth/exchange` requests per client IP per window |
+| `AUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds (clamped 10..3600) |
+| `ALLOWED_ORIGINS` | unset (`*`) | Optional comma-separated CORS origin allowlist; unset keeps the wildcard for the mobile client |
+
+Then add to `gradle.properties`, or supply as environment variables / CLI `-P` properties
+(precedence: `-P` > env > `gradle.properties`) for every build that should use
 server authority:
 
 ```properties
@@ -111,13 +121,15 @@ Server-side hardening on these routes (all fail closed):
   claim when it equals the raw nonce or `sha256Hex(nonce)`.
 - `/v1/auth/refresh` rejects a snapshot whose `sub` is `email:<address>` once that inspector
   credential has been deleted (401 `Credential revoked`), and accepts expired snapshots only
-  within `REFRESH_GRACE_SECONDS` (default 24h).
+  within `REFRESH_GRACE_SECONDS` (default 86400 = 24h).
 - `/v1/auth/email` and `/v1/auth/exchange` are rate limited per client IP
-  (`AUTH_RATE_LIMIT_MAX` / `AUTH_RATE_LIMIT_WINDOW_SECONDS`, 429 + `Retry-After`).
+  (`AUTH_RATE_LIMIT_MAX` default 20 / `AUTH_RATE_LIMIT_WINDOW_SECONDS` default 60, 429 + `Retry-After`).
 - `/v1/purchases/verify` expects the app to set Play `BillingFlowParams.setObfuscatedAccountId(sha256Hex(email.trim().toLowerCase()))`;
-  a mismatch with Play's `obfuscatedExternalAccountId` is rejected as `Account mismatch`,
-  recurring subscriptions carry Play's `expiryTime` and `GRACE_PERIOD` state, and paid access
-  is dropped once that expiry passes.
+  a mismatch with Play's `obfuscatedExternalAccountId` is rejected as `Account mismatch`
+  (legacy purchases without an account id are accepted). Recurring subscriptions carry Play's
+  `expiryTime` and `GRACE_PERIOD` state; cancel-at-period-end (`SUBSCRIPTION_STATE_CANCELED`
+  with a future expiry) stays entitled (`ACTIVE`) until Play's expiry, and paid access is
+  dropped once that expiry passes.
 
 ## Offline behavior
 
@@ -133,10 +145,10 @@ Server-side hardening on these routes (all fail closed):
 ## Verification
 
 ```bash
-# server (Node 20+)
-cd server && npm install && npm run typecheck && npm test
+# server (Node 24+; `npm run typecheck` covers src/ and tests/)
+cd server && npm ci && npm run typecheck && npm test
 
-# app
+# app (compileSdk 37.2; Dockerfile.android installs platforms;android-37.2)
 ./gradlew testDebugUnitTest
 ```
 
@@ -158,8 +170,8 @@ policy matrix.
 - **Play purchase verification** still needs a Google Cloud service account with the
   `androidpublisher` scope and access to the app in Play Console. Without
   `GOOGLE_SERVICE_ACCOUNT_JSON` the endpoint fails closed. See the manual setup steps below.
-- **D-06 / D-07 / D-08** are fixed in `docs/TEAM_SYNC.md`, and **D-21** in
-  `docs/CREDENTIAL_ROTATION.md`.
+- **D-06 / D-07 / D-08** are fixed in `docs-internal/TEAM_SYNC.md`, and **D-21** in
+  `docs-internal/CREDENTIAL_ROTATION.md`.
 
 ## Deployed instance (2026-11-18)
 

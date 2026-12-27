@@ -52,7 +52,7 @@ test("RS256 JWTs verify with the public key and reject tampering", async () => {
 
   const tampered = token.slice(0, -2) + (token.endsWith("aa") ? "bb" : "aa");
   assert.equal(await verifyJwt(tampered, publicKey), null);
-  assert.equal(parseJwt(token).payload.sub, "user");
+  assert.equal(parseJwt<{ sub: string }>(token).payload.sub, "user");
 });
 
 test("signed snapshots are accepted while valid and rejected when expired", async () => {

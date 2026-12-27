@@ -5,7 +5,7 @@
 ## What was exposed
 
 `SAFETYLOG_KEYSTORE_PASSWORD` and `SAFETYLOG_KEY_PASSWORD` were committed in plaintext in
-the initial release commit, and an older fallback (`safetylogPass2026`) was previously
+the initial release commit, and an older fallback (`<redacted historical value>`) was previously
 hardcoded in `app/build.gradle.kts`. A global `~/.gradle/gradle.properties` also held the
 old values.
 

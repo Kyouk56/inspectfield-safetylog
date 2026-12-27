@@ -100,7 +100,7 @@ Review context worth knowing before judging the changes:
 ### F-10 Committed signing passwords + debug-signature fallback (High) — FIXED (rotate still required)
 - **Files:** `gradle.properties`, `app/build.gradle.kts`
 - **Before:** `SAFETYLOG_KEYSTORE_PASSWORD` / `SAFETYLOG_KEY_PASSWORD` were committed in plaintext;
-  the build script had hardcoded fallbacks (`safetylogPass2026`) and silently signed release with
+  the build script had hardcoded fallbacks (`<redacted historical value>`) and silently signed release with
   the debug key when the keystore was missing. `org.gradle.java.home` hard-coded one developer's
   JDK path.
 - **After:** passwords removed (env/CI only), hardcoded fallbacks removed, debug fallback removed
@@ -234,9 +234,9 @@ These were reported in the review and are **intentionally not changed** in this 
 should treat them as known open issues, not regressions.
 
 > Follow-up (2026-11-17/18): D-01, D-02, D-05 and D-12 are addressed by the
-> server-authoritative layer in `docs/SERVER_AUTHORIZATION.md`. D-06/D-07/D-08 are fixed in
-> `docs/TEAM_SYNC.md`. D-21 credentials were rotated and the remote history was force-pushed;
-> see `docs/CREDENTIAL_ROTATION.md`. The remaining code-level items (D-03, D-09, D-10, D-11,
+> server-authoritative layer in `docs-internal/SERVER_AUTHORIZATION.md`. D-06/D-07/D-08 are fixed in
+> `docs-internal/TEAM_SYNC.md`. D-21 credentials were rotated and the remote history was force-pushed;
+> see `docs-internal/CREDENTIAL_ROTATION.md`. The remaining code-level items (D-03, D-09, D-10, D-11,
 > D-14, D-15, D-17, D-18, D-19) were also addressed in this pass: scoped legacy-role
 > migration, exact-alarm permission UI, collision-free alarm request codes with cooperative
 > boot timeout, atomic free-tier quota insert and month-boundary-aware count flow, OAuth

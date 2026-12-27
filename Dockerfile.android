@@ -18,9 +18,9 @@ RUN mkdir -p "$ANDROID_SDK_ROOT/cmdline-tools" \
   && mv "$ANDROID_SDK_ROOT/cmdline-tools/cmdline-tools" "$ANDROID_SDK_ROOT/cmdline-tools/latest" \
   && rm -f /tmp/cmdline-tools.zip
 
-# compileSdk 37 / target 36; install 36+37 + build-tools 36.x
+# compileSdk 37.2 / target 36; install platform 37.2 + build-tools 36.0.0
 RUN yes | sdkmanager --licenses >/dev/null || true \
-  && sdkmanager --install "platform-tools" "platforms;android-36" "platforms;android-37" "build-tools;36.0.0"
+  && sdkmanager --install "platform-tools" "platforms;android-37.2" "build-tools;36.0.0"
 
 WORKDIR /app
 COPY . .

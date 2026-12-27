@@ -1,14 +1,42 @@
-.git
-.gradle
-.idea
-.kotlin
-.vscode
-build
-app/build
-*/build
-local.properties
+# The Docker build only needs the Gradle wrapper + Android module sources.
+# Keep secrets, signing keys, build outputs, docs and the Worker out of the build context.
+
+# VCS / IDE / tool caches
+.git/
+.gradle/
+.idea/
+.kotlin/
+.vscode/
 *.iml
+out/
+release/
+
+# Build outputs and local SDK config
+build/
+app/build/
+*/build/
+local.properties
 .env
-out
-server/node_modules
-server/.wrangler
+*.apk
+*.aab
+
+# Signing material and local secrets
+keystore/
+app/keystore/
+*.jks
+*.keystore
+*.p12
+*.pfx
+signing-secrets.properties
+keystore.properties
+
+# Non-build assets / dev artifacts
+artwork/
+*.png
+dump.xml
+apps_agent.db
+
+# Not needed to build the debug APK
+server/
+docs/
+docs-internal/

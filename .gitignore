@@ -27,3 +27,21 @@ app/keystore/*.jks
 node_modules/
 server/wrangler.toml
 signing-secrets.properties
+
+# Signing keys / local secrets (keystore.properties.example stays tracked)
+keystore/
+app/keystore/
+*.p12
+*.pfx
+.dev.vars
+server/.dev.vars
+
+# Wrangler local state
+.wrangler/
+server/.wrangler/
+
+# Local dev artifacts (screenshots, UI dumps, server DB, ad-hoc release output)
+dump.xml
+/*.png
+/release/
+/apps_agent.db

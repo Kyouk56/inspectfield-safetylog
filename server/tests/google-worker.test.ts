@@ -34,7 +34,7 @@ async function makeKey(kid: string): Promise<{ privateKey: CryptoKey; jwk: Recor
     true,
     ["sign", "verify"]
   ) as CryptoKeyPair;
-  const jwk = await crypto.subtle.exportKey("jwk", pair.publicKey) as Record<string, unknown>;
+  const jwk = await crypto.subtle.exportKey("jwk", pair.publicKey) as unknown as Record<string, unknown>;
   jwk.kid = kid;
   jwk.alg = "RS256";
   jwk.use = "sig";

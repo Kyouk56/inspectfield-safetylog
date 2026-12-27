@@ -6,7 +6,7 @@ Google sign-in it exchanges the Google ID token for a short-lived, RS256-signed
 **authorization snapshot** and uses that snapshot for all permission checks.
 
 This directly closes the findings D-01, D-02, D-05 and D-12 in
-`docs/REVIEW_FIX_VALIDATION_LOG.md`.
+`docs-internal/REVIEW_FIX_VALIDATION_LOG.md`.
 
 ## What it does
 
@@ -19,11 +19,16 @@ This directly closes the findings D-01, D-02, D-05 and D-12 in
 5. Verifies Play Store purchase tokens through the Google Play Developer API before
    granting a paid tier.
 
+## Requirements
+
+- Node.js 24 or newer (`engines.node: ">=24"`, matching CI) and npm.
+- `npm run typecheck` covers `src/` and `tests/`; `npm test` runs the `tsx --test` suite.
+
 ## Deploy
 
 ```bash
 cd server
-npm install
+npm ci
 cp wrangler.example.toml wrangler.toml
 # 1. Create a KV namespace: npx wrangler kv namespace create AUTH_REGISTRY
 # 2. Paste its id into wrangler.toml
@@ -37,8 +42,27 @@ npm run deploy
 ```
 
 The app reads `AUTH_API_BASE_URL` (e.g. `https://safetylog-auth.<subdomain>.workers.dev`)
-and `AUTH_PUBLIC_KEY_SPKI_BASE64` from `gradle.properties` / environment. See
-`docs/SERVER_AUTHORIZATION.md` for the full client-side integration and rollout plan.
+and `AUTH_PUBLIC_KEY_SPKI_BASE64` from CLI `-P`, environment, or `gradle.properties`
+(CLI > env > `gradle.properties`). See `docs-internal/SERVER_AUTHORIZATION.md` for the
+full client-side integration and rollout plan.
+
+## Configuration
+
+Secrets (`wrangler secret put`): `SIGNING_KEY_PKCS8_BASE64`, `SIGNING_KEY_SPKI_BASE64`,
+optional `GOOGLE_SERVICE_ACCOUNT_JSON`.
+
+Worker `[vars]` (see `wrangler.example.toml`):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `WEB_CLIENT_ID` | — | Web client ID the app's Google ID token audience must match |
+| `ANDROID_PACKAGE` | — | Android package name Play purchase verification expects |
+| `OWNER_EMAILS` | — | Comma-separated verified emails allowed to hold OWNER |
+| `SNAPSHOT_TTL_SECONDS` | `900` | Snapshot lifetime (clamped 60..86400) |
+| `REFRESH_GRACE_SECONDS` | `86400` (24h) | How long an expired snapshot may still be refreshed (clamped 60..604800) |
+| `AUTH_RATE_LIMIT_MAX` | `20` | Best-effort per-IP request cap on `/v1/auth/email` and `/v1/auth/exchange` |
+| `AUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds (clamped 10..3600) |
+| `ALLOWED_ORIGINS` | unset (`*`) | Optional comma-separated CORS origin allowlist; unset keeps the wildcard used by the mobile client |
 
 ## API
 
@@ -57,8 +81,11 @@ and `AUTH_PUBLIC_KEY_SPKI_BASE64` from `gradle.properties` / environment. See
 | `POST` | `/v1/purchases/verify` | snapshot bearer | `{purchaseToken, productId}` → verify with Play, update entitlement |
 
 All authenticated responses are `Cache-Control: no-store`. `POST /v1/auth/email` and
-`POST /v1/auth/exchange` are rate limited per client IP (best effort in KV; put a
-Cloudflare WAF rate-limit rule in front as the primary control).
+`POST /v1/auth/exchange` are rate limited per client IP (best effort in KV, `429` +
+`Retry-After`; tuned by `AUTH_RATE_LIMIT_MAX` / `AUTH_RATE_LIMIT_WINDOW_SECONDS`; put a
+Cloudflare WAF rate-limit rule in front as the primary control). `POST /v1/auth/exchange`
+rejects a missing or blank `nonce` with `400`, and accepts a token whose `nonce` claim equals
+the raw nonce or `sha256Hex(nonce)`.
 
 ## Security notes
 
@@ -69,11 +96,14 @@ Cloudflare WAF rate-limit rule in front as the primary control).
 - The OWNER allowlist lives in the `OWNER_EMAILS` Worker variable, not in the app.
 - `GOOGLE_SERVICE_ACCOUNT_JSON` is optional: without it, purchase verification fails
   closed and no paid entitlement can be granted by the app.
-- Purchase tokens are bound to the verifying account in KV. The app sets Play's
-  `obfuscatedAccountId` to `sha256Hex(email.trim().toLowerCase())`; a Play response whose
-  `obfuscatedExternalAccountId` differs is rejected. KV is eventually consistent, so the
-  binding is checked both before and after the Play round-trip, but two simultaneous
-  first-time verifications of the same token can still both pass in different colos.
-- Recurring subscriptions store Play's `expiryTime`; once it passes (or a re-verification
-  reports the subscription is no longer active) the snapshot drops to `effectiveTier: FREE`
-  with `paymentStatus: CANCELLED`.
+- Purchase tokens are bound to the verifying account in KV. The obfuscated-account-id
+  contract: the app must set Play's `BillingFlowParams.setObfuscatedAccountId(sha256Hex(email.trim().toLowerCase()))`;
+  a Play response whose `obfuscatedExternalAccountId` differs is rejected (`Account mismatch`);
+  legacy purchases that carry no `obfuscatedExternalAccountId` are accepted. KV is eventually
+  consistent, so the binding is checked both before and after the Play round-trip, but two
+  simultaneous first-time verifications of the same token can still both pass in different colos.
+- Recurring subscriptions store Play's `expiryTime` and `GRACE_PERIOD` state. Cancel-at-period-end
+  (Play `SUBSCRIPTION_STATE_CANCELED` with a future `expiryTime`) stays entitled
+  (`paymentStatus: ACTIVE`) until that expiry; once it passes (or a re-verification reports the
+  subscription is no longer active) the snapshot drops to `effectiveTier: FREE` with
+  `paymentStatus: CANCELLED`.

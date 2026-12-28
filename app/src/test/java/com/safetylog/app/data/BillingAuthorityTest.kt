@@ -678,12 +678,47 @@ class BillingAuthorityTest {
         assertEquals(setOf("tok-no-snapshot"), repo.pendingAcknowledgementTokens())
         assertTrue("never acknowledged while no snapshot is cached", repo.verificationRequestedTokensSnapshot().isEmpty())
 
-        // One stored snapshot re-queries Play once; the next routine refresh does not.
-        assertTrue(repo.takeSnapshotDependentWork())
+        // One stored snapshot re-queries Play once; only an OK Play answer consumes the
+        // work, and the next routine refresh does not re-query.
+        assertTrue(repo.hasSnapshotDependentWork())
+        val subs = repo.productTypeForSku(BillingRepository.SKU_INDIVIDUAL_PRO)
+        assertTrue(repo.onQueryPurchasesResponse(subs, responseOk = true))
         assertTrue(repo.missingSnapshotPurchaseTokens().isEmpty())
-        assertFalse("routine refresh snapshots must not re-query Play again", repo.takeSnapshotDependentWork())
+        assertFalse("routine refresh snapshots must not re-query Play again", repo.hasSnapshotDependentWork())
         // The consumed missing-snapshot retry is cancelled so a late scheduled retry no-ops.
         assertFalse(repo.beginVerificationRetry("tok-no-snapshot", Long.MAX_VALUE))
+    }
+
+    @Test
+    fun failedPlayQueryKeepsSnapshotDependentWorkPendingUntilAnOkAnswer() {
+        var now = 1_000_000_000_000L
+        val repo = BillingRepository(FakePrefs(), debugMode = false, deferAcknowledgement = true, nowMs = { now })
+        repo.onPurchaseVerified = { _, _ -> }
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_AD_FREE), "tok-awaiting-snapshot", isAcknowledged = false)
+        repo.markVerificationMissingSnapshot("tok-awaiting-snapshot")
+        assertEquals(30_000L, repo.scheduleVerificationRetry("tok-awaiting-snapshot"))
+        val inApp = repo.productTypeForSku(BillingRepository.SKU_AD_FREE)
+        val subs = repo.productTypeForSku(BillingRepository.SKU_INDIVIDUAL_PRO)
+        assertTrue(repo.hasSnapshotDependentWork())
+
+        // A disconnected/outage Play query (non-OK) must not consume the work: the token
+        // stays waiting and its scheduled retry stays intact.
+        assertFalse(repo.onQueryPurchasesResponse(inApp, responseOk = false))
+        assertTrue(repo.hasSnapshotDependentWork())
+        assertEquals(setOf("tok-awaiting-snapshot"), repo.missingSnapshotPurchaseTokens())
+        now += 30_000L
+        assertTrue("a non-OK query must leave the scheduled retry due", repo.shouldRetryVerification("tok-awaiting-snapshot", now))
+
+        // An OK query for the other product type cannot have re-delivered this purchase.
+        assertFalse(repo.onQueryPurchasesResponse(subs, responseOk = true))
+        assertTrue(repo.hasSnapshotDependentWork())
+
+        // An OK query for the token's product type consumes the work and clears its retry.
+        assertTrue(repo.onQueryPurchasesResponse(inApp, responseOk = true))
+        assertFalse(repo.hasSnapshotDependentWork())
+        assertTrue(repo.missingSnapshotPurchaseTokens().isEmpty())
+        assertFalse(repo.shouldRetryVerification("tok-awaiting-snapshot", now + 60_000L))
+        assertFalse("consumed work is not re-query-triggering", repo.onQueryPurchasesResponse(inApp, responseOk = true))
     }
 
     @Test
@@ -694,7 +729,7 @@ class BillingAuthorityTest {
         repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-in-flight", isAcknowledged = false)
         assertEquals(setOf("tok-in-flight"), repo.pendingAcknowledgementTokens())
         assertEquals(setOf("tok-in-flight"), repo.verificationRequestedTokensSnapshot())
-        assertFalse("a verification in flight is not waiting on a snapshot", repo.takeSnapshotDependentWork())
+        assertFalse("a verification in flight is not waiting on a snapshot", repo.hasSnapshotDependentWork())
     }
 
     @Test
@@ -744,7 +779,7 @@ class BillingAuthorityTest {
         repo.acknowledgePendingPurchase("tok-ack")
 
         assertEquals("a non-OK acknowledgement must keep the token pending", setOf("tok-ack"), repo.pendingAcknowledgementTokens())
-        assertEquals(listOf("tok-ack" to 30_000L), retries)
+        assertEquals(listOf("tok-ack" to BillingRepository.ACK_CALLBACK_TIMEOUT_MS, "tok-ack" to 30_000L), retries)
         assertFalse("retry is not due before its delay", repo.retryPendingAcknowledgement("tok-ack"))
 
         now += 30_000L
@@ -769,20 +804,57 @@ class BillingAuthorityTest {
 
         repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-ack-budget", isAcknowledged = false)
         repo.acknowledgePendingPurchase("tok-ack-budget")
-        assertEquals(listOf(30_000L), retries)
+        assertEquals(listOf(60_000L, 30_000L), retries)
 
         // Each scheduled retry consumes one step of the bounded budget: 2m, 5m, then done.
         now += 30_000L
         assertTrue(repo.retryPendingAcknowledgement("tok-ack-budget"))
-        assertEquals(listOf(30_000L, 120_000L), retries)
+        assertEquals(listOf(60_000L, 30_000L, 60_000L, 120_000L), retries)
         now += 120_000L
         assertTrue(repo.retryPendingAcknowledgement("tok-ack-budget"))
-        assertEquals(listOf(30_000L, 120_000L, 300_000L), retries)
+        assertEquals(listOf(60_000L, 30_000L, 60_000L, 120_000L, 60_000L, 300_000L), retries)
         now += 300_000L
         assertTrue(repo.retryPendingAcknowledgement("tok-ack-budget"))
-        assertEquals("budget spent: no further retry is scheduled", listOf(30_000L, 120_000L, 300_000L), retries)
+        assertEquals("budget spent: no further failure retry is scheduled", listOf(60_000L, 30_000L, 60_000L, 120_000L, 60_000L, 300_000L, 60_000L), retries)
         assertFalse(repo.retryPendingAcknowledgement("tok-ack-budget"))
         assertEquals("the token stays pending for the next Play delivery", setOf("tok-ack-budget"), repo.pendingAcknowledgementTokens())
+    }
+
+    @Test
+    fun lostAcknowledgementCallbackIsRetriedAfterTheCallbackTimeout() {
+        var now = 1_000_000_000_000L
+        val repo = BillingRepository(FakePrefs(), debugMode = false, deferAcknowledgement = true, nowMs = { now })
+        val sent = mutableListOf<String>()
+        val retries = mutableListOf<Pair<String, Long>>()
+        repo.onPurchaseVerified = { _, _ -> }
+        repo.acknowledgementSender = { token, onResult ->
+            sent += token
+            // The first Play call loses its callback (service disconnected mid-call).
+            if (sent.size >= 2) onResult(true)
+        }
+        repo.onAcknowledgementRetryNeeded = { token, delayMs -> retries += token to delayMs }
+
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-lost", isAcknowledged = false)
+        repo.acknowledgePendingPurchase("tok-lost")
+        assertEquals(listOf("tok-lost"), sent)
+        assertEquals("the token stays pending until Play confirms", setOf("tok-lost"), repo.pendingAcknowledgementTokens())
+        assertEquals(listOf("tok-lost" to BillingRepository.ACK_CALLBACK_TIMEOUT_MS), retries)
+
+        // Duplicate calls while the send is in flight are ignored.
+        repo.acknowledgePendingPurchase("tok-lost")
+        assertEquals(1, sent.size)
+
+        // Before the callback timeout nothing is retried.
+        now += BillingRepository.ACK_CALLBACK_TIMEOUT_MS - 1
+        assertFalse(repo.retryPendingAcknowledgement("tok-lost"))
+        assertEquals(1, sent.size)
+
+        // Past the timeout with no callback, the retry re-sends the acknowledgement.
+        now += 1
+        assertTrue(repo.retryPendingAcknowledgement("tok-lost"))
+        assertEquals(listOf("tok-lost", "tok-lost"), sent)
+        assertTrue("an OK acknowledgement clears the pending token", repo.pendingAcknowledgementTokens().isEmpty())
+        assertFalse(repo.retryPendingAcknowledgement("tok-lost"))
     }
 
     @Test

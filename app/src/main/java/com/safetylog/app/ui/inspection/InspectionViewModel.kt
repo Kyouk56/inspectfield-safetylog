@@ -99,12 +99,14 @@ class InspectionViewModel(
             combine(
                 authRepository.currentUser,
                 authorizationRepository.snapshot,
-                authorizationRepository.sessionRejected
-            ) { user, signed, sessionRejected ->
+                authorizationRepository.sessionRejected,
+                AuthorizationPolicy.graceTickFlowWhenActive(authorizationRepository.snapshot)
+            ) { user, signed, sessionRejected, nowEpochSeconds ->
                 AuthorizationPolicy.resolveReadOnlyRole(
                     serverConfigured = ServerAuthorization.isConfigured,
                     snapshot = signed,
                     localRole = user?.role,
+                    nowEpochSeconds = nowEpochSeconds,
                     sessionRejected = sessionRejected
                 )
             }.collect { role ->
@@ -119,12 +121,14 @@ class InspectionViewModel(
             combine(
                 billingRepository.isAdFree,
                 authorizationRepository.snapshot,
-                authorizationRepository.sessionRejected
-            ) { localAdFree, signed, sessionRejected ->
+                authorizationRepository.sessionRejected,
+                AuthorizationPolicy.graceTickFlowWhenActive(authorizationRepository.snapshot)
+            ) { localAdFree, signed, sessionRejected, nowEpochSeconds ->
                 AuthorizationPolicy.resolveEffectiveAdFree(
                     serverConfigured = ServerAuthorization.isConfigured,
                     snapshot = signed,
                     localAdFree = localAdFree,
+                    nowEpochSeconds = nowEpochSeconds,
                     sessionRejected = sessionRejected
                 )
             }.collect { adFree ->

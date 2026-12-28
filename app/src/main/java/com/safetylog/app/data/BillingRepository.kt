@@ -193,6 +193,9 @@ class BillingRepository private constructor(
     // (restore not finished, or the payer is signed out). A later stored snapshot re-queries
     // Play for these instead of leaving them stranded until the next process start.
     private val missingSnapshotTokens: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    // Product type ("subs"/"inapp") of each missing-snapshot token so an OK Play query for
+    // one product type only consumes the work that query could have re-delivered.
+    private val missingSnapshotProductType: ConcurrentHashMap<String, String> = ConcurrentHashMap()
     // In-process retry bookkeeping for inconclusive verifications: attempts consumed per
     // token and when the next scheduled retry becomes due.
     private val verificationAttempts: ConcurrentHashMap<String, Int> = ConcurrentHashMap()
@@ -204,6 +207,10 @@ class BillingRepository private constructor(
     // [onAcknowledgementRetryNeeded] and calls [retryPendingAcknowledgement].
     private val ackAttempts: ConcurrentHashMap<String, Int> = ConcurrentHashMap()
     private val ackNextRetryAtMs: ConcurrentHashMap<String, Long> = ConcurrentHashMap()
+    // When the current Play acknowledgement call was sent per token. The token stays pending
+    // until Play answers OK; a lost callback (disconnect mid-call) is detected once this is
+    // older than ACK_CALLBACK_TIMEOUT_MS and the scheduled retry re-sends the acknowledgement.
+    private val ackSentAtMs: ConcurrentHashMap<String, Long> = ConcurrentHashMap()
     // Tokens the authorization server authoritatively rejected: Play keeps re-delivering
     // the unacknowledged purchase, which must not re-apply the rejected grant. Tracked for
     // this process as raw tokens and across process death as SHA-256 hashes (never the raw
@@ -529,7 +536,9 @@ class BillingRepository private constructor(
         val subsQueryStartedAt = nowMs()
 
         client.queryPurchasesAsync(subsParams) { billingResult, purchases ->
-            if (billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
+            val responseOk = billingResult.responseCode == BillingClient.BillingResponseCode.OK
+            onQueryPurchasesResponse(PRODUCT_TYPE_SUBS, responseOk)
+            if (responseOk) {
                 pruneTrackingAfterQuery(PRODUCT_TYPE_SUBS, purchases.map { it.purchaseToken }.toSet(), subsQueryStartedAt)
                 var foundActiveSubscription = false
                 var foundPendingPurchase = false
@@ -566,7 +575,9 @@ class BillingRepository private constructor(
         val inAppQueryStartedAt = nowMs()
 
         client.queryPurchasesAsync(inAppParams) { billingResult, purchases ->
-            if (billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
+            val responseOk = billingResult.responseCode == BillingClient.BillingResponseCode.OK
+            onQueryPurchasesResponse(PRODUCT_TYPE_INAPP, responseOk)
+            if (responseOk) {
                 pruneTrackingAfterQuery(PRODUCT_TYPE_INAPP, purchases.map { it.purchaseToken }.toSet(), inAppQueryStartedAt)
                 val hasAdFreePurchase = purchases.any {
                     it.purchaseState == Purchase.PurchaseState.PURCHASED && it.products.contains(SKU_AD_FREE)
@@ -747,25 +758,39 @@ class BillingRepository private constructor(
 
     /**
      * Acknowledges a purchase whose server verification was accepted (VERIFIED) or
-     * inconclusive (KEEP), or re-sends a failed acknowledgement. Only tokens this process
-     * deferred are acknowledged here: a purchase the server authoritatively rejected stays
-     * unacknowledged so Play refunds it.
+     * inconclusive (KEEP), or re-sends a failed/timed-out acknowledgement. Only tokens
+     * this process deferred are acknowledged here: a purchase the server authoritatively
+     * rejected stays unacknowledged so Play refunds it.
      *
-     * The pending token is only cleared once Play confirms the acknowledgement. On a
-     * non-OK answer (or a throwing Play call) the token is put back as pending and a
-     * bounded re-acknowledgement is scheduled, so a transient Play failure cannot leave a
-     * paid purchase unacknowledged (Play auto-refunds after three days).
+     * The token stays pending until Play confirms the acknowledgement. On a non-OK answer
+     * (or a throwing Play call) a bounded re-acknowledgement is scheduled. A callback that
+     * never arrives (Play disconnected mid-call) is covered by the callback-timeout retry
+     * scheduled here: once [ACK_CALLBACK_TIMEOUT_MS] passes, [retryPendingAcknowledgement]
+     * re-sends it, so a paid purchase cannot be left unacknowledged (Play auto-refunds
+     * after three days).
      */
     fun acknowledgePendingPurchase(purchaseToken: String) {
         if (purchaseToken.isBlank()) return
-        if (!pendingAckTokens.remove(purchaseToken)) {
+        if (isRejectedToken(purchaseToken)) return
+        if (purchaseToken !in pendingAckTokens) {
             Log.w(TAG, "No deferred acknowledgement pending for this purchase token")
             return
         }
-        ackNextRetryAtMs.remove(purchaseToken)
+        val now = nowMs()
+        val inFlightSince = ackSentAtMs[purchaseToken]
+        if (inFlightSince != null && now - inFlightSince < ACK_CALLBACK_TIMEOUT_MS) {
+            // A send is already in flight; rely on its callback or the scheduled retry.
+            return
+        }
+        ackSentAtMs[purchaseToken] = now
+        ackNextRetryAtMs[purchaseToken] = now + ACK_CALLBACK_TIMEOUT_MS
+        onAcknowledgementRetryNeeded?.invoke(purchaseToken, ACK_CALLBACK_TIMEOUT_MS)
         val onResult: (Boolean) -> Unit = { ok ->
+            ackSentAtMs.remove(purchaseToken, now)
             if (ok) {
+                pendingAckTokens.remove(purchaseToken)
                 ackAttempts.remove(purchaseToken)
+                ackNextRetryAtMs.remove(purchaseToken)
             } else {
                 handleAcknowledgementFailure(purchaseToken)
             }
@@ -780,6 +805,7 @@ class BillingRepository private constructor(
 
     /** Puts a token whose acknowledgement failed back as pending and schedules a bounded retry. */
     private fun handleAcknowledgementFailure(purchaseToken: String) {
+        ackSentAtMs.remove(purchaseToken)
         if (isRejectedToken(purchaseToken)) return
         pendingAckTokens.add(purchaseToken)
         val attempt = ackAttempts.merge(purchaseToken, 1, Int::plus) ?: 1
@@ -795,9 +821,9 @@ class BillingRepository private constructor(
     }
 
     /**
-     * Re-sends a pending acknowledgement whose bounded retry delay has elapsed. Returns
-     * true when an acknowledgement was attempted, false when the token is not pending, was
-     * rejected, or its retry is not due yet.
+     * Re-sends a pending acknowledgement whose failure backoff or callback timeout has
+     * elapsed. Returns true when an acknowledgement was attempted, false when the token is
+     * not pending, was rejected, or its retry is not due yet.
      */
     fun retryPendingAcknowledgement(purchaseToken: String): Boolean {
         if (purchaseToken.isBlank() || isRejectedToken(purchaseToken)) return false
@@ -858,6 +884,7 @@ class BillingRepository private constructor(
         verificationRequestedTokens.remove(purchaseToken)
         verifiedTokens.remove(purchaseToken)
         missingSnapshotTokens.remove(purchaseToken)
+        missingSnapshotProductType.remove(purchaseToken)
         clearVerificationRetryState(purchaseToken)
         if (productId.isNotBlank()) trackTokenSku(purchaseToken, productId)
         val sku = productId.ifBlank { trackedSkuByToken[purchaseToken].orEmpty() }
@@ -923,29 +950,51 @@ class BillingRepository private constructor(
      * Releases the verification claim for a token that could not be verified because no
      * signed snapshot was cached yet, and remembers it as waiting on a snapshot: Play keeps
      * the purchase unacknowledged, and the next stored snapshot re-queries Play for it
-     * ([takeSnapshotDependentWork]). The token stays pending (never acknowledged) until a
-     * server verdict arrives.
+     * ([hasSnapshotDependentWork] / [onQueryPurchasesResponse]). The token stays pending
+     * (never acknowledged) until a server verdict arrives.
      */
     fun markVerificationMissingSnapshot(purchaseToken: String) {
         if (purchaseToken.isBlank()) return
         verificationRequestedTokens.remove(purchaseToken)
-        if (!isRejectedToken(purchaseToken)) missingSnapshotTokens.add(purchaseToken)
+        if (!isRejectedToken(purchaseToken)) {
+            missingSnapshotTokens.add(purchaseToken)
+            trackedSkuByToken[purchaseToken]?.let {
+                missingSnapshotProductType[purchaseToken] = productTypeForSku(it)
+            }
+        }
     }
 
     /**
-     * Reports whether any Play purchase verification is waiting on a signed snapshot and
-     * consumes the missing-snapshot tracking (with its retry bookkeeping) so one stored
-     * snapshot re-queries Play once. Verification already in flight, or a purchase with its
-     * own scheduled retry, is not waiting on a snapshot and returns false — routine refresh
-     * snapshots therefore never re-verify needlessly.
+     * True when any Play purchase verification is waiting on a signed snapshot. Peeks only:
+     * the work is consumed by [onQueryPurchasesResponse] when a Play query actually answers
+     * OK, so a disconnected/outage query leaves it armed for the next snapshot or retry.
      */
-    internal fun takeSnapshotDependentWork(): Boolean {
-        val waiting = missingSnapshotTokens.toSet()
+    internal fun hasSnapshotDependentWork(): Boolean = missingSnapshotTokens.isNotEmpty()
+
+    /**
+     * Consumes snapshot-dependent work after a Play purchases query for [productType]
+     * answered OK: the query answered, so every waiting token of that product type was
+     * either re-delivered to verification or is no longer reported by Play. Tokens of the
+     * other product type (or with unknown type when a product type is given) stay pending
+     * for their own query. Returns true when any work was consumed.
+     */
+    internal fun consumeSnapshotDependentWork(productType: String? = null): Boolean {
+        val waiting = missingSnapshotTokens.filter { token ->
+            productType == null ||
+                missingSnapshotProductType[token]?.let { it == productType } ?: true
+        }
         if (waiting.isEmpty()) return false
-        missingSnapshotTokens.clear()
-        waiting.forEach { clearVerificationRetryState(it) }
+        waiting.forEach { token ->
+            missingSnapshotTokens.remove(token)
+            missingSnapshotProductType.remove(token)
+            clearVerificationRetryState(token)
+        }
         return true
     }
+
+    /** Records a Play purchases query answer: only an OK answer consumes snapshot-dependent work. */
+    internal fun onQueryPurchasesResponse(productType: String, responseOk: Boolean): Boolean =
+        responseOk && consumeSnapshotDependentWork(productType)
 
     /** Clears retry bookkeeping for a token that reached a terminal verdict. */
     fun clearVerificationRetryState(purchaseToken: String) {
@@ -953,6 +1002,7 @@ class BillingRepository private constructor(
         verificationNextRetryAtMs.remove(purchaseToken)
         ackAttempts.remove(purchaseToken)
         ackNextRetryAtMs.remove(purchaseToken)
+        ackSentAtMs.remove(purchaseToken)
     }
 
     /**
@@ -1080,11 +1130,13 @@ class BillingRepository private constructor(
             verificationRequestedTokens.remove(token)
             verifiedTokens.remove(token)
             missingSnapshotTokens.remove(token)
+            missingSnapshotProductType.remove(token)
             rejectedTokens.remove(token)
             verificationAttempts.remove(token)
             verificationNextRetryAtMs.remove(token)
             ackAttempts.remove(token)
             ackNextRetryAtMs.remove(token)
+            ackSentAtMs.remove(token)
         }
         val presentHashes = presentTokens.mapTo(HashSet()) { hashPurchaseToken(it) }
         synchronized(rejectedTokenLock) {
@@ -1465,6 +1517,13 @@ class BillingRepository private constructor(
          * stale response must never erase it.
          */
         internal const val REJECTED_PRUNE_GUARD_MS = 60_000L
+
+        /**
+         * How long a sent Play acknowledgement may go without a callback before the retry
+         * path re-sends it (a disconnect mid-call drops the callback and would otherwise
+         * leave the purchase unacknowledged until Play auto-refunds it).
+         */
+        internal const val ACK_CALLBACK_TIMEOUT_MS = 60_000L
 
         private const val KEY_IS_PRO = "is_pro_subscriber"
         private const val KEY_SUBSCRIPTION_TIER = "safetylog_active_tier"

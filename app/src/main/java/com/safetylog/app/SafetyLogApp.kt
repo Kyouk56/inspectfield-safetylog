@@ -7,9 +7,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import com.safetylog.app.data.BillingRepository
 import com.safetylog.app.data.SafetyLogDatabase
@@ -72,13 +70,14 @@ class SafetyLogApp : Application() {
     val networkMonitor by lazy { com.safetylog.app.util.NetworkMonitor(this) }
 
     /**
-     * True once sequential startup finished on the IO coroutine: cached snapshot restored,
-     * auto-refresh started, and [billingRepository] constructed (its Keystore decrypts run
-     * there, never on main). The UI waits for this before touching app-scoped lazy state so
-     * no composable can race the initializer.
+     * Startup readiness gate: true once sequential startup finished on the IO coroutine
+     * (cached snapshot restored, auto-refresh started, [billingRepository] constructed —
+     * its Keystore decrypts run there, never on main) or once the watchdog released the
+     * gate after [STARTUP_TIMEOUT_MS]. The UI waits for this before touching app-scoped
+     * lazy state so no composable can race the initializer.
      */
-    private val _startupReady = MutableStateFlow(false)
-    val startupReady: StateFlow<Boolean> = _startupReady.asStateFlow()
+    private val startupGate = com.safetylog.app.util.StartupGate(STARTUP_TIMEOUT_MS)
+    val startupReady: StateFlow<Boolean> = startupGate.ready
 
     override fun onCreate() {
         super.onCreate()
@@ -106,6 +105,15 @@ class SafetyLogApp : Application() {
         // roster synchronously here (in this background coroutine, never on main). The UI
         // is held behind startupReady until this finishes, so the lazy billingRepository is
         // already initialized on IO when the first composable touches it.
+        // Watchdog: a wedged Keystore/TEE call or hung billing init must not leave the app on
+        // the loading screen forever, so the gate opens after the timeout with partial state.
+        startupGate.startWatchdog(appScope) {
+            Log.e(
+                "SafetyLogApp",
+                "Startup did not finish within ${STARTUP_TIMEOUT_MS}ms; releasing UI gate with partial state"
+            )
+        }
+
         appScope.launch {
             try {
                 authorizationRepository.restoreCachedSnapshot()
@@ -132,7 +140,7 @@ class SafetyLogApp : Application() {
                 // the app run with whatever state is available.
                 Log.e("SafetyLogApp", "Startup initialization failed; continuing with partial state", e)
             } finally {
-                _startupReady.value = true
+                startupGate.markReady()
             }
         }
 
@@ -144,10 +152,13 @@ class SafetyLogApp : Application() {
      * Called after [authorizationRepository] stores a new signed snapshot. Play is only
      * re-queried when a purchase verification was actually waiting on a snapshot (it could
      * not run because none was cached, e.g. the payer signed in after buying), so routine
-     * auto-refresh snapshots never trigger repeated purchase verification.
+     * auto-refresh snapshots never trigger repeated purchase verification. The waiting
+     * tokens are only consumed once the Play query actually answers OK
+     * ([com.safetylog.app.data.BillingRepository.onQueryPurchasesResponse]), so a
+     * disconnected/outage query leaves the work armed for the next snapshot or retry.
      */
     private fun onSnapshotStored() {
-        if (billingRepository.takeSnapshotDependentWork()) {
+        if (billingRepository.hasSnapshotDependentWork()) {
             billingRepository.queryPurchases()
         }
     }
@@ -239,6 +250,9 @@ class SafetyLogApp : Application() {
     }
 
     companion object {
+        /** Startup watchdog timeout: past this the UI gate opens with whatever state exists. */
+        internal const val STARTUP_TIMEOUT_MS = 15_000L
+
         lateinit var instance: SafetyLogApp
             private set
     }

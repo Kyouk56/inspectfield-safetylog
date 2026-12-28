@@ -19,6 +19,7 @@ import {
   hasUnsafeTextChars,
   isRecurringTier,
   ownsAdFree,
+  realizedEntitlement,
 } from "./types";
 import { AD_FREE_PRODUCT_ID, PurchaseVerdictCode, PurchaseVerification, verifyPlayPurchase } from "./play";
 
@@ -35,7 +36,7 @@ export interface Env {
   ALLOWED_ORIGINS?: string;
   /** Seconds an expired snapshot can still be exchanged for a fresh one (default 86400, clamp 60..604800). */
   REFRESH_GRACE_SECONDS?: string;
-  /** Max auth requests per client IP per window (default 20). */
+  /** Max auth requests per client IP per route per window (default 20). */
   AUTH_RATE_LIMIT_MAX?: string;
   /** Fixed rate-limit window in seconds (default 60, clamp 10..3600). */
   AUTH_RATE_LIMIT_WINDOW_SECONDS?: string;
@@ -423,12 +424,17 @@ async function setEntitlement(request: Request, env: Env): Promise<Response> {
   // Editing seats/status on the same recurring tier must not silently drop its Play expiry, or the
   // subscription would look perpetual. A tier change clears the stale expiry instead.
   const expiresAtMs = isRecurringTier(tier) && tier === existing.tier ? existing.expiresAtMs : undefined;
-  await registry.setEntitlement(
+  const written: EntitlementClaim = { tier, paymentStatus, seats, expiresAtMs, hasAdFree: preserveAdFree ? true : undefined };
+  await registry.setEntitlement(email, written, caller.email);
+  // Report what the write actually grants: a carried past expiry makes claimsFor yield FREE/CANCELLED.
+  const realized = realizedEntitlement(written);
+  return json(env, request, {
+    ok: true,
     email,
-    { tier, paymentStatus, seats, expiresAtMs, hasAdFree: preserveAdFree ? true : undefined },
-    caller.email
-  );
-  return json(env, request, { ok: true, email, tier, paymentStatus });
+    tier: realized.tier,
+    effectiveTier: realized.effectiveTier,
+    paymentStatus: realized.paymentStatus,
+  });
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -562,6 +568,7 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
       return json(env, request, { error: "verification_unavailable", reason: result.reason }, 503);
     }
     const boundToCaller = (bindingAfterVerify ?? "").trim().toLowerCase() === callerEmail;
+    let keptInForce = false;
     if (boundToCaller && DOWNGRADING_CODES.has(result.code)) {
       // Re-verifying a lapsed/cancelled purchase revokes paid access instead of leaving stale Pro,
       // but a recurring tier that is still in force (future expiry, or an admin-granted tier with
@@ -590,7 +597,19 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
           ? { tier: "AD_FREE" as const, paymentStatus: "ACTIVE" as const, seats: existing.seats, hasAdFree: true }
           : { tier: "FREE" as const, paymentStatus: "CANCELLED" as const, seats: existing.seats };
         await registry.setEntitlement(callerEmail, downgrade, "play_store");
+      } else {
+        // Nothing was written: an in-force recurring tier is kept. Returning 402 here would make
+        // the client roll its grant back, so report 200 kept with a fresh snapshot instead.
+        keptInForce = inForce;
       }
+    }
+    if (keptInForce) {
+      await env.AUTH_REGISTRY.put(bindingKey, callerEmail);
+      const claims = await registry.claimsFor(
+        { email: caller.email, subject: caller.sub, name: caller.name },
+        ttlSeconds(env)
+      );
+      return json(env, request, { ok: true, kept: true, snapshot: await issueSnapshot(claims, env), tier: claims.tier });
     }
     return json(env, request, { error: "purchase_not_entitled", code: result.code, reason: result.reason }, 402);
   }

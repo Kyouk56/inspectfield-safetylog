@@ -61,10 +61,11 @@ Optional Worker `[vars]` tuning (all omitted by default; see `server/wrangler.ex
 
 | Variable | Default | Effect |
 |---|---|---|
+| `SNAPSHOT_TTL_SECONDS` | `900` (15 min) | Snapshot lifetime in seconds (clamped 60..86400) |
 | `REFRESH_GRACE_SECONDS` | `86400` (24h) | Seconds an expired snapshot can still be exchanged at `/v1/auth/refresh` (clamped 60..604800) |
-| `AUTH_RATE_LIMIT_MAX` | `20` | Max `/v1/auth/email` + `/v1/auth/exchange` requests per client IP per window (clamped 1..10000) |
+| `AUTH_RATE_LIMIT_MAX` | `20` | Max requests per route per client IP per window — `/v1/auth/email` and `/v1/auth/exchange` each get their own bucket (clamped 1..10000) |
 | `AUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds (clamped 10..3600) |
-| `PURCHASE_VERIFY_RATE_LIMIT_MAX` | `20` | Max `/v1/purchases/verify` requests per account (email hash) per window, checked after request validation and before Play is called (clamped 1..10000) |
+| `PURCHASE_VERIFY_RATE_LIMIT_MAX` | `20` | Max `/v1/purchases/verify` requests per account (email hash) per window — a separate limiter per account, not shared with the auth routes — checked after request validation and before Play is called (clamped 1..10000) |
 | `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds for purchase verification (clamped 10..3600) |
 | `ALLOWED_ORIGINS` | unset (`*`) | Optional comma-separated CORS origin allowlist; unset keeps the wildcard for the mobile client (every response, wildcard or allowlisted, carries `Access-Control-Expose-Headers: Retry-After`) |
 
@@ -124,14 +125,16 @@ Server-side hardening on these routes (all fail closed):
 - `/v1/auth/refresh` rejects a snapshot whose `sub` is `email:<address>` once that inspector
   credential has been deleted (401 `Credential revoked`), and accepts expired snapshots only
   within `REFRESH_GRACE_SECONDS` (default 86400 = 24h).
-- `/v1/auth/email` and `/v1/auth/exchange` are rate limited per client IP
-  (`AUTH_RATE_LIMIT_MAX` default 20, clamped 1..10000 / `AUTH_RATE_LIMIT_WINDOW_SECONDS`
-  default 60, clamped 10..3600, 429 + `Retry-After`). Every response — wildcard CORS and an
-  `ALLOWED_ORIGINS` allowlist alike — carries `Access-Control-Expose-Headers: Retry-After` so
-  browser clients can read the retry hint.
-- `/v1/purchases/verify` is rate limited per account after snapshot auth and request-body
-  validation (so malformed `400`s do not burn quota), and before any Play call: the
-  fixed-window bucket is keyed by the SHA-256 of the caller's (lowercased) snapshot
+- `/v1/auth/email` and `/v1/auth/exchange` are rate limited per client IP with per-route
+  buckets — 20 requests per route per window (`/v1/auth/email` and `/v1/auth/exchange` each
+  get their own bucket; `AUTH_RATE_LIMIT_MAX` default 20, clamped 1..10000 /
+  `AUTH_RATE_LIMIT_WINDOW_SECONDS` default 60, clamped 10..3600, 429 + `Retry-After`). Every
+  response — wildcard CORS and an `ALLOWED_ORIGINS` allowlist alike — carries
+  `Access-Control-Expose-Headers: Retry-After` so browser clients can read the retry hint.
+- `/v1/purchases/verify` has its own limiter, separate from the auth routes, rate limited per
+  account after snapshot auth and request-body validation (so malformed `400`s do not burn
+  quota), and before any Play call: the fixed-window bucket is keyed by the SHA-256 of the
+  caller's (lowercased) snapshot
   email (`PURCHASE_VERIFY_RATE_LIMIT_MAX` default 20, clamped 1..10000 /
   `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS` default 60, clamped 10..3600, 429
   `{error: "rate_limited"}` + `Retry-After`).
@@ -141,30 +144,39 @@ Server-side hardening on these routes (all fail closed):
   `expiryTime` and `GRACE_PERIOD` state; cancel-at-period-end (`SUBSCRIPTION_STATE_CANCELED`
   with a future expiry) stays entitled (`ACTIVE`) until Play's expiry, and paid access is
   dropped once that expiry passes.
-- `/v1/purchases/verify` refusal contract: `402 {error: "purchase_not_entitled", code, reason}`
-  for genuine purchase verdicts (`code`: `not_entitled`, `not_found` for Play 404/410,
-  `product_mismatch`, `account_mismatch`); `403 purchase_token_replay` for a token bound to
-  another account; `503 {error: "verification_unavailable", reason}` when no verdict could be
-  reached — either our own configuration is missing/broken (unconfigured/malformed/invalid
-  service account, unknown product id) or verification threw (`reason: "Play verification
-  unavailable"`: unusable private key, Google OAuth token failure, Play 401/403/5xx after the
-  single token retry, network error). A `503` — of either kind — never modifies the stored
-  entitlement and never binds the token; it is never a `500`. Only `not_entitled`/`not_found`
-  on a token bound to the caller can modify the stored entitlement: a recurring tier that is no
-  longer in force downgrades and a bound `AD_FREE` token revokes lifetime ownership (see below).
+- `/v1/purchases/verify` response contract: `200 {ok: true, kept: true, snapshot, tier}` when
+  Play reported `not_entitled` / `not_found` for a token bound to the caller but the stored
+  recurring tier is still in force (status `ACTIVE`/`GRACE_PERIOD` with no expiry or a future
+  one) and nothing was written — the tier is kept and a fresh snapshot is issued with
+  `tier`/`effectiveTier` and the stored expiry unchanged (a `402` would make the client roll
+  its grant back); `402 {error: "purchase_not_entitled", code, reason}` for genuine purchase
+  verdicts (`code`: `not_entitled`, `not_found` for Play 404/410, `product_mismatch`,
+  `account_mismatch`); `403 purchase_token_replay` for a token bound to another account;
+  `503 {error: "verification_unavailable", reason}` when no verdict could be reached — either
+  our own configuration is missing/broken (unconfigured/malformed/invalid service account,
+  unknown product id) or verification threw (`reason: "Play verification unavailable"`:
+  unusable private key, Google OAuth token failure, Play 401/403/5xx after the single token
+  retry, network error). A `503` — of either kind — never modifies the stored entitlement and
+  never binds the token; it is never a `500`. Only `not_entitled`/`not_found` on a token bound
+  to the caller can modify the stored entitlement, and a change still returns `402`: a
+  recurring tier that is no longer in force downgrades, and a bound `AD_FREE` token revokes
+  lifetime ownership — an in-force recurring tier survives but the marker is removed (see
+  below).
 - Lifetime `AD_FREE` is stored as `hasAdFree` on the entitlement record (not a snapshot claim).
   It survives a later Pro/Enterprise purchase and a Pro lapse/expiry: the downgrade writes
   `AD_FREE/ACTIVE`, and an already-expired stored Pro no longer blocks a new `AD_FREE`
   purchase. Ownership is `hasAdFree === true` or a legacy
-  record written as `tier: AD_FREE` before the marker existed (`ownsAdFree()`, `src/types.ts`),
-  and `claimsFor` treats it as authoritative whatever the stored status says: a record that
-  owns `AD_FREE` always reports `effectiveTier: AD_FREE` and `tier: AD_FREE`, so a lapsed
+  record written as `tier: AD_FREE` before the marker existed (`ownsAdFree()`, `src/types.ts`).
+  A record that owns `AD_FREE` and is **not** on an in-force recurring tier reports
+  `effectiveTier: AD_FREE` and `tier: AD_FREE` whatever its stored status says, so a lapsed
   `INDIVIDUAL_PRO` / `ENTERPRISE` that falls back to the lifetime product reports
   `tier: AD_FREE, effectiveTier: AD_FREE, paymentStatus: CANCELLED` (and a
   `{tier: FREE, paymentStatus: CANCELLED, hasAdFree: true}` or
-  `{tier: AD_FREE, paymentStatus: CANCELLED}` record snaps to `AD_FREE`). `tier` is the realized
-  tier except that an expired recurring record without lifetime AD_FREE keeps its stored
-  `tier` (`INDIVIDUAL_PRO` / `ENTERPRISE`) for display with `effectiveTier: FREE`. A lapsed
+  `{tier: AD_FREE, paymentStatus: CANCELLED}` record snaps to `AD_FREE`); an in-force
+  `INDIVIDUAL_PRO` / `ENTERPRISE` keeps reporting its own tier and the ownership re-surfaces
+  as `AD_FREE` on lapse. `tier` is the realized tier except that an expired recurring record
+  without lifetime AD_FREE keeps its stored `tier` (`INDIVIDUAL_PRO` / `ENTERPRISE`) for
+  display with `effectiveTier: FREE`. A lapsed
   expiry masks `paymentStatus` to `CANCELLED` only when the stored status was entitled
   (`ACTIVE` / `GRACE_PERIOD`); a stored `PAYMENT_FAILED` is retained and reported as-is (as is a
   stored `CANCELLED`).
@@ -187,8 +199,12 @@ Server-side hardening on these routes (all fail closed):
   `hasAdFree` again, so a durable revocation requires refunding/revoking the Play purchase (the
   next re-verification of that bound token then clears ownership). When it rewrites the same
   recurring tier it also carries the stored `expiresAtMs` forward (a seat/status edit cannot
-  strip a subscription's expiry); changing tier clears the stale expiry. Purchase grants and
-  lapse downgrades use the stored seat count, not the caller snapshot's.
+  strip a subscription's expiry); changing tier clears the stale expiry. Its `200` body reports
+  the realized state (`tier`, `effectiveTier`, `paymentStatus`, derived with the same rules as
+  `claimsFor`): a carried past expiry yields `effectiveTier: FREE`, `paymentStatus: CANCELLED`
+  even though the write succeeded. To give a lapsed timed subscription a fresh grant, write
+  `tier: FREE` (which clears the stored expiry) and then the target tier, or use a tier change.
+  Purchase grants and lapse downgrades use the stored seat count, not the caller snapshot's.
 - Request bodies are capped at 1 MiB of UTF-8 bytes (fits a 500-member roster at the field
   caps: the tested roster with 3-byte CJK characters in every field is ≈976 KiB, and the worst
   case with every bounded field at its cap — longest role, 13-digit `addedEpochMs` — is
@@ -205,7 +221,7 @@ Server-side hardening on these routes (all fail closed):
 
 ## Offline behavior
 
-- **Snapshot TTL** is 15 minutes (`SNAPSHOT_TTL_SECONDS` default 900). `REFRESH_GRACE_SECONDS`
+- **Snapshot TTL** is 15 minutes (`SNAPSHOT_TTL_SECONDS` default 900, clamped 60..86400). `REFRESH_GRACE_SECONDS`
   (default 86400 = 24h) is the server-side grace: an expired snapshot can still be exchanged
   at `/v1/auth/refresh` for a fresh one within 24h of its `exp`.
 - **Read-only UI** uses the cached signed snapshot offline while it is unexpired, and — as a

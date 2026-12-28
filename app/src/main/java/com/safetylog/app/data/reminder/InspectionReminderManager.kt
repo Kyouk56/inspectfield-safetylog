@@ -32,6 +32,19 @@ class InspectionReminderManager(private val context: Context) {
         const val EXTRA_FROM_NOTIFICATION = "com.safetylog.app.extra.FROM_NOTIFICATION"
         const val EXTRA_NOTIFICATION_TOKEN = "com.safetylog.app.extra.NOTIFICATION_TOKEN"
 
+        /**
+         * True when [provided] is the per-install secret token created for this app. Only
+         * intents carrying it may drive in-app navigation from the exported launcher
+         * activity; compared in constant time.
+         */
+        fun isValidNotificationToken(provided: String?, expected: String): Boolean {
+            if (provided.isNullOrEmpty() || expected.isEmpty()) return false
+            return java.security.MessageDigest.isEqual(
+                provided.toByteArray(Charsets.UTF_8),
+                expected.toByteArray(Charsets.UTF_8)
+            )
+        }
+
         /** Per-install secret token verifying notification intents originated from this app. */
         fun getOrCreateNotificationToken(context: Context): String {
             val prefs = context.applicationContext.getSharedPreferences("safetylog_internal_tokens", Context.MODE_PRIVATE)

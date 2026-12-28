@@ -41,6 +41,38 @@ export function isRecurringTier(tier: SubscriptionTier): boolean {
   return tier === "INDIVIDUAL_PRO" || tier === "ENTERPRISE";
 }
 
+export interface RealizedEntitlement {
+  /** Realized tier reported to clients (stored tier, or AD_FREE when lifetime ownership applies). */
+  tier: SubscriptionTier;
+  effectiveTier: SubscriptionTier;
+  paymentStatus: PaymentStatus;
+}
+
+/**
+ * Resolves the tier/status a stored entitlement actually grants right now. Shared by `claimsFor`
+ * and the admin entitlement response so both report the same realized values.
+ */
+export function realizedEntitlement(entitlement: EntitlementClaim, nowMs: number = Date.now()): RealizedEntitlement {
+  const statusEntitled = entitlement.paymentStatus === "ACTIVE" || entitlement.paymentStatus === "GRACE_PERIOD";
+  // Never claim paid access past a stored subscription expiry, even if a renewal was missed.
+  const expired = isRecurringTier(entitlement.tier) &&
+    entitlement.expiresAtMs !== undefined && entitlement.expiresAtMs <= nowMs;
+  // Lifetime AD_FREE ownership is authoritative unless a recurring tier is in force.
+  const adFree = ownsAdFree(entitlement);
+  const effectiveTier: SubscriptionTier = statusEntitled && !expired
+    ? (entitlement.tier === "FREE" && adFree ? "AD_FREE" : entitlement.tier)
+    : (adFree ? "AD_FREE" : "FREE");
+  return {
+    // `tier` reports the realized tier (client banners key off it), so a lapsed recurring
+    // subscription that falls back to AD_FREE never reads as a FREE account; a lapsed recurring
+    // tier without the lifetime product keeps its stored tier for display.
+    tier: effectiveTier === "AD_FREE" ? "AD_FREE" : entitlement.tier,
+    effectiveTier,
+    // A lapsed ACTIVE/GRACE_PERIOD expiry reports CANCELLED; a stored PAYMENT_FAILED is kept.
+    paymentStatus: expired && statusEntitled ? "CANCELLED" : entitlement.paymentStatus,
+  };
+}
+
 const CONTROL_OR_DEL = /[\u0000-\u001F\u007F]/;
 // A high surrogate not followed by a low one, or a low surrogate not preceded by a high one.
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;

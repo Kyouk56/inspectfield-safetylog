@@ -38,9 +38,9 @@ internal fun rememberEffectiveAdFree(localAdFree: Boolean): Boolean {
     // Re-check the bounded offline grace when it expires, not only on a state change.
     val nowEpochSeconds by produceState(
         initialValue = AuthorizationPolicy.currentEpochSeconds(),
-        authorizationRepository
+        snapshotFlow
     ) {
-        AuthorizationPolicy.graceTickFlow().collect { value = it }
+        AuthorizationPolicy.graceTickFlowWhenActive(snapshotFlow).collect { value = it }
     }
     return AuthorizationPolicy.resolveEffectiveAdFree(
         serverConfigured = ServerAuthorization.isConfigured,
@@ -74,9 +74,9 @@ internal fun rememberAuthoritativeSharing(localAllowsSharing: Boolean): Boolean 
     )
     val nowEpochSeconds by produceState(
         initialValue = AuthorizationPolicy.currentEpochSeconds(),
-        authorizationRepository
+        snapshotFlow
     ) {
-        AuthorizationPolicy.graceTickFlow().collect { value = it }
+        AuthorizationPolicy.graceTickFlowWhenActive(snapshotFlow).collect { value = it }
     }
     return AuthorizationPolicy.allowsSharingEntitlement(
         serverConfigured = ServerAuthorization.isConfigured,

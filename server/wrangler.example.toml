@@ -13,17 +13,18 @@ WEB_CLIENT_ID = "413064728802-16l026coaf3klbrf4gcua6v0qk2dqo44.apps.googleuserco
 ANDROID_PACKAGE = "com.safetylog.inspection.app"
 # Comma-separated list of verified Google accounts allowed to hold the OWNER role.
 OWNER_EMAILS = "jdesrosiers88@gmail.com,hexenginelabs@gmail.com"
-# How long a signed authorization snapshot stays valid (default 15 min). The app may keep using a
-# cached snapshot for read-only entitlements for up to 24h after it expires (bounded client-side
-# offline grace); privileged mutations always require an unexpired snapshot.
+# How long a signed authorization snapshot stays valid (default 15 min, clamped 60..86400). The app
+# may keep using a cached snapshot for read-only entitlements for up to 24h after it expires
+# (bounded client-side offline grace); privileged mutations always require an unexpired snapshot.
 SNAPSHOT_TTL_SECONDS = "900"
 
 # Optional tuning (omit for the defaults below):
 # Seconds an already-expired snapshot can still be exchanged at /v1/auth/refresh.
 # Default 86400 (24h), clamped 60..604800.
 # REFRESH_GRACE_SECONDS = "86400"
-# Best-effort per-IP fixed-window limiter for /v1/auth/email and /v1/auth/exchange.
-# Default 20 requests per 60s; max clamped 1..10000, window clamped 10..3600s.
+# Best-effort per-route per-IP fixed-window limiter for /v1/auth/email and /v1/auth/exchange
+# (each route has its own 20-request bucket). Default 20 requests per 60s; max clamped
+# 1..10000, window clamped 10..3600s.
 # AUTH_RATE_LIMIT_MAX = "20"
 # AUTH_RATE_LIMIT_WINDOW_SECONDS = "60"
 # Best-effort per-account fixed-window limiter for /v1/purchases/verify, keyed by the SHA-256

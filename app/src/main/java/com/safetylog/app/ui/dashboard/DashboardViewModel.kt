@@ -200,10 +200,11 @@ class DashboardViewModel(
     // Snapshot + rejection + the shared grace ticker: the tick re-evaluates the bounded
     // offline-grace boundary even when no other observable state changes, so a snapshot
     // stops being authoritative as soon as its grace expires (not only on the next event).
+    // Ticking is gated on a snapshot existing: with none there is no grace to expire.
     private val snapshotStateFlow: Flow<SnapshotState> = combine(
         authorizationRepository.snapshot,
         authorizationRepository.sessionRejected,
-        AuthorizationPolicy.graceTickFlow()
+        AuthorizationPolicy.graceTickFlowWhenActive(authorizationRepository.snapshot)
     ) { signed, sessionRejected, nowEpochSeconds ->
         SnapshotState(signed, sessionRejected, nowEpochSeconds)
     }

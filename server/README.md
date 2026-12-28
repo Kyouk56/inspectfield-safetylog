@@ -60,7 +60,7 @@ Worker `[vars]` (see `wrangler.example.toml`):
 | `OWNER_EMAILS` | — | Comma-separated verified emails allowed to hold OWNER |
 | `SNAPSHOT_TTL_SECONDS` | `900` | Snapshot lifetime (clamped 60..86400) |
 | `REFRESH_GRACE_SECONDS` | `86400` (24h) | How long an expired snapshot may still be refreshed (clamped 60..604800) |
-| `AUTH_RATE_LIMIT_MAX` | `20` | Best-effort per-IP request cap on `/v1/auth/email` and `/v1/auth/exchange` (clamped 1..10000) |
+| `AUTH_RATE_LIMIT_MAX` | `20` | Best-effort per-route per-IP request cap — `/v1/auth/email` and `/v1/auth/exchange` each get their own 20-request bucket per client IP per window (clamped 1..10000) |
 | `AUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds (clamped 10..3600) |
 | `PURCHASE_VERIFY_RATE_LIMIT_MAX` | `20` | Best-effort per-account request cap on `/v1/purchases/verify` (keyed by email hash, checked after request validation and before Play is called; clamped 1..10000) |
 | `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds for purchase verification (clamped 10..3600) |
@@ -88,10 +88,12 @@ defaults instead of parsing as `0`; set values are then clamped to the listed ra
 All authenticated responses are `Cache-Control: no-store`. Every response — wildcard CORS and
 `ALLOWED_ORIGINS` allowlist alike — carries `Access-Control-Expose-Headers: Retry-After` so
 browser clients can read the rate-limit retry hint. `POST /v1/auth/email` and
-`POST /v1/auth/exchange` are rate limited per client IP (best effort in KV, `429` +
+`POST /v1/auth/exchange` are rate limited per client IP with per-route buckets — 20 requests
+per route per window (`/v1/auth/email` and `/v1/auth/exchange` each; best effort in KV, `429` +
 `Retry-After`; tuned by `AUTH_RATE_LIMIT_MAX` / `AUTH_RATE_LIMIT_WINDOW_SECONDS`; put a
 Cloudflare WAF rate-limit rule in front as the primary control). `POST /v1/purchases/verify`
-is rate limited per account — keyed by the SHA-256 of the caller's snapshot email — after the
+has its own limiter, separate from the auth routes and rate limited per account — keyed by the
+SHA-256 of the caller's snapshot email — after the
 request body is validated (malformed `400`s do not burn quota) and before any Play call is made
 (`429` `{error: "rate_limited"}` + `Retry-After`; tuned by
 `PURCHASE_VERIFY_RATE_LIMIT_MAX` default 20, clamp 1..10000 / `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS`
@@ -110,14 +112,20 @@ a finite number in `0..9_999_999_999_999` (13 digits; anything else is `400 inva
 absent/null value — or an out-of-range value written straight to the registry — falls back to
 the current time.
 
-`POST /v1/purchases/verify` refusal contract:
+`POST /v1/purchases/verify` response contract:
 
+- `200` `{ok: true, kept: true, snapshot, tier}` — Play reported `not_entitled` / `not_found`
+  for a token bound to the caller, but the stored recurring tier is still in force (status
+  `ACTIVE`/`GRACE_PERIOD` with no expiry or a future one) and nothing was written. The server
+  keeps the tier and returns a fresh snapshot with `tier`/`effectiveTier` and the stored
+  expiry unchanged. A `402` here would make the client roll its grant back.
 - `402` `{error: "purchase_not_entitled", code, reason}` — Play gave a definitive verdict about
   this purchase. `code` is `not_entitled` (subscription/product not active, expired, on hold,
   paused or pending), `not_found` (Play 404/410), `product_mismatch` or `account_mismatch`.
   Only `not_entitled` / `not_found` on a token already bound to the caller can modify the
-  stored entitlement: a recurring tier that is no longer in force downgrades and a bound
-  `AD_FREE` token revokes lifetime ownership (see below).
+  stored entitlement, and a genuine change still returns `402`: a recurring tier that is no
+  longer in force downgrades, and a bound `AD_FREE` token revokes lifetime ownership — an
+  in-force recurring tier survives but the marker is removed (see below).
 - `503` `{error: "verification_unavailable", reason}` — no verdict could be reached about the
   purchase. Either our configuration is unavailable/broken (`Play verification is not
   configured`, `Unknown product id`, malformed or invalid service account), or verification
@@ -157,14 +165,16 @@ the current time.
   `tier: AD_FREE, paymentStatus: ACTIVE`. Ownership is
   `hasAdFree === true` **or** a legacy record written as `tier: AD_FREE` before the marker
   existed (`ownsAdFree()` in `src/types.ts`), so old records keep the lifetime perk and get the
-  marker on the next write. `claimsFor` treats that ownership as authoritative regardless of
-  the stored status: a record that owns `AD_FREE` always reports `effectiveTier: AD_FREE` and
-  also reports `tier: AD_FREE`, so a lapsed `INDIVIDUAL_PRO` / `ENTERPRISE` that falls back to
-  the lifetime product reports `tier: AD_FREE, effectiveTier: AD_FREE, paymentStatus: CANCELLED`
-  and a `{tier: FREE, paymentStatus: CANCELLED, hasAdFree: true}` or
-  `{tier: AD_FREE, paymentStatus: CANCELLED}` record snaps to `AD_FREE` too. `tier` is the
-  realized tier except that an expired recurring record without lifetime AD_FREE keeps its
-  stored `tier` (`INDIVIDUAL_PRO` / `ENTERPRISE`) for display with `effectiveTier: FREE`.
+  marker on the next write. A record that owns `AD_FREE` and is **not** on an in-force
+  recurring tier reports `effectiveTier: AD_FREE` and `tier: AD_FREE` whatever its stored
+  status is, so a lapsed `INDIVIDUAL_PRO` / `ENTERPRISE` that falls back to the lifetime
+  product reports `tier: AD_FREE, effectiveTier: AD_FREE, paymentStatus: CANCELLED` and a
+  `{tier: FREE, paymentStatus: CANCELLED, hasAdFree: true}` or
+  `{tier: AD_FREE, paymentStatus: CANCELLED}` record snaps to `AD_FREE` too; an in-force
+  `INDIVIDUAL_PRO` / `ENTERPRISE` keeps reporting its own tier and the ownership re-surfaces
+  as `AD_FREE` on lapse. `tier` is the realized tier except that an expired recurring record
+  without lifetime AD_FREE keeps its stored `tier` (`INDIVIDUAL_PRO` / `ENTERPRISE`) for
+  display with `effectiveTier: FREE`.
   A lapsed expiry masks `paymentStatus` to `CANCELLED` only when the stored status was entitled
   (`ACTIVE` / `GRACE_PERIOD`); a stored `PAYMENT_FAILED` is retained and reported as-is (as is a
   stored `CANCELLED`).
@@ -189,7 +199,11 @@ the current time.
   durable revocation requires refunding/revoking the Play purchase (the next re-verification of
   that bound token then clears ownership). When it rewrites the **same** recurring
   tier it also carries the stored `expiresAtMs` forward (so a seats/status edit cannot turn a
-  timed Pro into a perpetual one); changing tier clears the stale expiry.
+  timed Pro into a perpetual one); changing tier clears the stale expiry. Its `200` body
+  reports the realized state (`tier`, `effectiveTier`, `paymentStatus`, derived like
+  `claimsFor`): a carried past expiry yields `effectiveTier: FREE`, `paymentStatus: CANCELLED`
+  even though the write succeeded. To give a lapsed timed subscription a fresh grant, write
+  `tier: FREE` (which clears the stored expiry) and then the target tier, or use a tier change.
 - Purchase grants and lapse downgrades write the **stored** seat count, not `seats` from the
   caller's snapshot: a snapshot can be a full TTL (default 15 min) old and the registry is the
   authority.

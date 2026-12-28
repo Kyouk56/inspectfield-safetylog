@@ -39,9 +39,9 @@ internal fun rememberAuthoritativeRole(localRole: UserRole?): UserRole {
     // Re-check the bounded offline grace when it expires, not only on a state change.
     val nowEpochSeconds by produceState(
         initialValue = AuthorizationPolicy.currentEpochSeconds(),
-        authorizationRepository
+        snapshotFlow
     ) {
-        AuthorizationPolicy.graceTickFlow().collect { value = it }
+        AuthorizationPolicy.graceTickFlowWhenActive(snapshotFlow).collect { value = it }
     }
     return AuthorizationPolicy.resolveReadOnlyRole(
         serverConfigured = ServerAuthorization.isConfigured,

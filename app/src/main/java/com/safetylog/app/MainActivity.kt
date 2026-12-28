@@ -72,14 +72,11 @@ class MainActivity : ComponentActivity() {
      * notification PendingIntent sets may drive in-app navigation, so another installed
      * app cannot force a jump to an arbitrary equipment record.
      */
-    private fun Intent.isTrustedNotificationIntent(): Boolean {
-        val provided = getStringExtra(InspectionReminderManager.EXTRA_NOTIFICATION_TOKEN) ?: return false
-        val expected = InspectionReminderManager.getOrCreateNotificationToken(this@MainActivity)
-        return java.security.MessageDigest.isEqual(
-            provided.toByteArray(Charsets.UTF_8),
-            expected.toByteArray(Charsets.UTF_8)
+    private fun Intent.isTrustedNotificationIntent(): Boolean =
+        InspectionReminderManager.isValidNotificationToken(
+            getStringExtra(InspectionReminderManager.EXTRA_NOTIFICATION_TOKEN),
+            InspectionReminderManager.getOrCreateNotificationToken(this@MainActivity)
         )
-    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)

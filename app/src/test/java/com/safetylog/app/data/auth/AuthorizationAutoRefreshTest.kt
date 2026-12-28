@@ -3,6 +3,7 @@ package com.safetylog.app.data.auth
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -306,7 +307,8 @@ class AuthorizationAutoRefreshTest {
         val repository = AuthorizationRepository(
             api = AuthorizationApi(transport),
             snapshotStore = store,
-            publicKeySpkiBase64 = snapshotPublicKey
+            publicKeySpkiBase64 = snapshotPublicKey,
+            persistenceDispatcher = UnconfinedTestDispatcher(testScheduler)
         )
 
         // Sign-in stores the snapshot.
@@ -456,7 +458,8 @@ class AuthorizationAutoRefreshTest {
         val first = AuthorizationRepository(
             api = AuthorizationApi(transport),
             snapshotStore = store,
-            publicKeySpkiBase64 = snapshotPublicKey
+            publicKeySpkiBase64 = snapshotPublicKey,
+            persistenceDispatcher = UnconfinedTestDispatcher(testScheduler)
         )
 
         // Sign-in stores a snapshot, then the server rejects the session (repeated 401s).
@@ -472,7 +475,8 @@ class AuthorizationAutoRefreshTest {
         val restarted = AuthorizationRepository(
             api = AuthorizationApi(transport),
             snapshotStore = store,
-            publicKeySpkiBase64 = snapshotPublicKey
+            publicKeySpkiBase64 = snapshotPublicKey,
+            persistenceDispatcher = UnconfinedTestDispatcher(testScheduler)
         )
         restarted.restoreCachedSnapshot()
         assertTrue("persisted rejection must survive process death", restarted.sessionRejected.value)
@@ -510,7 +514,8 @@ class AuthorizationAutoRefreshTest {
         val repository = AuthorizationRepository(
             api = AuthorizationApi(transport),
             snapshotStore = FakeSnapshotStore(),
-            publicKeySpkiBase64 = snapshotPublicKey
+            publicKeySpkiBase64 = snapshotPublicKey,
+            persistenceDispatcher = UnconfinedTestDispatcher(testScheduler)
         )
         var hookCalls = 0
         repository.onSnapshotStored = { hookCalls++ }

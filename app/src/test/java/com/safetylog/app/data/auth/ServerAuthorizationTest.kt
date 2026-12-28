@@ -1,6 +1,7 @@
 package com.safetylog.app.data.auth
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceTimeBy
@@ -411,6 +412,11 @@ class ServerAuthorizationTest {
             localSeats = 2
         )
         assertFalse(rejected.authoritative)
+        assertEquals("rejected session display must match enforcement: FREE tier", SubscriptionTier.FREE, rejected.tier)
+        assertEquals(SubscriptionTier.FREE, rejected.effectiveTier)
+        assertEquals(PaymentStatus.CANCELLED, rejected.paymentStatus)
+        assertEquals(localTeam, rejected.team)
+        assertEquals(2, rejected.seats)
         assertFalse(AuthorizationPolicy.isProEntitlement(true, enterprise, localIsPro = true, sessionRejected = true))
         assertFalse(AuthorizationPolicy.resolveEffectiveAdFree(true, enterprise, localAdFree = true, sessionRejected = true))
 
@@ -462,6 +468,49 @@ class ServerAuthorizationTest {
         runCurrent()
         assertEquals("a cancelled ticker stops emitting", listOf(1_000L, 61_000L, 121_000L), ticks)
         assertEquals(60_000L, AuthorizationPolicy.GRACE_TICK_INTERVAL_MS)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun graceTickFlowWhenActiveOnlyTicksWhileASnapshotExists() = runTest {
+        val snapshot = MutableStateFlow<Any?>(null)
+        var now = 1_000L
+        val ticks = mutableListOf<Long>()
+        val job = backgroundScope.launch {
+            AuthorizationPolicy.graceTickFlowWhenActive(
+                snapshotFlow = snapshot,
+                intervalMs = 60_000L,
+                nowEpochSeconds = { now }
+            ).collect { ticks += it }
+        }
+        runCurrent()
+        assertEquals("null snapshot emits once so the caller starts with the current time", listOf(1_000L), ticks)
+
+        // With no snapshot there is no grace to expire: no further ticks.
+        now = 61_000L
+        advanceTimeBy(180_000L)
+        runCurrent()
+        assertEquals(listOf(1_000L), ticks)
+
+        // Once a snapshot exists the flow ticks every interval.
+        snapshot.value = "signed"
+        runCurrent()
+        assertEquals(listOf(1_000L, 61_000L), ticks)
+        now = 121_000L
+        advanceTimeBy(60_000L)
+        runCurrent()
+        assertEquals(listOf(1_000L, 61_000L, 121_000L), ticks)
+
+        // A snapshot disappearing stops the ticking again after one emission.
+        snapshot.value = null
+        runCurrent()
+        assertEquals(listOf(1_000L, 61_000L, 121_000L, 121_000L), ticks)
+        now = 181_000L
+        advanceTimeBy(180_000L)
+        runCurrent()
+        assertEquals("no ticks while the snapshot stays null", 4, ticks.size)
+
+        job.cancel()
     }
 
     @Test

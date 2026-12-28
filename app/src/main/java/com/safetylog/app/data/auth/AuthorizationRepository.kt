@@ -4,15 +4,19 @@ import android.util.Log
 import com.safetylog.app.util.PurchaseVerificationPolicy
 import com.safetylog.app.util.ServerAuthorization
 import com.safetylog.app.util.TestControls
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -45,7 +49,9 @@ private class SecureTokenSnapshotStore(private val secureStorage: SecureTokenSto
 class AuthorizationRepository internal constructor(
     private val api: AuthorizationApi,
     private val snapshotStore: AuthorizationSnapshotStore,
-    private val publicKeySpkiBase64: String = ServerAuthorization.PUBLIC_KEY_SPKI_BASE64
+    private val publicKeySpkiBase64: String = ServerAuthorization.PUBLIC_KEY_SPKI_BASE64,
+    // Persisting a snapshot touches Keystore-backed storage; tests inject a test dispatcher.
+    private val persistenceDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     constructor(
         api: AuthorizationApi,
@@ -75,9 +81,9 @@ class AuthorizationRepository internal constructor(
 
     /**
      * Invoked after a NEW signed snapshot is stored ([store]). The app wires this to retry
-     * Play purchase verifications that were waiting for a snapshot (bounded, no-op when
-     * nothing is pending, so routine refresh snapshots do not re-query Play). Runs on the
-     * caller's thread/context; exceptions are logged and never fail the sign-in.
+     * Play purchase verifications that were waiting for a snapshot (no-op when nothing is
+     * pending, so routine refresh snapshots do not re-query Play). Runs on the repository's
+     * IO persistence dispatcher; exceptions are logged and never fail the sign-in.
      */
     var onSnapshotStored: (() -> Unit)? = null
 
@@ -331,21 +337,25 @@ class AuthorizationRepository internal constructor(
         }
     }
 
-    private fun store(token: String): ApiResult<AuthorizationSnapshot> {
+    private suspend fun store(token: String): ApiResult<AuthorizationSnapshot> {
         val parsed = AuthorizationSnapshot.parseAndVerify(token, publicKeySpkiBase64)
             ?: return ApiResult.InvalidResponse("Server returned an invalid signed snapshot")
-        snapshotStore.setSnapshotToken(token)
-        _snapshot.value = parsed
-        // A newly issued snapshot clears any session rejection and resets the auto-refresh
-        // backoff and wakes a backed-off loop.
-        _sessionRejected.value = false
-        snapshotStore.setSessionRejected(false)
-        snapshotGeneration.value = snapshotGeneration.value + 1
-        onSnapshotStored?.let { hook ->
-            try {
-                hook()
-            } catch (e: Exception) {
-                Log.w(TAG, "onSnapshotStored hook failed", e)
+        // Persisting touches Keystore-backed storage and the hook may reach Play/billing, so
+        // both run off the caller's dispatcher (callers include model scopes on Main).
+        withContext(persistenceDispatcher) {
+            snapshotStore.setSnapshotToken(token)
+            _snapshot.value = parsed
+            // A newly issued snapshot clears any session rejection and resets the auto-refresh
+            // backoff and wakes a backed-off loop.
+            _sessionRejected.value = false
+            snapshotStore.setSessionRejected(false)
+            snapshotGeneration.update { it + 1 }
+            onSnapshotStored?.let { hook ->
+                try {
+                    hook()
+                } catch (e: Exception) {
+                    Log.w(TAG, "onSnapshotStored hook failed", e)
+                }
             }
         }
         return ApiResult.Success(parsed)

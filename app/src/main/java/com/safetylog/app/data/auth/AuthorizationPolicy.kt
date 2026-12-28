@@ -2,6 +2,8 @@ package com.safetylog.app.data.auth
 
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.flow
 
 /**
@@ -56,6 +58,32 @@ object AuthorizationPolicy {
     }
 
     /**
+     * Like [graceTickFlow] but only ticks while [snapshotFlow] reports a snapshot: with no
+     * snapshot there is no bounded grace to expire, so the flow emits once and then waits
+     * for a snapshot instead of waking every collector on a timer. Once a snapshot exists
+     * it emits every [intervalMs] (and immediately on a snapshot change) until the
+     * snapshot disappears. Cancellation-safe: the loop ends when the collector is
+     * cancelled.
+     */
+    fun graceTickFlowWhenActive(
+        snapshotFlow: Flow<Any?>,
+        intervalMs: Long = GRACE_TICK_INTERVAL_MS,
+        nowEpochSeconds: () -> Long = { currentEpochSeconds() }
+    ): Flow<Long> = channelFlow {
+        require(intervalMs > 0L) { "graceTickFlowWhenActive interval must be positive" }
+        snapshotFlow.collectLatest { snapshot ->
+            if (snapshot == null) {
+                send(nowEpochSeconds())
+            } else {
+                while (true) {
+                    send(nowEpochSeconds())
+                    delay(intervalMs)
+                }
+            }
+        }
+    }
+
+    /**
      * A privileged mutation is allowed only when:
      *  - this is a test/debug build with no server configured (local fallback), or
      *  - a server is configured, the device is online, and a valid signed snapshot exists.
@@ -98,8 +126,11 @@ object AuthorizationPolicy {
 
     /**
      * Snapshot-derived fields the dashboard shows. `authoritative` is true only while the
-     * signed snapshot may decide them; past the offline grace (or with no snapshot, or a
-     * rejected session) every field falls back to the supplied local state.
+     * signed snapshot may decide them; past the offline grace (or with no snapshot) every
+     * field falls back to the supplied local state. A rejected session trusts nothing
+     * local AT ALL, so its display matches enforcement (no Pro, no ad-free, no sharing):
+     * tier/effective tier are FREE and the payment status is CANCELLED, while the roster
+     * and seat count (not entitlements) keep showing the local values.
      */
     data class DashboardSnapshotFields(
         val tier: SubscriptionTier,
@@ -128,10 +159,12 @@ object AuthorizationPolicy {
         nowEpochSeconds: Long = currentEpochSeconds()
     ): DashboardSnapshotFields {
         if (serverConfigured && sessionRejected) {
+            // Nothing local is trusted: display must match enforcement (isProEntitlement,
+            // allowsSharingEntitlement and resolveEffectiveAdFree all grant nothing).
             return DashboardSnapshotFields(
-                tier = localTier,
-                effectiveTier = localEffectiveTier,
-                paymentStatus = localPaymentStatus,
+                tier = SubscriptionTier.FREE,
+                effectiveTier = SubscriptionTier.FREE,
+                paymentStatus = PaymentStatus.CANCELLED,
                 team = localTeam,
                 seats = localSeats,
                 authoritative = false

@@ -1148,7 +1148,7 @@ test("numeric env config falls back on blank or non-numeric values and clamps", 
   assert.equal((payload?.exp ?? 0) - (payload?.iat ?? 0), 900);
 });
 
-test("/v1/purchases/verify does not downgrade a bound entitlement whose stored expiry is still in the future", async () => {
+test("/v1/purchases/verify keeps a bound entitlement with a future expiry in force and reports 200 kept", async () => {
   const kv = fakeKv();
   const env: Env = { ...makeEnv(kv, "owner@example.com"), GOOGLE_SERVICE_ACCOUNT_JSON: serviceAccountJson() };
   const registry = new Registry(kv, ["owner@example.com"]);
@@ -1181,14 +1181,21 @@ test("/v1/purchases/verify does not downgrade a bound entitlement whose stored e
     };
     assert.deepEqual(await registry.entitlementFor("buyer@example.com"), stored);
 
-    // Play reporting a non-entitled state must not wipe an entitlement that has not expired yet.
+    // Play reporting a non-entitled state must not wipe an entitlement that has not expired yet:
+    // the server keeps it in force and returns 200 kept with a fresh snapshot, never a 402 (a 402
+    // makes the client roll back the grant).
     for (const state of ["SUBSCRIPTION_STATE_EXPIRED", "SUBSCRIPTION_STATE_ON_HOLD", "SUBSCRIPTION_STATE_PAUSED"]) {
       playState = state;
       const res = await verify("tok-keep");
-      assert.equal(res.status, 402, `${state} still reports purchase_not_entitled`);
-      const body = await res.json() as { error: string; code: string };
-      assert.equal(body.error, "purchase_not_entitled");
-      assert.equal(body.code, "not_entitled");
+      assert.equal(res.status, 200, `${state} is kept in force, not a 402`);
+      const body = await res.json() as { ok: boolean; kept: boolean; tier: string; snapshot: string };
+      assert.equal(body.ok, true);
+      assert.equal(body.kept, true);
+      assert.equal(body.tier, "INDIVIDUAL_PRO");
+      const snapshot = await readSnapshot(body.snapshot, env);
+      assert.equal(snapshot?.tier, "INDIVIDUAL_PRO");
+      assert.equal(snapshot?.effectiveTier, "INDIVIDUAL_PRO");
+      assert.equal(snapshot?.paymentStatus, "ACTIVE");
       assert.deepEqual(await registry.entitlementFor("buyer@example.com"), stored, `${state} must not downgrade`);
     }
   } finally {
@@ -1392,25 +1399,44 @@ test("/v1/admin/entitlement keeps an existing recurring expiry on same-tier edit
   }, "play_store");
 
   // Seat/status edits on the same recurring tier preserve the stored Play expiry.
-  assert.equal((await set("pro@example.com", "INDIVIDUAL_PRO", 7)).status, 200);
+  const proRes = await set("pro@example.com", "INDIVIDUAL_PRO", 7);
+  assert.equal(proRes.status, 200);
+  assert.deepEqual(await proRes.json(), {
+    ok: true, email: "pro@example.com", tier: "INDIVIDUAL_PRO", effectiveTier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE",
+  });
   assert.deepEqual(await registry.entitlementFor("pro@example.com"), {
     tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 7, expiresAtMs: future,
   });
   const activeClaims = await registry.claimsFor({ email: "pro@example.com", subject: "google-sub-13", name: null }, 900);
   assert.equal(activeClaims.effectiveTier, "INDIVIDUAL_PRO");
 
-  // An expiry carried through an admin edit still demotes the snapshot once it has passed.
+  // An expiry carried through an admin edit still demotes the snapshot once it has passed, and
+  // the admin response reports that realized state instead of echoing the requested values.
   const past = Date.now() - 1000;
   await registry.setEntitlement("lapsed@example.com", {
     tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 3, expiresAtMs: past,
   }, "play_store");
-  assert.equal((await set("lapsed@example.com", "INDIVIDUAL_PRO", 4, "GRACE_PERIOD")).status, 200);
+  const lapsedRes = await set("lapsed@example.com", "INDIVIDUAL_PRO", 4, "GRACE_PERIOD");
+  assert.equal(lapsedRes.status, 200);
+  assert.deepEqual(await lapsedRes.json(), {
+    ok: true, email: "lapsed@example.com", tier: "INDIVIDUAL_PRO", effectiveTier: "FREE", paymentStatus: "CANCELLED",
+  });
   assert.deepEqual(await registry.entitlementFor("lapsed@example.com"), {
     tier: "INDIVIDUAL_PRO", paymentStatus: "GRACE_PERIOD", seats: 4, expiresAtMs: past,
   });
   const lapsedClaims = await registry.claimsFor({ email: "lapsed@example.com", subject: "google-sub-13b", name: null }, 900);
   assert.equal(lapsedClaims.effectiveTier, "FREE");
   assert.equal(lapsedClaims.paymentStatus, "CANCELLED");
+
+  // A lapsed record that owns lifetime AD_FREE realizes as AD_FREE rather than FREE.
+  await registry.setEntitlement("lapsedadfree@example.com", {
+    tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 2, expiresAtMs: past, hasAdFree: true,
+  }, "play_store");
+  const lapsedAdFreeRes = await set("lapsedadfree@example.com", "ENTERPRISE", 2);
+  assert.equal(lapsedAdFreeRes.status, 200);
+  assert.deepEqual(await lapsedAdFreeRes.json(), {
+    ok: true, email: "lapsedadfree@example.com", tier: "AD_FREE", effectiveTier: "AD_FREE", paymentStatus: "CANCELLED",
+  });
 
   // Changing tier clears the stale expiry instead of carrying it onto the new tier.
   assert.equal((await set("pro@example.com", "ENTERPRISE", 2)).status, 200);
@@ -1638,8 +1664,15 @@ test("/v1/purchases/verify keeps an admin-granted recurring tier with no expiry 
       },
     };
     const held = await verify("tok-pro-admin", "safetylog_pro_monthly_99");
-    assert.equal(held.status, 402);
-    assert.equal((await held.json() as { code: string }).code, "not_entitled");
+    assert.equal(held.status, 200);
+    const heldBody = await held.json() as { ok: boolean; kept: boolean; tier: string; snapshot: string };
+    assert.equal(heldBody.ok, true);
+    assert.equal(heldBody.kept, true);
+    assert.equal(heldBody.tier, "INDIVIDUAL_PRO");
+    const heldSnapshot = await readSnapshot(heldBody.snapshot, env);
+    assert.equal(heldSnapshot?.tier, "INDIVIDUAL_PRO");
+    assert.equal(heldSnapshot?.effectiveTier, "INDIVIDUAL_PRO");
+    assert.equal(heldSnapshot?.paymentStatus, "ACTIVE");
     assert.deepEqual(await registry.entitlementFor("buyer@example.com"), adminGrant);
     const afterClaims = await registry.claimsFor({ email: "buyer@example.com", subject: "google-sub-17", name: null }, 900);
     assert.equal(afterClaims.tier, "INDIVIDUAL_PRO");

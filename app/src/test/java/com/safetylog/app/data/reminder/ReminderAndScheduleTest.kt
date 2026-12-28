@@ -60,6 +60,17 @@ class ReminderAndScheduleTest {
     }
 
     @Test
+    fun testNotificationTokenValidation() {
+        val expected = "per-install-secret-token"
+        assertTrue(InspectionReminderManager.isValidNotificationToken(expected, expected))
+        assertFalse("another app's forged token is rejected", InspectionReminderManager.isValidNotificationToken("wrong-token", expected))
+        assertFalse(InspectionReminderManager.isValidNotificationToken(null, expected))
+        assertFalse(InspectionReminderManager.isValidNotificationToken("", expected))
+        assertFalse("an unprovisioned expected token never matches", InspectionReminderManager.isValidNotificationToken("", ""))
+        assertFalse(InspectionReminderManager.isValidNotificationToken(expected, ""))
+    }
+
+    @Test
     fun testReminderChannelAndActionConstants() {
         assertEquals("safety_inspection_reminders", InspectionReminderManager.CHANNEL_ID)
         assertEquals("Inspection Due Date Reminders", InspectionReminderManager.CHANNEL_NAME)

@@ -2,6 +2,7 @@ package com.safetylog.app.ui.components
 
 import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.SubscriptionTier
+import com.safetylog.app.data.auth.UserRole
 import java.util.Locale
 
 /** Pure paywall decisions, kept free of Compose/Android so they can be unit tested. */
@@ -49,13 +50,49 @@ object PaywallPolicy {
             "Total: $seats users × $0.50 = \$${String.format(Locale.US, "%.2f", seats * 0.50f)}/month"
         }
 
+    /**
+     * Organization Enterprise billing (plan/seats/cancel) is reserved for roles with
+     * billing authority. Personal tiers (AD_FREE / INDIVIDUAL_PRO) stay self-service for
+     * any role. Matches both the raw and snapshot-resolved tier so a member whose screen
+     * shows Enterprise can never act on billing.
+     */
+    fun corporateBillingRestricted(
+        tier: SubscriptionTier,
+        effectiveTier: SubscriptionTier,
+        userRole: UserRole
+    ): Boolean =
+        (tier == SubscriptionTier.ENTERPRISE || effectiveTier == SubscriptionTier.ENTERPRISE) &&
+            !userRole.canManageBilling
+
+    /** "Manage Seats" only applies to Enterprise; personal plans manage the plan itself. */
+    fun planManagementButtonLabel(effectiveTier: SubscriptionTier): String =
+        if (effectiveTier == SubscriptionTier.ENTERPRISE) "Manage Seats" else "Manage Plan"
+
+    /** Status badge copy for the Settings subscription card, keyed on the resolved tier. */
+    fun subscriptionBadgeLabel(
+        paymentStatus: PaymentStatus,
+        effectiveTier: SubscriptionTier
+    ): String = when (paymentStatus) {
+        PaymentStatus.ACTIVE -> when (effectiveTier) {
+            SubscriptionTier.FREE -> "STANDARD FREE"
+            SubscriptionTier.AD_FREE -> "ACTIVE AD-FREE"
+            SubscriptionTier.INDIVIDUAL_PRO -> "PRO ACTIVE"
+            SubscriptionTier.ENTERPRISE -> "ENTERPRISE ACTIVE"
+        }
+        PaymentStatus.PAYMENT_FAILED -> "PAST DUE"
+        PaymentStatus.CANCELLED -> "CANCELLED"
+        PaymentStatus.GRACE_PERIOD -> "GRACE PERIOD"
+    }
+
     /** Confirm-button label for the currently selected plan. */
     fun confirmButtonLabel(
         selectedTier: SubscriptionTier,
         enterpriseSeats: Int,
         corporateMemberRestricted: Boolean,
-        testControlsEnabled: Boolean
+        testControlsEnabled: Boolean,
+        mutationBlocked: Boolean = false
     ): String {
+        if (mutationBlocked) return "Sign in and reconnect to manage billing"
         if (corporateMemberRestricted) return "Managed by Account Admin or Owner"
         return when (selectedTier) {
             SubscriptionTier.AD_FREE -> "Activate Ad-Free Pass • $2.99"

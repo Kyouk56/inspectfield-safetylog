@@ -2,6 +2,7 @@ package com.safetylog.app.ui.components
 
 import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.SubscriptionTier
+import com.safetylog.app.data.auth.UserRole
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -150,5 +151,50 @@ class PaywallPolicyTest {
             "Confirm Standard Free",
             PaywallPolicy.confirmButtonLabel(SubscriptionTier.FREE, 5, corporateMemberRestricted = false, testControlsEnabled = false)
         )
+        assertEquals(
+            "Sign in and reconnect to manage billing",
+            PaywallPolicy.confirmButtonLabel(
+                selectedTier = SubscriptionTier.ENTERPRISE,
+                enterpriseSeats = 5,
+                corporateMemberRestricted = false,
+                testControlsEnabled = false,
+                mutationBlocked = true
+            )
+        )
+    }
+
+    @Test
+    fun enterpriseBillingRestrictionAppliesToRawOrResolvedEnterpriseAndOnlyBillingRoles() {
+        // Enterprise org: only Owner / Account Admin may act on org billing.
+        assertTrue(PaywallPolicy.corporateBillingRestricted(SubscriptionTier.ENTERPRISE, SubscriptionTier.ENTERPRISE, UserRole.USER))
+        assertTrue(PaywallPolicy.corporateBillingRestricted(SubscriptionTier.ENTERPRISE, SubscriptionTier.ENTERPRISE, UserRole.MANAGER))
+        assertFalse(PaywallPolicy.corporateBillingRestricted(SubscriptionTier.ENTERPRISE, SubscriptionTier.ENTERPRISE, UserRole.ACCOUNT_ADMIN))
+        assertFalse(PaywallPolicy.corporateBillingRestricted(SubscriptionTier.ENTERPRISE, SubscriptionTier.ENTERPRISE, UserRole.OWNER))
+        // Displayed/resolved Enterprise tier also restricts even if the raw tier lagged.
+        assertTrue(PaywallPolicy.corporateBillingRestricted(SubscriptionTier.FREE, SubscriptionTier.ENTERPRISE, UserRole.USER))
+        // Solo personal plans are self-service for any role (never org-billing locked).
+        for (tier in listOf(SubscriptionTier.FREE, SubscriptionTier.AD_FREE, SubscriptionTier.INDIVIDUAL_PRO)) {
+            assertFalse(PaywallPolicy.corporateBillingRestricted(tier, tier, UserRole.USER))
+            assertFalse(PaywallPolicy.corporateBillingRestricted(tier, tier, UserRole.MANAGER))
+        }
+    }
+
+    @Test
+    fun subscriptionBadgeLabelReflectsResolvedTier() {
+        assertEquals("STANDARD FREE", PaywallPolicy.subscriptionBadgeLabel(PaymentStatus.ACTIVE, SubscriptionTier.FREE))
+        assertEquals("ACTIVE AD-FREE", PaywallPolicy.subscriptionBadgeLabel(PaymentStatus.ACTIVE, SubscriptionTier.AD_FREE))
+        assertEquals("PRO ACTIVE", PaywallPolicy.subscriptionBadgeLabel(PaymentStatus.ACTIVE, SubscriptionTier.INDIVIDUAL_PRO))
+        assertEquals("ENTERPRISE ACTIVE", PaywallPolicy.subscriptionBadgeLabel(PaymentStatus.ACTIVE, SubscriptionTier.ENTERPRISE))
+        assertEquals("PAST DUE", PaywallPolicy.subscriptionBadgeLabel(PaymentStatus.PAYMENT_FAILED, SubscriptionTier.INDIVIDUAL_PRO))
+        assertEquals("CANCELLED", PaywallPolicy.subscriptionBadgeLabel(PaymentStatus.CANCELLED, SubscriptionTier.INDIVIDUAL_PRO))
+        assertEquals("GRACE PERIOD", PaywallPolicy.subscriptionBadgeLabel(PaymentStatus.GRACE_PERIOD, SubscriptionTier.INDIVIDUAL_PRO))
+    }
+
+    @Test
+    fun manageButtonOnlySaysSeatsForEnterprise() {
+        assertEquals("Manage Seats", PaywallPolicy.planManagementButtonLabel(SubscriptionTier.ENTERPRISE))
+        assertEquals("Manage Plan", PaywallPolicy.planManagementButtonLabel(SubscriptionTier.INDIVIDUAL_PRO))
+        assertEquals("Manage Plan", PaywallPolicy.planManagementButtonLabel(SubscriptionTier.AD_FREE))
+        assertEquals("Manage Plan", PaywallPolicy.planManagementButtonLabel(SubscriptionTier.FREE))
     }
 }

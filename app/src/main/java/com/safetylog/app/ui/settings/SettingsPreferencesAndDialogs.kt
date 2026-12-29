@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.sp
 import com.safetylog.app.data.auth.TeamMember
 import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.data.sync.TeamSyncEngine
+import com.safetylog.app.ui.components.PAYWALL_MUTATION_BLOCKED_MESSAGE
 import com.safetylog.app.ui.components.SUBSCRIPTION_MANAGED_BY_PLAY_COPY
 import com.safetylog.app.ui.components.openPlaySubscriptions
 import com.safetylog.app.ui.dashboard.DashboardUiState
@@ -479,9 +480,10 @@ internal fun SettingsActionDialogs(
                     onClick = {
                         if (isReleaseMode) {
                             openPlaySubscriptions(context)
-                        } else {
-                            dashboardViewModel.cancelSubscription()
+                        } else if (dashboardViewModel.cancelSubscription()) {
                             Toast.makeText(context, "Subscription cancelled. Account reverted to Free.", Toast.LENGTH_LONG).show()
+                        } else {
+                            Toast.makeText(context, PAYWALL_MUTATION_BLOCKED_MESSAGE, Toast.LENGTH_LONG).show()
                         }
                         onDismissCancelConfirmDialog()
                     },

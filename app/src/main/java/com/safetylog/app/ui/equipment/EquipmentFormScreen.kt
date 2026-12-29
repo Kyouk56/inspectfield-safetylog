@@ -44,6 +44,7 @@ import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.domain.ChecklistRegistry
 import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.SafetyBannerAd
+import com.safetylog.app.ui.components.rememberAuthoritativePaywallStatus
 import com.safetylog.app.ui.components.rememberAuthoritativeRole
 import com.safetylog.app.ui.components.rememberEffectiveAdFree
 import com.safetylog.app.ui.theme.*
@@ -61,8 +62,11 @@ fun EquipmentFormScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val localIsAdFree by remember(billingRepository) { billingRepository?.isAdFree ?: kotlinx.coroutines.flow.MutableStateFlow(false) }.collectAsStateWithLifecycle()
     val isAdFree = rememberEffectiveAdFree(localIsAdFree)
-    val currentTier by remember(billingRepository) { billingRepository?.currentTier ?: kotlinx.coroutines.flow.MutableStateFlow(SubscriptionTier.FREE) }.collectAsStateWithLifecycle()
-    val paymentStatus by remember(billingRepository) { billingRepository?.paymentStatus ?: kotlinx.coroutines.flow.MutableStateFlow(PaymentStatus.ACTIVE) }.collectAsStateWithLifecycle()
+    val localTier by remember(billingRepository) { billingRepository?.currentTier ?: kotlinx.coroutines.flow.MutableStateFlow(SubscriptionTier.FREE) }.collectAsStateWithLifecycle()
+    val localEffectiveTier by remember(billingRepository) { billingRepository?.effectiveTier ?: kotlinx.coroutines.flow.MutableStateFlow(SubscriptionTier.FREE) }.collectAsStateWithLifecycle()
+    val localPaymentStatus by remember(billingRepository) { billingRepository?.paymentStatus ?: kotlinx.coroutines.flow.MutableStateFlow(PaymentStatus.ACTIVE) }.collectAsStateWithLifecycle()
+    // Same snapshot/grace/rejection rule as the Dashboard so the paywall shows the real tier.
+    val paywallStatus = rememberAuthoritativePaywallStatus(localTier, localEffectiveTier, localPaymentStatus)
     val enterpriseSeats by remember(billingRepository) { billingRepository?.enterpriseSeats ?: kotlinx.coroutines.flow.MutableStateFlow(5) }.collectAsStateWithLifecycle()
     var showPaywall by remember { mutableStateOf(false) }
     val isDark = MaterialTheme.colorScheme.background == DarkSurfaceBase
@@ -447,8 +451,9 @@ fun EquipmentFormScreen(
         PaywallBottomSheet(
             onDismissRequest = { showPaywall = false },
             userRole = userRole,
-            currentTier = currentTier,
-            paymentStatus = paymentStatus,
+            currentTier = paywallStatus.tier,
+            effectiveTier = paywallStatus.effectiveTier,
+            paymentStatus = paywallStatus.paymentStatus,
             initialEnterpriseSeats = enterpriseSeats,
             onSelectTier = { tier, seats ->
                 // Direct tier grants are test-build simulations only; release purchases go
@@ -460,10 +465,11 @@ fun EquipmentFormScreen(
                     }
                 }
                 showPaywall = false
+                true
             },
             onLaunchBilling = { act, tier, seats ->
-                billingRepository.launchBillingFlow(act, tier, seats)
-                showPaywall = false
+                // Debug builds treat the local simulation fallback as success.
+                billingRepository.launchBillingFlow(act, tier, seats) || TestControls.isEnabled
             },
             onCancelSubscription = { if (TestControls.isEnabled) billingRepository.cancelSubscription() },
             onReactivateSubscription = { billingRepository.reactivateSubscription() },

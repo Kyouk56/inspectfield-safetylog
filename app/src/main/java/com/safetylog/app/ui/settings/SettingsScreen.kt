@@ -40,7 +40,6 @@ import com.safetylog.app.data.auth.CompanyOAuthConfig
 import com.safetylog.app.data.auth.CompanyOAuthProvider
 import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.SecureTokenStorage
-import com.safetylog.app.data.auth.SubscriptionTier
 import com.safetylog.app.data.auth.TeamMember
 import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.data.sync.TeamSyncEngine
@@ -403,7 +402,11 @@ fun SettingsScreen(
                             lineHeight = 18.sp
                         )
 
-                        val isDelinquentRestricted = uiState.subscriptionTier == SubscriptionTier.ENTERPRISE && !uiState.userRole.canManageBilling
+                        val isDelinquentRestricted = com.safetylog.app.ui.components.PaywallPolicy.corporateBillingRestricted(
+                            uiState.subscriptionTier,
+                            uiState.effectiveTier,
+                            uiState.authoritativeRole
+                        )
                         if (!isDelinquentRestricted) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -412,8 +415,11 @@ fun SettingsScreen(
                                 Button(
                                     onClick = {
                                         if (uiState.paymentStatus == PaymentStatus.PAYMENT_FAILED) {
-                                            dashboardViewModel.reactivateSubscription()
-                                            Toast.makeText(context, CHECKING_PLAY_SUBSCRIPTION_TOAST, Toast.LENGTH_SHORT).show()
+                                            if (dashboardViewModel.reactivateSubscription()) {
+                                                Toast.makeText(context, CHECKING_PLAY_SUBSCRIPTION_TOAST, Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                Toast.makeText(context, com.safetylog.app.ui.components.PAYWALL_MUTATION_BLOCKED_MESSAGE, Toast.LENGTH_LONG).show()
+                                            }
                                         } else {
                                             showPaywall = true
                                         }
@@ -623,32 +629,43 @@ fun SettingsScreen(
         PaywallBottomSheet(
             onDismissRequest = { showPaywall = false },
             currentTier = uiState.subscriptionTier,
+            effectiveTier = uiState.effectiveTier,
             paymentStatus = uiState.paymentStatus,
             userRole = uiState.authoritativeRole,
             initialEnterpriseSeats = uiState.enterpriseSeats,
+            canMutate = uiState.canMutateNow,
             onSelectTier = { tier, seats ->
                 dashboardViewModel.setSubscriptionTier(tier, seats)
-                showPaywall = false
             },
             onLaunchBilling = { act, tier, seats ->
                 dashboardViewModel.launchBillingFlow(act, tier, seats)
-                showPaywall = false
             },
             onCancelSubscription = {
-                dashboardViewModel.cancelSubscription()
+                if (!dashboardViewModel.cancelSubscription()) {
+                    Toast.makeText(context, com.safetylog.app.ui.components.PAYWALL_MUTATION_BLOCKED_MESSAGE, Toast.LENGTH_LONG).show()
+                }
             },
             onReactivateSubscription = {
-                dashboardViewModel.reactivateSubscription()
+                if (!dashboardViewModel.reactivateSubscription()) {
+                    Toast.makeText(context, com.safetylog.app.ui.components.PAYWALL_MUTATION_BLOCKED_MESSAGE, Toast.LENGTH_LONG).show()
+                }
             },
             onSimulatePaymentFailed = {
-                dashboardViewModel.markPaymentFailed()
+                if (!dashboardViewModel.markPaymentFailed()) {
+                    Toast.makeText(context, com.safetylog.app.ui.components.PAYWALL_MUTATION_BLOCKED_MESSAGE, Toast.LENGTH_LONG).show()
+                }
             },
             onSimulatePaymentSuccess = {
-                dashboardViewModel.reactivateSubscription()
+                if (!dashboardViewModel.reactivateSubscription()) {
+                    Toast.makeText(context, com.safetylog.app.ui.components.PAYWALL_MUTATION_BLOCKED_MESSAGE, Toast.LENGTH_LONG).show()
+                }
             },
             onUpgradeClicked = {
-                dashboardViewModel.reactivateSubscription()
-                showPaywall = false
+                if (dashboardViewModel.reactivateSubscription()) {
+                    showPaywall = false
+                } else {
+                    Toast.makeText(context, com.safetylog.app.ui.components.PAYWALL_MUTATION_BLOCKED_MESSAGE, Toast.LENGTH_LONG).show()
+                }
             }
         )
     }

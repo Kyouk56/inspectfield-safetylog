@@ -192,6 +192,42 @@ object AuthorizationPolicy {
         }
     }
 
+    /** Tier + payment status a paywall should display for the current authority. */
+    data class PaywallTierStatus(
+        val tier: SubscriptionTier,
+        val effectiveTier: SubscriptionTier,
+        val paymentStatus: PaymentStatus
+    )
+
+    /**
+     * Paywall display values shared by screens that only hold the local billing flow:
+     * the same snapshot/grace/rejection rule as [dashboardSnapshotFields] so a paywall
+     * on Profile/Reports/Equipment screens cannot show "Standard Free" to a
+     * snapshot-entitled user (or trust local flags after a rejected session).
+     */
+    fun paywallTierStatus(
+        serverConfigured: Boolean,
+        snapshot: AuthorizationSnapshot?,
+        sessionRejected: Boolean,
+        localTier: SubscriptionTier,
+        localEffectiveTier: SubscriptionTier = localTier,
+        localPaymentStatus: PaymentStatus,
+        nowEpochSeconds: Long = currentEpochSeconds()
+    ): PaywallTierStatus {
+        val fields = dashboardSnapshotFields(
+            serverConfigured = serverConfigured,
+            snapshot = snapshot,
+            sessionRejected = sessionRejected,
+            localTier = localTier,
+            localEffectiveTier = localEffectiveTier,
+            localPaymentStatus = localPaymentStatus,
+            localTeam = emptyList(),
+            localSeats = 5,
+            nowEpochSeconds = nowEpochSeconds
+        )
+        return PaywallTierStatus(fields.tier, fields.effectiveTier, fields.paymentStatus)
+    }
+
     /** Pro tiers only: AD_FREE is a lifetime ad-removal license, never Pro quota. */
     fun isProTier(tier: SubscriptionTier): Boolean =
         tier == SubscriptionTier.INDIVIDUAL_PRO || tier == SubscriptionTier.ENTERPRISE

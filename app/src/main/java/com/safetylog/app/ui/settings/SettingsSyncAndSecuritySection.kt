@@ -259,13 +259,21 @@ internal fun SettingsTeamSyncCard(
                         }
                         TextButton(
                             onClick = {
-                                if (uiState.canShareBetweenAccounts) {
-                                    onLaunchDocumentTree()
-                                } else {
+                                if (!uiState.canShareBetweenAccounts) {
+                                    // Locked tiers open the paywall instead of a dead disabled button.
                                     onShowPaywall()
+                                    return@TextButton
                                 }
+                                if (!uiState.userRole.canManageSettings) {
+                                    Toast.makeText(
+                                        context,
+                                        "Permission Denied: Only Admins and Managers can link a Cloud Drive folder",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    return@TextButton
+                                }
+                                onLaunchDocumentTree()
                             },
-                            enabled = uiState.canShareBetweenAccounts && uiState.userRole.canManageSettings,
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                         ) {
                             Text(
@@ -365,7 +373,8 @@ internal fun SettingsTeamSyncCard(
                             val updated = oauthDraft.copy(cloudDriveAutoBackup = checked)
                             onSaveOAuthConfig(updated)
                         },
-                        enabled = uiState.canShareBetweenAccounts && uiState.userRole.canManageSettings
+                        // Locked tiers stay tappable so the paywall branch above is reachable.
+                        enabled = !uiState.canShareBetweenAccounts || uiState.userRole.canManageSettings
                     )
                 }
             }
@@ -533,7 +542,8 @@ internal fun SettingsTeamSyncCard(
                             val updated = oauthDraft.copy(webhookAutoDispatch = checked)
                             onSaveOAuthConfig(updated)
                         },
-                        enabled = uiState.canShareBetweenAccounts && uiState.userRole.canManageSettings
+                        // Locked tiers stay tappable so the paywall branch above is reachable.
+                        enabled = !uiState.canShareBetweenAccounts || uiState.userRole.canManageSettings
                     )
                 }
             }

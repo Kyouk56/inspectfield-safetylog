@@ -21,6 +21,14 @@ const val CHECKING_PLAY_SUBSCRIPTION_TOAST = "Checking Google Play for an active
 const val SUBSCRIPTION_MANAGED_BY_PLAY_TOAST =
     "Manage or cancel your subscription in Google Play. Your plan stays active until you cancel it there."
 
+/** Shown when the privileged-mutation gate is closed (offline / stale snapshot / rejected session). */
+const val PAYWALL_MUTATION_BLOCKED_MESSAGE =
+    "Sign in and reconnect to manage billing. Changes need a fresh verified session."
+
+/** Shown when Google Play billing could not launch the checkout in a release build. */
+const val BILLING_LAUNCH_UNAVAILABLE_TOAST =
+    "Google Play billing is unavailable right now. Please try again."
+
 /**
  * Opens the Play Store subscription management page. Falls back to a toast when no
  * browser / Play Store activity is available instead of crashing.

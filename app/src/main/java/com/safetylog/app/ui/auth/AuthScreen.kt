@@ -26,6 +26,7 @@ import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.PrivacyPolicyDialog
 import com.safetylog.app.ui.components.SafetyBannerAd
+import com.safetylog.app.ui.components.rememberAuthoritativePaywallStatus
 import com.safetylog.app.ui.components.rememberAuthoritativeRole
 import com.safetylog.app.ui.components.rememberEffectiveAdFree
 import com.safetylog.app.ui.theme.*
@@ -40,6 +41,12 @@ fun AuthScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val isAdFree = rememberEffectiveAdFree(uiState.isAdFree)
+    // Same snapshot/grace/rejection rule as the Dashboard so the paywall shows the real tier.
+    val paywallStatus = rememberAuthoritativePaywallStatus(
+        localTier = uiState.subscriptionTier,
+        localEffectiveTier = uiState.subscriptionTier,
+        localPaymentStatus = uiState.paymentStatus
+    )
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
     var showCorporateSsoInput by remember { mutableStateOf(false) }
@@ -209,16 +216,19 @@ fun AuthScreen(
         PaywallBottomSheet(
             onDismissRequest = { showPaywall = false },
             userRole = rememberAuthoritativeRole(uiState.currentUser?.role),
-            currentTier = uiState.subscriptionTier,
-            paymentStatus = uiState.paymentStatus,
+            currentTier = paywallStatus.tier,
+            effectiveTier = paywallStatus.effectiveTier,
+            paymentStatus = paywallStatus.paymentStatus,
             initialEnterpriseSeats = uiState.enterpriseSeats,
             onSelectTier = { tier, seats ->
                 viewModel.setSubscriptionTier(tier, seats)
                 showPaywall = false
+                true
             },
             onLaunchBilling = { act, tier, seats ->
                 viewModel.launchBillingFlow(act, tier, seats)
                 showPaywall = false
+                true
             },
             onCancelSubscription = {
                 viewModel.cancelSubscription()

@@ -24,10 +24,10 @@ import androidx.compose.ui.unit.sp
 import com.safetylog.app.data.auth.CompanyOAuthConfig
 import com.safetylog.app.data.auth.CompanyOAuthProvider
 import com.safetylog.app.data.auth.PaymentStatus
-import com.safetylog.app.data.auth.SubscriptionTier
 import com.safetylog.app.data.auth.TeamMember
 import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.data.sync.TeamSyncEngine
+import com.safetylog.app.ui.components.PaywallPolicy
 import com.safetylog.app.ui.components.SUBSCRIPTION_MANAGED_BY_PLAY_TOAST
 import com.safetylog.app.ui.components.openPlaySubscriptions
 import com.safetylog.app.ui.dashboard.DashboardUiState
@@ -519,7 +519,11 @@ internal fun SettingsTeamRosterCard(
                             }
                             TextButton(
                                 onClick = {
-                                    val isCorporateRestricted = uiState.subscriptionTier == SubscriptionTier.ENTERPRISE && !uiState.userRole.canManageBilling
+                                    val isCorporateRestricted = PaywallPolicy.corporateBillingRestricted(
+                                        uiState.subscriptionTier,
+                                        uiState.effectiveTier,
+                                        uiState.authoritativeRole
+                                    )
                                     if (isCorporateRestricted) {
                                         Toast.makeText(context, "Adding seats is restricted to Account Admins and the Owner.", Toast.LENGTH_SHORT).show()
                                     } else if (TestControls.isEnabled) {
@@ -612,8 +616,10 @@ internal fun SettingsTeamRosterCard(
                                     }
 
                                     // Action Buttons (Permission Enforced)
+                                    // The Owner row is immutable (DashboardViewModel.updateTeamMember
+                                    // rejects it), so never offer an Edit action that always fails.
                                     val canEditThisMember = if (member.role == UserRole.OWNER) {
-                                        uiState.userRole == UserRole.OWNER
+                                        false
                                     } else if (member.role == UserRole.ACCOUNT_ADMIN) {
                                         uiState.userRole.canChangeAdminPermissions
                                     } else {
@@ -653,7 +659,11 @@ internal fun SettingsTeamRosterCard(
                         onClick = {
                             if (!uiState.userRole.canManageTeam) return@Button
                             if (isSeatsFull) {
-                                val isCorporateRestricted = uiState.subscriptionTier == SubscriptionTier.ENTERPRISE && !uiState.userRole.canManageBilling
+                                val isCorporateRestricted = PaywallPolicy.corporateBillingRestricted(
+                                    uiState.subscriptionTier,
+                                    uiState.effectiveTier,
+                                    uiState.authoritativeRole
+                                )
                                 if (isCorporateRestricted) {
                                     Toast.makeText(context, "All $totalSeats company seats are in use. Contact an Account Admin or Owner to expand seats.", Toast.LENGTH_LONG).show()
                                 } else if (TestControls.isEnabled) {

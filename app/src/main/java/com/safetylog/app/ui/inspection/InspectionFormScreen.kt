@@ -461,11 +461,13 @@ fun InspectionFormScreen(
         PaywallBottomSheet(
             onDismissRequest = viewModel::dismissPaywall,
             currentTier = uiState.subscriptionTier,
+            effectiveTier = uiState.effectiveTier,
             paymentStatus = uiState.paymentStatus,
             userRole = uiState.userRole,
             initialEnterpriseSeats = uiState.enterpriseSeats,
             onSelectTier = { tier, seats ->
                 viewModel.setSubscriptionTier(tier, seats)
+                true
             },
             onCancelSubscription = viewModel::cancelSubscription,
             onReactivateSubscription = viewModel::reactivateSubscription,

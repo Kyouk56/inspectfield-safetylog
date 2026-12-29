@@ -437,6 +437,66 @@ class ServerAuthorizationTest {
         assertEquals(localTeam, localOnly.team)
     }
 
+    @Test
+    fun paywallTierStatusMatchesDashboardSnapshotRule() {
+        val enterprise = AuthorizationSnapshot.parseAndVerify(sign(claims(expOffset = -30)), publicKeyBase64)!!
+        val graceEnd = enterprise.expiresAtEpochSeconds + AuthorizationPolicy.OFFLINE_GRACE_SECONDS
+
+        // Inside the grace the signed Enterprise/ACTIVE snapshot overrides local FREE/CANCELLED.
+        val inGrace = AuthorizationPolicy.paywallTierStatus(
+            serverConfigured = true,
+            snapshot = enterprise,
+            sessionRejected = false,
+            localTier = SubscriptionTier.FREE,
+            localEffectiveTier = SubscriptionTier.FREE,
+            localPaymentStatus = PaymentStatus.CANCELLED,
+            nowEpochSeconds = graceEnd
+        )
+        assertEquals(SubscriptionTier.ENTERPRISE, inGrace.tier)
+        assertEquals(SubscriptionTier.ENTERPRISE, inGrace.effectiveTier)
+        assertEquals(PaymentStatus.ACTIVE, inGrace.paymentStatus)
+
+        // Past the grace the local tier/payment status decide again.
+        val past = AuthorizationPolicy.paywallTierStatus(
+            serverConfigured = true,
+            snapshot = enterprise,
+            sessionRejected = false,
+            localTier = SubscriptionTier.AD_FREE,
+            localEffectiveTier = SubscriptionTier.AD_FREE,
+            localPaymentStatus = PaymentStatus.GRACE_PERIOD,
+            nowEpochSeconds = graceEnd + 1
+        )
+        assertEquals(SubscriptionTier.AD_FREE, past.tier)
+        assertEquals(SubscriptionTier.AD_FREE, past.effectiveTier)
+        assertEquals(PaymentStatus.GRACE_PERIOD, past.paymentStatus)
+
+        // A rejected session locks paywalls to FREE / CANCELLED.
+        val rejected = AuthorizationPolicy.paywallTierStatus(
+            serverConfigured = true,
+            snapshot = enterprise,
+            sessionRejected = true,
+            localTier = SubscriptionTier.INDIVIDUAL_PRO,
+            localEffectiveTier = SubscriptionTier.INDIVIDUAL_PRO,
+            localPaymentStatus = PaymentStatus.ACTIVE
+        )
+        assertEquals(SubscriptionTier.FREE, rejected.tier)
+        assertEquals(SubscriptionTier.FREE, rejected.effectiveTier)
+        assertEquals(PaymentStatus.CANCELLED, rejected.paymentStatus)
+
+        // Without a configured server the local billing flow always decides.
+        val localOnly = AuthorizationPolicy.paywallTierStatus(
+            serverConfigured = false,
+            snapshot = enterprise,
+            sessionRejected = true,
+            localTier = SubscriptionTier.INDIVIDUAL_PRO,
+            localEffectiveTier = SubscriptionTier.INDIVIDUAL_PRO,
+            localPaymentStatus = PaymentStatus.ACTIVE,
+            nowEpochSeconds = graceEnd
+        )
+        assertEquals(SubscriptionTier.INDIVIDUAL_PRO, localOnly.tier)
+        assertEquals(PaymentStatus.ACTIVE, localOnly.paymentStatus)
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun graceTickFlowEmitsImmediatelyThenOnIntervalAndStopsWhenCancelled() = runTest {

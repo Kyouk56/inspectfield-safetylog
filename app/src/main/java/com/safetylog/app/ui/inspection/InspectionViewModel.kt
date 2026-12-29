@@ -41,6 +41,7 @@ data class InspectionUiState(
     val isSavedSuccess: Boolean = false,
     val isAdFree: Boolean = false,
     val subscriptionTier: SubscriptionTier = SubscriptionTier.FREE,
+    val effectiveTier: SubscriptionTier = SubscriptionTier.FREE,
     val paymentStatus: PaymentStatus = PaymentStatus.ACTIVE,
     val userRole: UserRole = UserRole.USER,
     val enterpriseSeats: Int = 1
@@ -135,14 +136,36 @@ class InspectionViewModel(
                 _uiState.update { it.copy(isAdFree = adFree) }
             }
         }
+        // Paywall tier / payment status use the same snapshot + bounded offline grace +
+        // rejected-session rule as the Dashboard (AuthorizationPolicy.paywallTierStatus).
         viewModelScope.launch {
-            billingRepository.currentTier.collect { tier ->
-                _uiState.update { it.copy(subscriptionTier = tier) }
-            }
-        }
-        viewModelScope.launch {
-            billingRepository.paymentStatus.collect { status ->
-                _uiState.update { it.copy(paymentStatus = status) }
+            combine(
+                combine(
+                    billingRepository.currentTier,
+                    billingRepository.effectiveTier,
+                    billingRepository.paymentStatus
+                ) { tier, effective, status -> Triple(tier, effective, status) },
+                authorizationRepository.snapshot,
+                authorizationRepository.sessionRejected,
+                AuthorizationPolicy.graceTickFlowWhenActive(authorizationRepository.snapshot)
+            ) { local, signed, sessionRejected, nowEpochSeconds ->
+                AuthorizationPolicy.paywallTierStatus(
+                    serverConfigured = ServerAuthorization.isConfigured,
+                    snapshot = signed,
+                    sessionRejected = sessionRejected,
+                    localTier = local.first,
+                    localEffectiveTier = local.second,
+                    localPaymentStatus = local.third,
+                    nowEpochSeconds = nowEpochSeconds
+                )
+            }.collect { status ->
+                _uiState.update {
+                    it.copy(
+                        subscriptionTier = status.tier,
+                        effectiveTier = status.effectiveTier,
+                        paymentStatus = status.paymentStatus
+                    )
+                }
             }
         }
         viewModelScope.launch {
@@ -357,7 +380,8 @@ class InspectionViewModel(
         }
     }
 
-    fun launchBillingFlow(activity: android.app.Activity, tier: com.safetylog.app.data.auth.SubscriptionTier = com.safetylog.app.data.auth.SubscriptionTier.INDIVIDUAL_PRO, seats: Int = 1) {
+    /** Returns false when Play billing could not launch; the paywall stays open with an error. */
+    fun launchBillingFlow(activity: android.app.Activity, tier: com.safetylog.app.data.auth.SubscriptionTier = com.safetylog.app.data.auth.SubscriptionTier.INDIVIDUAL_PRO, seats: Int = 1): Boolean {
         if (!launchesPlayBillingFlow(tier)) {
             // Standard Free is a downgrade/close path, not a Play checkout. Applying it
             // locally is only safe in test builds or when no live recurring subscription
@@ -373,7 +397,7 @@ class InspectionViewModel(
                 billingRepository.setTier(SubscriptionTier.FREE)
             }
             _uiState.update { it.copy(showPaywall = false) }
-            return
+            return true
         }
         val success = billingRepository.launchBillingFlow(activity, tier, seats)
         if (success) {
@@ -383,6 +407,8 @@ class InspectionViewModel(
             // save path. Saving in both places inserted duplicate inspection records.
             _uiState.update { it.copy(errorMessage = "Billing is unavailable. Please try again later.") }
         }
+        // Debug builds treat the local simulation fallback (which applies the tier) as success.
+        return success || com.safetylog.app.util.TestControls.isEnabled
     }
 
     fun cancelSubscription() {

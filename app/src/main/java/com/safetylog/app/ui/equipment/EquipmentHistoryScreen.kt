@@ -41,6 +41,7 @@ import com.safetylog.app.data.dao.ProfileDao
 import com.safetylog.app.data.model.EquipmentItem
 import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.SafetyBannerAd
+import com.safetylog.app.ui.components.rememberAuthoritativePaywallStatus
 import com.safetylog.app.ui.components.rememberAuthoritativeRole
 import com.safetylog.app.ui.components.rememberAuthoritativeSharing
 import com.safetylog.app.ui.components.rememberEffectiveAdFree
@@ -80,9 +81,12 @@ fun EquipmentHistoryScreen(
     val canShare = rememberAuthoritativeSharing(localCanShare)
     val localIsAdFree by billingRepository.isAdFree.collectAsStateWithLifecycle()
     val isAdFree = rememberEffectiveAdFree(localIsAdFree)
-    val currentTier by billingRepository.currentTier.collectAsStateWithLifecycle()
+    val localTier by billingRepository.currentTier.collectAsStateWithLifecycle()
+    val localEffectiveTier by billingRepository.effectiveTier.collectAsStateWithLifecycle()
+    val localPaymentStatus by billingRepository.paymentStatus.collectAsStateWithLifecycle()
+    // Same snapshot/grace/rejection rule as the Dashboard so the paywall shows the real tier.
+    val paywallStatus = rememberAuthoritativePaywallStatus(localTier, localEffectiveTier, localPaymentStatus)
     val enterpriseSeats by billingRepository.enterpriseSeats.collectAsStateWithLifecycle()
-    val paymentStatus by billingRepository.paymentStatus.collectAsStateWithLifecycle()
     val currentUser by authRepository.currentUser.collectAsStateWithLifecycle()
     val userRole = rememberAuthoritativeRole(currentUser?.role)
     var showPaywall by remember { mutableStateOf(false) }
@@ -218,8 +222,8 @@ fun EquipmentHistoryScreen(
                         syncToGoogleDrive()
                     }) {
                         Icon(
-                            imageVector = Icons.Default.CloudUpload,
-                            contentDescription = "Sync to Google Drive",
+                            imageVector = if (canShare) Icons.Default.CloudUpload else Icons.Default.Lock,
+                            contentDescription = if (canShare) "Sync to Google Drive" else "Sync to Google Drive (Pro required)",
                             tint = SafetyOrange
                         )
                     }
@@ -239,7 +243,9 @@ fun EquipmentHistoryScreen(
             }
         },
         floatingActionButton = {
-            if (userRole.canConductInspections && inspections.isNotEmpty()) {
+            // Show the FAB as soon as the asset is loaded, including the empty-log state
+            // whose copy points at 'Log New Inspection' below.
+            if (userRole.canConductInspections && equipment != null) {
                 FloatingActionButton(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -335,10 +341,14 @@ fun EquipmentHistoryScreen(
                                     if (isGeneratingPdf) {
                                         CircularProgressIndicator(color = Color.White, modifier = Modifier.size(18.dp))
                                     } else {
-                                        Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Icon(
+                                            imageVector = if (canShare) Icons.Default.CloudUpload else Icons.Default.Lock,
+                                            contentDescription = if (canShare) null else "Pro required",
+                                            modifier = Modifier.size(18.dp)
+                                        )
                                         Spacer(modifier = Modifier.width(8.dp))
                                         Text(
-                                            text = "Sync & Save to Google Drive",
+                                            text = if (canShare) "Sync & Save to Google Drive" else "Sync & Save to Google Drive (Pro)",
                                             fontSize = 13.sp,
                                             fontWeight = FontWeight.Bold,
                                             maxLines = 1,
@@ -370,9 +380,19 @@ fun EquipmentHistoryScreen(
                                         shape = RoundedCornerShape(12.dp),
                                         contentPadding = PaddingValues(horizontal = 8.dp)
                                     ) {
-                                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Icon(
+                                            imageVector = if (canShare) Icons.Default.Share else Icons.Default.Lock,
+                                            contentDescription = if (canShare) null else "Pro required",
+                                            modifier = Modifier.size(15.dp)
+                                        )
                                         Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Share PDF", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                        Text(
+                                            text = if (canShare) "Share PDF" else "Share PDF (Pro)",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
 
                                     // View PDF
@@ -500,8 +520,9 @@ fun EquipmentHistoryScreen(
         PaywallBottomSheet(
             onDismissRequest = { showPaywall = false },
             userRole = userRole,
-            currentTier = currentTier,
-            paymentStatus = paymentStatus,
+            currentTier = paywallStatus.tier,
+            effectiveTier = paywallStatus.effectiveTier,
+            paymentStatus = paywallStatus.paymentStatus,
             initialEnterpriseSeats = enterpriseSeats,
             onSelectTier = { tier, seats ->
                 // Direct tier grants are test-build simulations only; release purchases go
@@ -513,10 +534,11 @@ fun EquipmentHistoryScreen(
                     }
                 }
                 showPaywall = false
+                true
             },
             onLaunchBilling = { act, tier, seats ->
-                billingRepository.launchBillingFlow(act, tier, seats)
-                showPaywall = false
+                // Debug builds treat the local simulation fallback as success.
+                billingRepository.launchBillingFlow(act, tier, seats) || TestControls.isEnabled
             },
             onCancelSubscription = {
                 if (TestControls.isEnabled) billingRepository.cancelSubscription()

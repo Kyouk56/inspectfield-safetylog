@@ -29,6 +29,8 @@ import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.SubscriptionTier
 import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.ui.components.CHECKING_PLAY_SUBSCRIPTION_TOAST
+import com.safetylog.app.ui.components.PAYWALL_MUTATION_BLOCKED_MESSAGE
+import com.safetylog.app.ui.components.PaywallPolicy
 import com.safetylog.app.ui.dashboard.DashboardUiState
 import com.safetylog.app.ui.dashboard.DashboardViewModel
 import com.safetylog.app.ui.theme.*
@@ -535,26 +537,24 @@ internal fun SettingsSubscriptionQuotasCard(
                     }
                 }
 
+                // Badge reflects the resolved effective tier (Pro/Enterprise were previously
+                // mislabeled "ACTIVE AD-FREE" because isAdFree is true for all paid tiers).
+                val isPaidTierActive = uiState.paymentStatus == PaymentStatus.ACTIVE && uiState.effectiveTier.isAdFree
                 Surface(
                     shape = RoundedCornerShape(8.dp),
                     color = when (uiState.paymentStatus) {
-                        PaymentStatus.ACTIVE -> if (uiState.isAdFree) Color(0xFF10B981).copy(alpha = 0.15f) else SafetyOrange.copy(alpha = 0.15f)
+                        PaymentStatus.ACTIVE -> if (isPaidTierActive) Color(0xFF10B981).copy(alpha = 0.15f) else SafetyOrange.copy(alpha = 0.15f)
                         PaymentStatus.PAYMENT_FAILED -> StatusDeficient.copy(alpha = 0.15f)
                         PaymentStatus.CANCELLED -> SafetyAmber.copy(alpha = 0.15f)
                         PaymentStatus.GRACE_PERIOD -> SafetyAmber.copy(alpha = 0.15f)
                     }
                 ) {
                     Text(
-                        text = when (uiState.paymentStatus) {
-                            PaymentStatus.ACTIVE -> if (uiState.isAdFree) "ACTIVE AD-FREE" else "FREE (ADS)"
-                            PaymentStatus.PAYMENT_FAILED -> "PAST DUE"
-                            PaymentStatus.CANCELLED -> "CANCELLED"
-                            PaymentStatus.GRACE_PERIOD -> "GRACE PERIOD"
-                        },
+                        text = PaywallPolicy.subscriptionBadgeLabel(uiState.paymentStatus, uiState.effectiveTier),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = when (uiState.paymentStatus) {
-                            PaymentStatus.ACTIVE -> if (uiState.isAdFree) Color(0xFF10B981) else SafetyOrange
+                            PaymentStatus.ACTIVE -> if (isPaidTierActive) Color(0xFF10B981) else SafetyOrange
                             PaymentStatus.PAYMENT_FAILED -> StatusDeficient
                             PaymentStatus.CANCELLED -> SafetyAmber
                             PaymentStatus.GRACE_PERIOD -> SafetyAmber
@@ -604,7 +604,11 @@ internal fun SettingsSubscriptionQuotasCard(
             )
 
             // Self-Service Lifecycle Actions (Corporate lockdown applies only if Enterprise plan is active)
-            val isCorporateMemberRestricted = uiState.subscriptionTier == SubscriptionTier.ENTERPRISE && !uiState.userRole.canManageBilling
+            val isCorporateMemberRestricted = PaywallPolicy.corporateBillingRestricted(
+                uiState.subscriptionTier,
+                uiState.effectiveTier,
+                uiState.authoritativeRole
+            )
             if (isCorporateMemberRestricted) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -673,8 +677,11 @@ internal fun SettingsSubscriptionQuotasCard(
                 if (uiState.paymentStatus == PaymentStatus.PAYMENT_FAILED) {
                     Button(
                         onClick = {
-                            dashboardViewModel.reactivateSubscription()
-                            Toast.makeText(context, CHECKING_PLAY_SUBSCRIPTION_TOAST, Toast.LENGTH_SHORT).show()
+                            if (dashboardViewModel.reactivateSubscription()) {
+                                Toast.makeText(context, CHECKING_PLAY_SUBSCRIPTION_TOAST, Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, PAYWALL_MUTATION_BLOCKED_MESSAGE, Toast.LENGTH_LONG).show()
+                            }
                         },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                         shape = RoundedCornerShape(10.dp),
@@ -701,7 +708,7 @@ internal fun SettingsSubscriptionQuotasCard(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Reactivate Paid Subscription", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     }
-                } else if (uiState.subscriptionTier != SubscriptionTier.FREE && uiState.subscriptionTier != SubscriptionTier.AD_FREE) {
+                } else if (uiState.effectiveTier != SubscriptionTier.FREE && uiState.effectiveTier != SubscriptionTier.AD_FREE) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = onShowPaywall,
@@ -711,7 +718,14 @@ internal fun SettingsSubscriptionQuotasCard(
                         ) {
                             Icon(Icons.Default.Star, contentDescription = null, modifier = Modifier.size(18.dp), tint = Color.White)
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Manage Seats", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                text = PaywallPolicy.planManagementButtonLabel(uiState.effectiveTier),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
 
                         OutlinedButton(
@@ -734,7 +748,11 @@ internal fun SettingsSubscriptionQuotasCard(
                         Icon(Icons.Default.Star, contentDescription = null, modifier = Modifier.size(18.dp), tint = Color.White)
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (uiState.isAdFree) "Manage Plan & Team Seats" else "Upgrade / Unlock Functions",
+                            text = when {
+                                uiState.effectiveTier == SubscriptionTier.ENTERPRISE -> "Manage Plan & Team Seats"
+                                uiState.effectiveTier.isAdFree -> "Manage Plan"
+                                else -> "Upgrade / Unlock Functions"
+                            },
                             fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color.White
                         )
                     }
@@ -747,22 +765,31 @@ internal fun SettingsSubscriptionQuotasCard(
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         OutlinedButton(
                             onClick = {
-                                dashboardViewModel.markPaymentFailed()
-                                Toast.makeText(context, "Simulated payment failure: Features locked to free use", Toast.LENGTH_SHORT).show()
+                                if (dashboardViewModel.markPaymentFailed()) {
+                                    Toast.makeText(context, "Simulated payment failure: Features locked to free use", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, PAYWALL_MUTATION_BLOCKED_MESSAGE, Toast.LENGTH_LONG).show()
+                                }
                             },
                             modifier = Modifier.weight(1f).heightIn(min = 36.dp), shape = RoundedCornerShape(8.dp), contentPadding = PaddingValues(horizontal = 4.dp)
                         ) { Text("Fail Pay", fontSize = 11.sp, maxLines = 1) }
                         OutlinedButton(
                             onClick = {
-                                dashboardViewModel.cancelSubscription()
-                                Toast.makeText(context, "Simulated cancel: Features locked to free use", Toast.LENGTH_SHORT).show()
+                                if (dashboardViewModel.cancelSubscription()) {
+                                    Toast.makeText(context, "Simulated cancel: Features locked to free use", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, PAYWALL_MUTATION_BLOCKED_MESSAGE, Toast.LENGTH_LONG).show()
+                                }
                             },
                             modifier = Modifier.weight(1f).heightIn(min = 36.dp), shape = RoundedCornerShape(8.dp), contentPadding = PaddingValues(horizontal = 4.dp)
                         ) { Text("Cancel", fontSize = 11.sp, maxLines = 1) }
                         OutlinedButton(
                             onClick = {
-                                dashboardViewModel.reactivateSubscription()
-                                Toast.makeText(context, "Simulated success: Features restored", Toast.LENGTH_SHORT).show()
+                                if (dashboardViewModel.reactivateSubscription()) {
+                                    Toast.makeText(context, "Simulated success: Features restored", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, PAYWALL_MUTATION_BLOCKED_MESSAGE, Toast.LENGTH_LONG).show()
+                                }
                             },
                             modifier = Modifier.weight(1f).heightIn(min = 36.dp), shape = RoundedCornerShape(8.dp), contentPadding = PaddingValues(horizontal = 4.dp)
                         ) { Text("Restore", fontSize = 11.sp, maxLines = 1) }

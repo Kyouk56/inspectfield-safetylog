@@ -42,6 +42,7 @@ import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.ui.components.ComplianceLabels
 import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.SafetyBannerAd
+import com.safetylog.app.ui.components.rememberAuthoritativePaywallStatus
 import com.safetylog.app.ui.components.rememberAuthoritativeRole
 import com.safetylog.app.ui.components.rememberAuthoritativeSharing
 import com.safetylog.app.ui.components.rememberEffectiveAdFree
@@ -66,8 +67,11 @@ fun ReportsScreen(
     val isAdFree = rememberEffectiveAdFree(localIsAdFree)
     val localCanShare by remember(billingRepository) { billingRepository?.canShareBetweenAccounts ?: kotlinx.coroutines.flow.MutableStateFlow(false) }.collectAsStateWithLifecycle()
     val canShare = rememberAuthoritativeSharing(localCanShare)
-    val currentTier by remember(billingRepository) { billingRepository?.currentTier ?: kotlinx.coroutines.flow.MutableStateFlow(SubscriptionTier.FREE) }.collectAsStateWithLifecycle()
-    val paymentStatus by remember(billingRepository) { billingRepository?.paymentStatus ?: kotlinx.coroutines.flow.MutableStateFlow(PaymentStatus.ACTIVE) }.collectAsStateWithLifecycle()
+    val localTier by remember(billingRepository) { billingRepository?.currentTier ?: kotlinx.coroutines.flow.MutableStateFlow(SubscriptionTier.FREE) }.collectAsStateWithLifecycle()
+    val localEffectiveTier by remember(billingRepository) { billingRepository?.effectiveTier ?: kotlinx.coroutines.flow.MutableStateFlow(SubscriptionTier.FREE) }.collectAsStateWithLifecycle()
+    val localPaymentStatus by remember(billingRepository) { billingRepository?.paymentStatus ?: kotlinx.coroutines.flow.MutableStateFlow(PaymentStatus.ACTIVE) }.collectAsStateWithLifecycle()
+    // Same snapshot/grace/rejection rule as the Dashboard so the paywall shows the real tier.
+    val paywallStatus = rememberAuthoritativePaywallStatus(localTier, localEffectiveTier, localPaymentStatus)
     val enterpriseSeats by remember(billingRepository) { billingRepository?.enterpriseSeats ?: kotlinx.coroutines.flow.MutableStateFlow(5) }.collectAsStateWithLifecycle()
     var showPaywall by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -398,9 +402,10 @@ fun ReportsScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
+                                val shareLocked = billingRepository != null && !canShare
                                 Button(
                                     onClick = {
-                                        if (billingRepository != null && !canShare) {
+                                        if (shareLocked) {
                                             showPaywall = true
                                         } else {
                                             sharePdf(context, pdfFile)
@@ -413,9 +418,18 @@ fun ReportsScreen(
                                     shape = RoundedCornerShape(12.dp),
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                                 ) {
-                                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Icon(
+                                        imageVector = if (shareLocked) Icons.Default.Lock else Icons.Default.Share,
+                                        contentDescription = if (shareLocked) "Share PDF (Pro required)" else null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Share PDF", fontWeight = FontWeight.Bold, maxLines = 1)
+                                    Text(
+                                        text = if (shareLocked) "Share PDF (Pro)" else "Share PDF",
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
 
                                 OutlinedButton(
@@ -623,8 +637,9 @@ fun ReportsScreen(
         PaywallBottomSheet(
             onDismissRequest = { showPaywall = false },
             userRole = userRole,
-            currentTier = currentTier,
-            paymentStatus = paymentStatus,
+            currentTier = paywallStatus.tier,
+            effectiveTier = paywallStatus.effectiveTier,
+            paymentStatus = paywallStatus.paymentStatus,
             initialEnterpriseSeats = enterpriseSeats,
             onSelectTier = { tier, seats ->
                 // Direct tier grants are test-build simulations only; release purchases go
@@ -636,10 +651,11 @@ fun ReportsScreen(
                     }
                 }
                 showPaywall = false
+                true
             },
             onLaunchBilling = { act, tier, seats ->
-                billingRepository.launchBillingFlow(act, tier, seats)
-                showPaywall = false
+                // Debug builds treat the local simulation fallback as success.
+                billingRepository.launchBillingFlow(act, tier, seats) || TestControls.isEnabled
             },
             onCancelSubscription = { if (TestControls.isEnabled) billingRepository.cancelSubscription() },
             onReactivateSubscription = { billingRepository.reactivateSubscription() },

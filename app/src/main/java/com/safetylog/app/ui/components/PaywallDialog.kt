@@ -38,16 +38,22 @@ import com.safetylog.app.util.TestControls
 fun PaywallBottomSheet(
     onDismissRequest: () -> Unit,
     currentTier: SubscriptionTier = SubscriptionTier.FREE,
+    effectiveTier: SubscriptionTier = currentTier,
     paymentStatus: PaymentStatus = PaymentStatus.ACTIVE,
     userRole: UserRole = UserRole.USER,
     initialEnterpriseSeats: Int = 5,
-    onSelectTier: (SubscriptionTier, Int) -> Unit = { _, _ -> },
+    // False when the privileged-mutation gate is closed (offline / stale snapshot / rejected
+    // session): the sheet disables billing actions and shows why instead of silently no-oping.
+    canMutate: Boolean = true,
+    mutationBlockedMessage: String = PAYWALL_MUTATION_BLOCKED_MESSAGE,
+    // Returns false when the action was refused (gate/role); callers must keep the sheet open.
+    onSelectTier: (SubscriptionTier, Int) -> Boolean = { _, _ -> true },
     onCancelSubscription: () -> Unit = {},
     onReactivateSubscription: () -> Unit = {},
     onSimulatePaymentFailed: () -> Unit = {},
     onSimulatePaymentSuccess: () -> Unit = {},
     onUpgradeClicked: () -> Unit = {},
-    onLaunchBilling: ((android.app.Activity, SubscriptionTier, Int) -> Unit)? = null
+    onLaunchBilling: ((android.app.Activity, SubscriptionTier, Int) -> Boolean)? = null
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val activity = context as? android.app.Activity
@@ -106,8 +112,42 @@ fun PaywallBottomSheet(
             )
 
             // Billing restriction alert for subordinate team members in an active Enterprise organization
-            val isCorporateMemberRestricted = currentTier == SubscriptionTier.ENTERPRISE && !userRole.canManageBilling
-            val isBillingAllowed = !isCorporateMemberRestricted
+            val isCorporateMemberRestricted =
+                PaywallPolicy.corporateBillingRestricted(currentTier, effectiveTier, userRole)
+            val isMutationBlocked = !canMutate
+            val isBillingAllowed = !isCorporateMemberRestricted && !isMutationBlocked
+
+            if (isMutationBlocked) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Lock, contentDescription = null, tint = SafetyAmber, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "Billing Locked",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = mutationBlockedMessage,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                lineHeight = 15.sp
+                            )
+                        }
+                    }
+                }
+            }
 
             if (isCorporateMemberRestricted) {
                 Spacer(modifier = Modifier.height(10.dp))
@@ -169,7 +209,7 @@ fun PaywallBottomSheet(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
-                        if (userRole.canManageBilling) {
+                        if (isBillingAllowed) {
                             Button(
                                 onClick = {
                                     // Release cannot take a payment in-app: the action re-queries Google
@@ -385,12 +425,19 @@ fun PaywallBottomSheet(
                         onDismissRequest()
                         return@Button
                     }
-                    onSelectTier(selectedTier, enterpriseSeats)
+                    if (!onSelectTier(selectedTier, enterpriseSeats)) {
+                        // Refused by the mutation gate / role check: never close silently.
+                        Toast.makeText(context, mutationBlockedMessage, Toast.LENGTH_LONG).show()
+                        return@Button
+                    }
                     // Standard Free is a downgrade/close, never a Play checkout.
                     if (selectedTier != SubscriptionTier.FREE &&
                         onLaunchBilling != null && activity != null
                     ) {
-                        onLaunchBilling(activity, selectedTier, enterpriseSeats)
+                        if (!onLaunchBilling(activity, selectedTier, enterpriseSeats)) {
+                            Toast.makeText(context, BILLING_LAUNCH_UNAVAILABLE_TOAST, Toast.LENGTH_LONG).show()
+                            return@Button
+                        }
                     }
                     // In release builds with real Play Billing, the purchase callback (not this
                     // synchronous call) is what grants the upgraded entitlement.
@@ -423,7 +470,8 @@ fun PaywallBottomSheet(
                     selectedTier = selectedTier,
                     enterpriseSeats = enterpriseSeats,
                     corporateMemberRestricted = isCorporateMemberRestricted,
-                    testControlsEnabled = TestControls.isEnabled
+                    testControlsEnabled = TestControls.isEnabled,
+                    mutationBlocked = isMutationBlocked
                 )
                 Text(
                     text = btnText,

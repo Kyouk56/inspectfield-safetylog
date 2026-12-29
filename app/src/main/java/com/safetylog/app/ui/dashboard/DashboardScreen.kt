@@ -1,5 +1,6 @@
 package com.safetylog.app.ui.dashboard
 
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -31,6 +32,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.data.dao.EquipmentWithLatestInspection
 import com.safetylog.app.data.model.EquipmentItem
+import com.safetylog.app.ui.components.PAYWALL_MUTATION_BLOCKED_MESSAGE
 import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.SafetyBannerAd
 import com.safetylog.app.ui.theme.*
@@ -155,15 +157,20 @@ fun DashboardScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
+                                val canOpenRoleDialog = TestControls.isEnabled || uiState.canPreviewLowerRoles
                                 Surface(
                                     shape = RoundedCornerShape(4.dp),
                                     color = Color(uiState.userRole.badgeColorHex),
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(4.dp))
-                                        .clickable {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            showRoleDialog = true
-                                        }
+                                        .then(
+                                            if (canOpenRoleDialog) {
+                                                Modifier.clickable {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    showRoleDialog = true
+                                                }
+                                            } else Modifier
+                                        )
                                 ) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
@@ -184,7 +191,7 @@ fun DashboardScreen(
                                             maxLines = 1,
                                             softWrap = false
                                         )
-                                        if (TestControls.isEnabled || uiState.canPreviewLowerRoles) {
+                                        if (canOpenRoleDialog) {
                                             Spacer(modifier = Modifier.width(2.dp))
                                             Icon(
                                                 imageVector = Icons.Default.ArrowDropDown,
@@ -386,7 +393,7 @@ fun DashboardScreen(
                     SubscriptionDelinquencyBanner(
                         paymentStatus = uiState.paymentStatus,
                         subscriptionTier = uiState.subscriptionTier,
-                        onReactivateSubscription = viewModel::reactivateSubscription,
+                        onReactivateSubscription = { viewModel.reactivateSubscription() },
                         onShowPaywall = { showPaywall = true }
                     )
                 }
@@ -575,8 +582,16 @@ fun DashboardScreen(
         DecommissionEquipmentDialog(
             equipment = eq,
             onConfirm = {
-                viewModel.deleteEquipment(eq)
-                equipmentToDelete = null
+                if (viewModel.deleteEquipment(eq)) {
+                    equipmentToDelete = null
+                } else {
+                    val message = if (!uiState.canMutateNow) {
+                        "Sign in and reconnect to remove assets"
+                    } else {
+                        "Your role cannot remove assets"
+                    }
+                    Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                }
             },
             onDismiss = { equipmentToDelete = null }
         )
@@ -587,32 +602,43 @@ fun DashboardScreen(
         PaywallBottomSheet(
             onDismissRequest = { showPaywall = false },
             currentTier = uiState.subscriptionTier,
+            effectiveTier = uiState.effectiveTier,
             paymentStatus = uiState.paymentStatus,
             userRole = uiState.authoritativeRole,
             initialEnterpriseSeats = uiState.enterpriseSeats,
+            canMutate = uiState.canMutateNow,
             onSelectTier = { tier, seats ->
                 viewModel.setSubscriptionTier(tier, seats)
-                showPaywall = false
             },
             onLaunchBilling = { act, tier, seats ->
                 viewModel.launchBillingFlow(act, tier, seats)
-                showPaywall = false
             },
             onCancelSubscription = {
-                viewModel.cancelSubscription()
+                if (!viewModel.cancelSubscription()) {
+                    Toast.makeText(context, PAYWALL_MUTATION_BLOCKED_MESSAGE, Toast.LENGTH_LONG).show()
+                }
             },
             onReactivateSubscription = {
-                viewModel.reactivateSubscription()
+                if (!viewModel.reactivateSubscription()) {
+                    Toast.makeText(context, PAYWALL_MUTATION_BLOCKED_MESSAGE, Toast.LENGTH_LONG).show()
+                }
             },
             onSimulatePaymentFailed = {
-                viewModel.markPaymentFailed()
+                if (!viewModel.markPaymentFailed()) {
+                    Toast.makeText(context, PAYWALL_MUTATION_BLOCKED_MESSAGE, Toast.LENGTH_LONG).show()
+                }
             },
             onSimulatePaymentSuccess = {
-                viewModel.reactivateSubscription()
+                if (!viewModel.reactivateSubscription()) {
+                    Toast.makeText(context, PAYWALL_MUTATION_BLOCKED_MESSAGE, Toast.LENGTH_LONG).show()
+                }
             },
             onUpgradeClicked = {
-                viewModel.reactivateSubscription()
-                showPaywall = false
+                if (viewModel.reactivateSubscription()) {
+                    showPaywall = false
+                } else {
+                    Toast.makeText(context, PAYWALL_MUTATION_BLOCKED_MESSAGE, Toast.LENGTH_LONG).show()
+                }
             }
         )
     }

@@ -60,7 +60,11 @@ data class DashboardUiState(
     val isLoading: Boolean = true,
     // Server rejected the cached session (repeated 401s): premium entitlements, sharing
     // and elevated roles stay locked until the user signs in again.
-    val sessionRejected: Boolean = false
+    val sessionRejected: Boolean = false,
+    // Same gate as DashboardViewModel.canMutate(): false when privileged mutations are
+    // fail-closed (no fresh signed snapshot, offline, or rejected session). Screens use
+    // this to disable/explain billing and decommission actions instead of silently no-oping.
+    val canMutateNow: Boolean = false
 ) {
     val canPreviewLowerRoles: Boolean = authoritativeRole != UserRole.USER
 
@@ -336,7 +340,14 @@ class DashboardViewModel(
             freeLimit = entitlementManager.FREE_MONTHLY_LIMIT,
             isOnline = auth.online,
             isLoading = false,
-            sessionRejected = serverRejected
+            sessionRejected = serverRejected,
+            canMutateNow = AuthorizationPolicy.privilegedActionAllowed(
+                serverConfigured = serverConfigured,
+                hasSignedSnapshot = signed != null,
+                snapshotExpired = signed?.isExpired ?: true,
+                online = auth.online,
+                localFallbackAllowed = authorizationRepository.allowsLocalFallback
+            )
         )
     }.stateIn(
         scope = viewModelScope,
@@ -411,12 +422,14 @@ class DashboardViewModel(
         }
     }
 
-    fun deleteEquipment(equipment: EquipmentItem) {
-        if (!canMutate() || !uiState.value.userRole.canDeleteAssets) return
+    /** Returns false when the deletion was refused (mutation gate or role); callers keep UI open. */
+    fun deleteEquipment(equipment: EquipmentItem): Boolean {
+        if (!canMutate() || !uiState.value.userRole.canDeleteAssets) return false
         viewModelScope.launch {
             equipmentDao.deleteEquipment(equipment)
             reminderManager?.cancelReminder(equipment.id)
         }
+        return true
     }
 
     fun createCalendarIntent(equipment: EquipmentItem): Intent? {
@@ -461,14 +474,26 @@ class DashboardViewModel(
         _userRoleOverride.value = null
     }
 
-    fun setSubscriptionTier(tier: SubscriptionTier, seats: Int = 5) {
-        if (!canMutate()) return
+    /**
+     * Billing mutations authorize against the AUTHORITATIVE role (not the read-only preview
+     * override the paywall UI uses), so the role shown in the paywall and the role checked
+     * here can never disagree. Organization Enterprise billing stays restricted to
+     * canManageBilling; solo personal plans remain self-service for any role.
+     */
+    private fun billingMutationAllowed(): Boolean {
+        if (!canMutate()) return false
+        val state = uiState.value
+        return !com.safetylog.app.ui.components.PaywallPolicy.corporateBillingRestricted(
+            state.subscriptionTier,
+            state.effectiveTier,
+            state.authoritativeRole
+        )
+    }
+
+    /** Returns false when refused (mutation gate / role); callers must not dismiss the paywall. */
+    fun setSubscriptionTier(tier: SubscriptionTier, seats: Int = 5): Boolean {
+        if (!billingMutationAllowed()) return false
         val currentRole = uiState.value.userRole
-        val currentTier = uiState.value.subscriptionTier
-        // In an active Enterprise organization, only Account Admins and the Owner can alter company billing/seats
-        if (currentTier == SubscriptionTier.ENTERPRISE && !currentRole.canManageBilling) {
-            return
-        }
         billingRepository.setTier(tier)
         // Simulation-only: picking Enterprise used to hand out ACCOUNT_ADMIN even when
         // BillingRepository rejected the paid tier (which it always does in release).
@@ -481,15 +506,13 @@ class DashboardViewModel(
                 authRepository.updateUserRole(UserRole.ACCOUNT_ADMIN)
             }
         }
+        return true
     }
 
+    /** Returns true when the checkout/fallback ran; false when refused or Play could not launch. */
     fun launchBillingFlow(activity: Activity, tier: SubscriptionTier, seats: Int = 5): Boolean {
-        if (!canMutate()) return false
+        if (!billingMutationAllowed()) return false
         val currentRole = uiState.value.userRole
-        val currentTier = uiState.value.subscriptionTier
-        if (currentTier == SubscriptionTier.ENTERPRISE && !currentRole.canManageBilling) {
-            return false
-        }
         val accountEmail = authRepository.currentUser.value?.email ?: uiState.value.authUser?.email
         val launched = billingRepository.launchBillingFlow(
             activity = activity,
@@ -506,31 +529,26 @@ class DashboardViewModel(
                 }
             }
         }
-        return launched
+        // Debug builds treat the local simulation fallback as success (mirrors BillingRepository).
+        return launched || TestControls.isEnabled
     }
 
-    fun cancelSubscription() {
-        if (!canMutate()) return
-        val currentRole = uiState.value.userRole
-        val currentTier = uiState.value.subscriptionTier
-        if (currentTier == SubscriptionTier.ENTERPRISE && !currentRole.canManageBilling) return
+    fun cancelSubscription(): Boolean {
+        if (!billingMutationAllowed()) return false
         billingRepository.cancelSubscription()
+        return true
     }
 
-    fun markPaymentFailed() {
-        if (!canMutate()) return
-        val currentRole = uiState.value.userRole
-        val currentTier = uiState.value.subscriptionTier
-        if (currentTier == SubscriptionTier.ENTERPRISE && !currentRole.canManageBilling) return
+    fun markPaymentFailed(): Boolean {
+        if (!billingMutationAllowed()) return false
         billingRepository.markPaymentFailed()
+        return true
     }
 
-    fun reactivateSubscription() {
-        if (!canMutate()) return
-        val currentRole = uiState.value.userRole
-        val currentTier = uiState.value.subscriptionTier
-        if (currentTier == SubscriptionTier.ENTERPRISE && !currentRole.canManageBilling) return
+    fun reactivateSubscription(): Boolean {
+        if (!billingMutationAllowed()) return false
         billingRepository.reactivateSubscription()
+        return true
     }
 
     fun saveCompanyOAuthConfig(config: CompanyOAuthConfig) {

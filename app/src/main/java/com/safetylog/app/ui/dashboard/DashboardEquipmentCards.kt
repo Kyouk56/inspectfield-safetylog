@@ -441,6 +441,14 @@ internal fun EmptyAssetsStateCard(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Register First Asset", fontWeight = FontWeight.Bold)
                     }
+                } else {
+                    // Read-only roles get an explanation instead of a button-less dead end.
+                    Text(
+                        text = "Registering assets is limited to Managers, Account Admins, and the Owner. Ask an administrator to add equipment to the vault.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
                 }
             }
         }

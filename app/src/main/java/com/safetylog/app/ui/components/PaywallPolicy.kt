@@ -32,15 +32,15 @@ object PaywallPolicy {
 
     /**
      * The +/- seat stepper and its computed "N users × $0.50" total are a test-build
-     * simulation. In release Play Billing 7+ carries no per-flow quantity (seats come from
-     * the Play subscription / signed snapshot), so the sheet must not present a computed
-     * total as the charge or offer seat changes the app cannot bill.
+     * simulation. In release Play Billing 7+ carries no per-flow quantity; Enterprise seats
+     * are operator-provisioned server-side, so the sheet must not present a computed total
+     * as the charge or offer seat changes the app cannot bill.
      */
     fun showsSeatStepper(testControlsEnabled: Boolean): Boolean = testControlsEnabled
 
     /** Release-mode replacement for the simulated seat total: a static, accurate note. */
     fun enterpriseSeatNote(testControlsEnabled: Boolean): String =
-        if (testControlsEnabled) "" else "Seat quantity is managed through your Google Play subscription."
+        if (testControlsEnabled) "" else "Seats are provisioned by your organization administrator."
 
     /** Test-build simulated monthly total; null outside test builds (see [showsSeatStepper]). */
     fun enterpriseSeatTotalLabel(seats: Int, testControlsEnabled: Boolean): String? =

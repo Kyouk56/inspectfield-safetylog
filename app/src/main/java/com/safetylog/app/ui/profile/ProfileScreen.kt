@@ -24,6 +24,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -222,8 +224,16 @@ fun ProfileScreen(
                             color = if (authUser != null) StatusPassedLight.copy(alpha = 0.2f) else SafetyOrangeLight.copy(alpha = 0.2f),
                             shape = RoundedCornerShape(6.dp),
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(6.dp))
                                 .clickable { onNavigateToAuth() }
+                                .semantics {
+                                    contentDescription = if (authUser != null) {
+                                        "Identity status: Linked. Tap to open Security Vault"
+                                    } else {
+                                        "Identity status: Unlinked. Tap to open Security Vault"
+                                    }
+                                }
                         ) {
                             Text(
                                 text = if (authUser != null) "LINKED" else "UNLINKED",
@@ -277,6 +287,7 @@ fun ProfileScreen(
                                             color = Color(authUser.provider.brandColorHex).copy(alpha = 0.2f),
                                             border = BorderStroke(0.5.dp, Color(authUser.provider.brandColorHex)),
                                             modifier = Modifier
+                                                .minimumInteractiveComponentSize()
                                                 .clip(RoundedCornerShape(4.dp))
                                                 .clickable {
                                                     android.widget.Toast.makeText(
@@ -285,13 +296,16 @@ fun ProfileScreen(
                                                         android.widget.Toast.LENGTH_SHORT
                                                     ).show()
                                                 }
+                                                .semantics {
+                                                    contentDescription = "Role: ${resolvedRole.title}. Tap for role details."
+                                                }
                                         ) {
                                             Text(
                                                 text = resolvedRole.title,
-                                                fontSize = 9.sp,
+                                                fontSize = 10.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = MaterialTheme.colorScheme.onSurface,
-                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
                                             )
                                         }
                                     }
@@ -353,7 +367,7 @@ fun ProfileScreen(
                         }
                     } else {
                         Text(
-                            text = "Connect your Google account to attach your verified identity to exported inspection reports.",
+                            text = "Sign in with Google or your inspector work email to attach your verified identity to exported inspection reports. Nothing is saved on this device until you sign in.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -367,7 +381,7 @@ fun ProfileScreen(
                         ) {
                             Icon(Icons.Default.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Sign in with Google", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text("Sign In to Verify Identity", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                         }
                     }
                 }

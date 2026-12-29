@@ -12,8 +12,11 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,18 +66,27 @@ internal fun SettingsTeamSyncCard(
     onPackagePassphraseChange: (String) -> Unit,
     onImportPackage: () -> Unit,
     onShowEndpointDialog: () -> Unit,
-    onShowPaywall: () -> Unit
+    onShowPaywall: () -> Unit,
+    syncStatusKey: Int = 0,
+    onSyncStatusChanged: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
-    // SharedPreferences reads are resolved on IO instead of during composition.
-    val customRestEndpoint by produceState(initialValue = "", key1 = teamSyncEngine) {
+    // SharedPreferences reads are resolved on IO instead of during composition. Keyed on a
+    // caller-owned refresh counter so saved endpoint/token and completed syncs refresh here.
+    val customRestEndpoint by produceState(initialValue = "", key1 = teamSyncEngine, key2 = syncStatusKey) {
         value = withContext(Dispatchers.IO) { teamSyncEngine.getCustomRestEndpoint() }
     }
-    val lastSyncDate by produceState(initialValue = "Never", key1 = teamSyncEngine) {
+    val lastSyncDate by produceState(initialValue = "Never", key1 = teamSyncEngine, key2 = syncStatusKey) {
         value = withContext(Dispatchers.IO) { teamSyncEngine.getLastSyncDateFormatted() }
     }
+    val hasSyncToken by produceState(initialValue = false, key1 = teamSyncEngine, key2 = syncStatusKey) {
+        value = withContext(Dispatchers.IO) { teamSyncEngine.hasEnterpriseSyncToken() }
+    }
+    // Write-only draft: the stored token is never displayed, only whether one is stored.
+    var syncTokenInput by remember { mutableStateOf("") }
+    var isSavingSyncToken by remember { mutableStateOf(false) }
 
     // 5. Team Synchronization & Cloud Interop
     Card(
@@ -193,19 +205,159 @@ internal fun SettingsTeamSyncCard(
                     )
                 }
                 TextButton(onClick = {
-                    if (uiState.canShareBetweenAccounts) {
-                        onShowEndpointDialog()
-                    } else {
+                    if (!uiState.canShareBetweenAccounts) {
                         onShowPaywall()
+                    } else if (!uiState.userRole.canManageSettings) {
+                        Toast.makeText(
+                            context,
+                            "Permission Denied: Only Admins and Managers can edit the sync endpoint",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        onShowEndpointDialog()
                     }
                 }) {
                     Text(
-                        text = if (uiState.canShareBetweenAccounts) "Edit" else "Unlock",
+                        text = when {
+                            !uiState.canShareBetweenAccounts -> "Unlock"
+                            !uiState.userRole.canManageSettings -> "Restricted"
+                            else -> "Edit"
+                        },
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+            }
+
+            // Dedicated Enterprise REST sync token (write-only; stored encrypted on-device).
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(
+                    value = syncTokenInput,
+                    onValueChange = { syncTokenInput = it },
+                    label = { Text("Enterprise Sync Token (write-only)") },
+                    placeholder = {
+                        Text(if (hasSyncToken) "Token stored on this device — enter a new token to replace" else "Not set")
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    enabled = uiState.canShareBetweenAccounts && uiState.userRole.canManageSettings && !isSavingSyncToken
+                )
+                Text(
+                    text = if (hasSyncToken) {
+                        "A sync token is stored for Enterprise REST sync. The stored value is never shown."
+                    } else {
+                        "Used to authenticate Enterprise REST sync requests (sent as Bearer + HMAC signature)."
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            if (!uiState.canShareBetweenAccounts) {
+                                onShowPaywall()
+                                return@Button
+                            }
+                            if (!uiState.userRole.canManageSettings) {
+                                Toast.makeText(
+                                    context,
+                                    "Permission Denied: Only Admins and Managers can edit the sync token",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                return@Button
+                            }
+                            val token = syncTokenInput.trim()
+                            if (token.isEmpty()) {
+                                Toast.makeText(context, "Enter a sync token first", Toast.LENGTH_SHORT).show()
+                                return@Button
+                            }
+                            if (isSavingSyncToken) return@Button
+                            isSavingSyncToken = true
+                            coroutineScope.launch {
+                                var saved = false
+                                try {
+                                    withContext(Dispatchers.IO) { teamSyncEngine.setEnterpriseSyncToken(token) }
+                                    saved = true
+                                } catch (_: Exception) {
+                                    // Reported below; the previous token (if any) is unchanged.
+                                }
+                                isSavingSyncToken = false
+                                if (saved) {
+                                    syncTokenInput = ""
+                                    onSyncStatusChanged()
+                                    Toast.makeText(context, "Enterprise sync token saved", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "Could not save the sync token", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        },
+                        enabled = !isSavingSyncToken,
+                        modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            text = if (isSavingSyncToken) "Saving..." else "Save Token",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (hasSyncToken) {
+                        OutlinedButton(
+                            onClick = {
+                                if (!uiState.userRole.canManageSettings) {
+                                    Toast.makeText(
+                                        context,
+                                        "Permission Denied: Only Admins and Managers can edit the sync token",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    return@OutlinedButton
+                                }
+                                if (isSavingSyncToken) return@OutlinedButton
+                                isSavingSyncToken = true
+                                coroutineScope.launch {
+                                    var cleared = false
+                                    try {
+                                        withContext(Dispatchers.IO) { teamSyncEngine.setEnterpriseSyncToken(null) }
+                                        cleared = true
+                                    } catch (_: Exception) {
+                                        // Reported below.
+                                    }
+                                    isSavingSyncToken = false
+                                    if (cleared) {
+                                        onSyncStatusChanged()
+                                        Toast.makeText(context, "Enterprise sync token removed", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        Toast.makeText(context, "Could not remove the sync token", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            enabled = !isSavingSyncToken,
+                            modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = StatusDeficient),
+                            border = BorderStroke(1.dp, StatusDeficient.copy(alpha = 0.5f))
+                        ) {
+                            Text(
+                                text = "Remove Token",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
             }
 
@@ -306,6 +458,7 @@ internal fun SettingsTeamSyncCard(
                             coroutineScope.launch {
                                 val res = teamSyncEngine.backupToCloudDriveFolder(cloudDriveUriInput)
                                 onIsBackingUpDriveChange(false)
+                                onSyncStatusChanged()
                                 res.onSuccess { msg ->
                                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                 }.onFailure { err ->
@@ -565,6 +718,7 @@ internal fun SettingsTeamSyncCard(
                     }
                     coroutineScope.launch {
                         val result = teamSyncEngine.exportEncryptedTeamPackage(packagePassphrase.ifBlank { null })
+                        onSyncStatusChanged()
                         result.onSuccess { file ->
                             Toast.makeText(context, "Encrypted team package exported: ${file.name}", Toast.LENGTH_LONG).show()
                         }.onFailure { err ->

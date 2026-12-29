@@ -36,6 +36,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.safetylog.app.SafetyLogApp
+import com.safetylog.app.data.AccountDataManager
 import com.safetylog.app.data.auth.CompanyOAuthConfig
 import com.safetylog.app.data.auth.CompanyOAuthProvider
 import com.safetylog.app.data.auth.PaymentStatus
@@ -64,16 +66,23 @@ fun SettingsScreen(
     teamSyncEngine: TeamSyncEngine,
     secureStorage: SecureTokenStorage,
     onNavigateToAuth: () -> Unit,
-    onNavigateBack: () -> Unit
+    onNavigateBack: () -> Unit,
+    accountDataManager: AccountDataManager? = null
 ) {
     val uiState by dashboardViewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scrollState = rememberScrollState()
     val coroutineScope = rememberCoroutineScope()
+    val resolvedAccountDataManager = remember(accountDataManager, context) {
+        accountDataManager ?: (context.applicationContext as? SafetyLogApp)?.accountDataManager
+    }
 
     var showPaywall by remember { mutableStateOf(false) }
     var showCancelConfirmDialog by remember { mutableStateOf(false) }
     var showEndpointDialog by remember { mutableStateOf(false) }
+    // Bumped after endpoint/token saves and sync/export/backup actions so the team-sync
+    // card's produceState-backed status (endpoint, last sync, stored token) refreshes.
+    var syncStatusRefresh by remember { mutableIntStateOf(0) }
     // These originate from SharedPreferences / on-disk crash logs. Load them off the
     // composition thread so Keystore/prefs I/O never stalls a frame.
     var customEndpointInput by remember { mutableStateOf("") }
@@ -595,7 +604,9 @@ fun SettingsScreen(
                 onPackagePassphraseChange = { packagePassphrase = it },
                 onImportPackage = { importPackageLauncher.launch("*/*") },
                 onShowEndpointDialog = { showEndpointDialog = true },
-                onShowPaywall = { showPaywall = true }
+                onShowPaywall = { showPaywall = true },
+                syncStatusKey = syncStatusRefresh,
+                onSyncStatusChanged = { syncStatusRefresh++ }
             )
 
             // 6. Crash Log Vault & Local Diagnostics
@@ -613,6 +624,14 @@ fun SettingsScreen(
                 dashboardViewModel = dashboardViewModel,
                 onShowPaywall = { showPaywall = true },
                 onShowCancelConfirmDialog = { showCancelConfirmDialog = true }
+            )
+
+            // 7B. Account & Data (local clear / server account deletion)
+            SettingsAccountDataCard(
+                accountDataManager = resolvedAccountDataManager,
+                isSignedIn = uiState.authUser != null,
+                onClearedLocalData = { onNavigateBack() },
+                onAccountDeleted = { onNavigateBack() }
             )
 
             // 8. Standards & Build Information
@@ -704,7 +723,8 @@ fun SettingsScreen(
         editMemberError = editMemberError,
         onEditMemberErrorChange = { editMemberError = it },
         memberToRemove = memberToRemove,
-        onDismissMemberToRemove = { memberToRemove = null }
+        onDismissMemberToRemove = { memberToRemove = null },
+        onSyncStatusChanged = { syncStatusRefresh++ }
     )
 
     if (showPrivacyPolicyDialog) {

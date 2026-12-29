@@ -103,32 +103,44 @@ fun PrivacyPolicyDialog(
                 ) {
                     PrivacySectionCard(
                         icon = Icons.Default.Storage,
-                        title = "1. Local-First Architecture",
-                        description = "All inspection checklists, asset tag registries, digital inspector signatures, and defect histories are saved directly into your device's local Room database. No inspection records are transmitted to remote servers without your explicit action."
-                    )
-
-                    PrivacySectionCard(
-                        icon = Icons.Default.Alarm,
-                        title = "2. Notifications, Photos & Compliance Alarms",
-                        description = "Notification and Exact Alarm permissions are used strictly to alert you when periodic safety inspections (NFPA 10 30-day, NFPA 25 quarterly, OSHA 1910.151) are due. Photos are attached through the system file picker and stay on this device; the app does not request camera permission. The app never sends marketing or promotional push notifications."
+                        title = "1. Local-First Storage",
+                        description = "Inspection logs, equipment registries, technician signatures, defect photos and audit histories are stored in the app's private storage (Room database and app-private files). They are not separately encrypted by the app — rely on your device's storage encryption and lock screen. Inspection data leaves the device only when you sign in to the account service, verify a purchase, or configure optional backups."
                     )
 
                     PrivacySectionCard(
                         icon = Icons.Default.Key,
-                        title = "3. Android Keystore Encryption",
-                        description = "Session tokens, cryptographic hashes, and diagnostics are encrypted using AES-256-GCM keys held in the Android Keystore. On devices with a hardware keystore (TEE or StrongBox) the keys stay in hardware; on devices without one, including many emulators, the Android Keystore software implementation protects them."
+                        title = "2. Android Keystore Encryption",
+                        description = "Only secrets are encrypted with Android Keystore-backed AES-256-GCM: session/authorization tokens and cached signed snapshots, the team roster and webhook/enterprise sync secrets, and crash-vault entries. On devices with a hardware keystore (TEE or StrongBox) keys stay in hardware; otherwise the Android Keystore software implementation protects them."
+                    )
+
+                    PrivacySectionCard(
+                        icon = Icons.Default.Cloud,
+                        title = "3. Account Service (Cloudflare Worker)",
+                        description = "Signing in, verifying purchases or managing a team sends data over HTTPS to our account service, a Cloudflare Worker (Cloudflare Workers + KV) at safetylog-auth.safetylog-auth.workers.dev. It stores your account email, password hash (never plaintext), role, subscription/entitlement state, purchase-token bindings, team roster entries and short-lived rate-limit counters, and issues short-lived signed authorization snapshots. Records are kept until you delete your account; deletion leaves a 90-day marker. See Cloudflare's Privacy Policy at cloudflare.com/privacypolicy."
+                    )
+
+                    PrivacySectionCard(
+                        icon = Icons.Default.Alarm,
+                        title = "4. App Permissions",
+                        description = "Internet and network state: HTTPS account/billing/AdMob requests and offline detection. Notifications and Exact Alarms: scheduled NFPA/OSHA inspection reminders only (no marketing pushes). Reboot: restores your scheduled alarms after restart. Vibrate: haptic feedback. Photos are attached via the system file picker — the app does not request camera permission. \"Add to Device Calendar\" uses a zero-permission calendar insert intent."
                     )
 
                     PrivacySectionCard(
                         icon = Icons.Default.AdUnits,
-                        title = "4. Advertising (AdMob on Free Tier Only)",
-                        description = "The free tier displays standard banner ads served by Google AdMob, which may collect standard device identifiers. On paid tiers (Ad-Free, Individual Pro, Enterprise) the app does not show banner ads, does not initialize the Google Mobile Ads SDK and does not request ad placements. Third-party ad mediation adapter libraries are packaged in the app but are not used to request ads on paid tiers."
+                        title = "5. Advertising (AdMob on Free Tier Only)",
+                        description = "The free tier shows banner ads via Google AdMob, which may collect device identifiers such as the advertising ID. On paid tiers (Ad-Free, Individual Pro, Enterprise) the app requests and displays no ads and requests no ad placements; the Google Mobile Ads SDK may still perform initialization/background optimization. Third-party mediation adapters are packaged but never used to request ads."
+                    )
+
+                    PrivacySectionCard(
+                        icon = Icons.Default.DeleteForever,
+                        title = "6. Account & Data Deletion",
+                        description = "In Settings → \"Account & Data\": \"Clear Local Data\" erases local equipment, inspections, signatures/photos, profile and cached credentials/team data on this device only (server account data is kept). \"Delete Account & Data\" deletes your server account (credential, role, entitlements, roster membership, purchase-token bindings) and wipes the local data. Sign Out clears cached session credentials without deleting data. You can also email hexenginelabs@gmail.com with the subject \"InspectField Account Deletion Request\"."
                     )
 
                     PrivacySectionCard(
                         icon = Icons.Default.PictureAsPdf,
-                        title = "5. Data Portability & Rights",
-                        description = "You can export your records into standard US Letter PDF format anytime. Decommissioning an asset permanently deletes that asset and all of its inspection records and signatures from your local storage."
+                        title = "7. Data Portability & Rights",
+                        description = "You can export your records into standard US Letter PDF format anytime. Decommissioning an asset permanently deletes that asset and all of its inspection records and signatures from your local storage. Crash logs stay in a private local vault (no crash-reporting SDK); the cloud-telemetry toggle is off by default and only records your preference on-device."
                     )
                 }
 

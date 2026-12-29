@@ -304,6 +304,10 @@ internal fun SignInHeroCard(
                             label = { Text("Full Name") },
                             placeholder = { Text("e.g. John Desrosiers") },
                             singleLine = true,
+                            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                                capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.Words,
+                                imeAction = androidx.compose.ui.text.input.ImeAction.Next
+                            ),
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp)
                         )
@@ -313,16 +317,37 @@ internal fun SignInHeroCard(
                             label = { Text("Work Email Address") },
                             placeholder = { Text("e.g. inspector@company.com") },
                             singleLine = true,
+                            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                                keyboardType = androidx.compose.ui.text.input.KeyboardType.Email,
+                                imeAction = androidx.compose.ui.text.input.ImeAction.Next
+                            ),
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp)
                         )
+                        var showPassword by remember { mutableStateOf(false) }
                         OutlinedTextField(
                             value = emailInputPassword,
                             onValueChange = onEmailPasswordChange,
                             label = { Text("Inspector Password") },
                             placeholder = { Text("Required with server authorization") },
                             singleLine = true,
-                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                            visualTransformation = if (showPassword) {
+                                androidx.compose.ui.text.input.VisualTransformation.None
+                            } else {
+                                androidx.compose.ui.text.input.PasswordVisualTransformation()
+                            },
+                            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                                keyboardType = androidx.compose.ui.text.input.KeyboardType.Password,
+                                imeAction = androidx.compose.ui.text.input.ImeAction.Done
+                            ),
+                            trailingIcon = {
+                                IconButton(onClick = { showPassword = !showPassword }) {
+                                    Icon(
+                                        imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                        contentDescription = if (showPassword) "Hide password" else "Show password"
+                                    )
+                                }
+                            },
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp)
                         )

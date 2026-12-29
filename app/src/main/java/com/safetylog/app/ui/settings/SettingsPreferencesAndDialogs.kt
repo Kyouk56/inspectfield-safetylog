@@ -453,10 +453,14 @@ internal fun SettingsActionDialogs(
     editMemberError: String?,
     onEditMemberErrorChange: (String?) -> Unit,
     memberToRemove: TeamMember?,
-    onDismissMemberToRemove: () -> Unit
+    onDismissMemberToRemove: () -> Unit,
+    onSyncStatusChanged: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
+    // Per-dialog in-flight flags so a double-tap cannot fire concurrent roster writes.
+    var addMemberSubmitting by remember(showAddMemberDialog) { mutableStateOf(false) }
+    var editMemberSubmitting by remember(editingMember?.id) { mutableStateOf(false) }
 
     // Cancel Subscription Confirmation Dialog
     if (showCancelConfirmDialog) {
@@ -501,6 +505,7 @@ internal fun SettingsActionDialogs(
     }
 
     // Custom Sync Endpoint Dialog
+    val canEditSyncSettings = uiState.userRole.canManageSettings
     if (showEndpointDialog) {
         AlertDialog(
             onDismissRequest = onDismissEndpointDialog,
@@ -516,16 +521,36 @@ internal fun SettingsActionDialogs(
                         value = customEndpointInput,
                         onValueChange = onCustomEndpointChange,
                         modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
+                        singleLine = true,
+                        enabled = canEditSyncSettings
                     )
+                    if (!canEditSyncSettings) {
+                        Text(
+                            text = "Only Admins and Managers can edit the sync endpoint.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StatusDeficient
+                        )
+                    }
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    teamSyncEngine.setCustomRestEndpoint(customEndpointInput)
-                    onDismissEndpointDialog()
-                    Toast.makeText(context, "Sync endpoint updated", Toast.LENGTH_SHORT).show()
-                }) {
+                Button(
+                    onClick = {
+                        if (!uiState.userRole.canManageSettings) {
+                            Toast.makeText(
+                                context,
+                                "Permission Denied: Only Admins and Managers can edit the sync endpoint",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            return@Button
+                        }
+                        teamSyncEngine.setCustomRestEndpoint(customEndpointInput)
+                        onSyncStatusChanged()
+                        onDismissEndpointDialog()
+                        Toast.makeText(context, "Sync endpoint updated", Toast.LENGTH_SHORT).show()
+                    },
+                    enabled = canEditSyncSettings
+                ) {
                     Text("Save")
                 }
             },
@@ -540,7 +565,7 @@ internal fun SettingsActionDialogs(
     // Add Team Member Dialog
     if (showAddMemberDialog) {
         AlertDialog(
-            onDismissRequest = onDismissAddMemberDialog,
+            onDismissRequest = { if (!addMemberSubmitting) onDismissAddMemberDialog() },
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.PersonAdd, contentDescription = null, tint = TechBlue, modifier = Modifier.size(22.dp))
@@ -626,24 +651,44 @@ internal fun SettingsActionDialogs(
             confirmButton = {
                 Button(
                     onClick = {
+                        if (addMemberSubmitting) return@Button
+                        addMemberSubmitting = true
                         coroutineScope.launch {
-                            val res = dashboardViewModel.addTeamMember(newMemberEmail, newMemberName, newMemberRole)
-                            res.onSuccess { member ->
-                                onDismissAddMemberDialog()
-                                Toast.makeText(context, "Added ${member.displayTitle} to team roster", Toast.LENGTH_SHORT).show()
-                            }.onFailure { err ->
-                                onAddMemberErrorChange(err.message ?: "Failed to add member")
+                            try {
+                                val res = dashboardViewModel.addTeamMember(newMemberEmail, newMemberName, newMemberRole)
+                                res.onSuccess { member ->
+                                    addMemberSubmitting = false
+                                    onDismissAddMemberDialog()
+                                    Toast.makeText(context, "Added ${member.displayTitle} to team roster", Toast.LENGTH_SHORT).show()
+                                }.onFailure { err ->
+                                    addMemberSubmitting = false
+                                    onAddMemberErrorChange(err.message ?: "Failed to add member")
+                                }
+                            } catch (e: Exception) {
+                                addMemberSubmitting = false
+                                onAddMemberErrorChange(e.message ?: "Failed to add member")
                             }
                         }
                     },
+                    enabled = !addMemberSubmitting,
                     colors = ButtonDefaults.buttonColors(containerColor = TechBlue),
                     shape = RoundedCornerShape(8.dp)
                 ) {
-                    Text("Add Member", fontWeight = FontWeight.Bold)
+                    if (addMemberSubmitting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Adding…", fontWeight = FontWeight.Bold)
+                    } else {
+                        Text("Add Member", fontWeight = FontWeight.Bold)
+                    }
                 }
             },
             dismissButton = {
-                TextButton(onClick = onDismissAddMemberDialog) {
+                TextButton(onClick = onDismissAddMemberDialog, enabled = !addMemberSubmitting) {
                     Text("Cancel")
                 }
             }
@@ -653,7 +698,7 @@ internal fun SettingsActionDialogs(
     // Edit Team Member Dialog
     editingMember?.let { member ->
         AlertDialog(
-            onDismissRequest = onDismissEditingMember,
+            onDismissRequest = { if (!editMemberSubmitting) onDismissEditingMember() },
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Edit, contentDescription = null, tint = TechBlue, modifier = Modifier.size(22.dp))
@@ -759,30 +804,50 @@ internal fun SettingsActionDialogs(
             confirmButton = {
                 Button(
                     onClick = {
+                        if (editMemberSubmitting) return@Button
+                        editMemberSubmitting = true
                         coroutineScope.launch {
-                            val res = dashboardViewModel.updateTeamMember(
-                                member.id,
-                                editEmailInput,
-                                editNameInput,
-                                editRoleInput,
-                                editIsActiveInput
-                            )
-                            res.onSuccess {
-                                onDismissEditingMember()
-                                Toast.makeText(context, "Updated team member details", Toast.LENGTH_SHORT).show()
-                            }.onFailure { err ->
-                                onEditMemberErrorChange(err.message ?: "Failed to update member")
+                            try {
+                                val res = dashboardViewModel.updateTeamMember(
+                                    member.id,
+                                    editEmailInput,
+                                    editNameInput,
+                                    editRoleInput,
+                                    editIsActiveInput
+                                )
+                                res.onSuccess {
+                                    editMemberSubmitting = false
+                                    onDismissEditingMember()
+                                    Toast.makeText(context, "Updated team member details", Toast.LENGTH_SHORT).show()
+                                }.onFailure { err ->
+                                    editMemberSubmitting = false
+                                    onEditMemberErrorChange(err.message ?: "Failed to update member")
+                                }
+                            } catch (e: Exception) {
+                                editMemberSubmitting = false
+                                onEditMemberErrorChange(e.message ?: "Failed to update member")
                             }
                         }
                     },
+                    enabled = !editMemberSubmitting,
                     colors = ButtonDefaults.buttonColors(containerColor = TechBlue),
                     shape = RoundedCornerShape(8.dp)
                 ) {
-                    Text("Save Changes", fontWeight = FontWeight.Bold)
+                    if (editMemberSubmitting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Saving…", fontWeight = FontWeight.Bold)
+                    } else {
+                        Text("Save Changes", fontWeight = FontWeight.Bold)
+                    }
                 }
             },
             dismissButton = {
-                TextButton(onClick = onDismissEditingMember) {
+                TextButton(onClick = onDismissEditingMember, enabled = !editMemberSubmitting) {
                     Text("Cancel")
                 }
             }

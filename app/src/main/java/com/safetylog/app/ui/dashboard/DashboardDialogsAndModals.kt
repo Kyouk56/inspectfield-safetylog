@@ -168,45 +168,24 @@ internal fun AssetActionBottomSheet(
                 letterSpacing = 1.sp
             )
 
-            // Primary Option: Log New Inspection (Gated to roles that can conduct inspections)
-            if (userRole.canConductInspections) {
-                Button(
-                    onClick = onInspect,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 54.dp)
-                        .shadow(4.dp, RoundedCornerShape(14.dp)),
-                    colors = ButtonDefaults.buttonColors(containerColor = SafetyOrange),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Icon(Icons.Default.Checklist, contentDescription = null, modifier = Modifier.size(20.dp))
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = "Log New Inspection Checklist",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            } else {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Default.Lock, contentDescription = null, tint = Slate400, modifier = Modifier.size(20.dp))
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = "Audits restricted to Field Inspector or Manager role.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
+            // Primary Option: Log New Inspection. Every role can conduct inspections
+            // (UserRole.canConductInspections is true for all roles), so this is always shown.
+            Button(
+                onClick = onInspect,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 54.dp)
+                    .shadow(4.dp, RoundedCornerShape(14.dp)),
+                colors = ButtonDefaults.buttonColors(containerColor = SafetyOrange),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(Icons.Default.Checklist, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = "Log New Inspection Checklist",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
             }
 
             // Option: View Inspection Logs (Available to all roles including Viewer)

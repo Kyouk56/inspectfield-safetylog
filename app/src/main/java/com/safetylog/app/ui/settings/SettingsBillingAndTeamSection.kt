@@ -508,7 +508,7 @@ internal fun SettingsTeamRosterCard(
                                     text = if (TestControls.isEnabled) {
                                         "All seats allocated. Expand seats to add more."
                                     } else {
-                                        "All seats allocated. Seat quantity is managed in Google Play."
+                                        "All seats allocated. Seats are provisioned by your organization administrator."
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color(0xFFB45309),
@@ -537,7 +537,7 @@ internal fun SettingsTeamRosterCard(
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                             ) {
                                 Text(
-                                    text = if (TestControls.isEnabled) "+ Add Seats" else "Manage in Play",
+                                    text = if (TestControls.isEnabled) "+ Add Seats" else "Manage Plan in Play",
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 11.sp,
                                     color = TechBlue,

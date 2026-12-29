@@ -64,10 +64,18 @@ fun InspectionFormScreen(
     val haptic = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
 
+    val latestState by rememberUpdatedState(uiState)
     LaunchedEffect(uiState.isSavedSuccess) {
-        if (uiState.isSavedSuccess) {
-            onNavigateBack()
+        if (!uiState.isSavedSuccess) return@LaunchedEffect
+        // Keep the saved banner visible briefly so the post-save webhook/backup status can
+        // be seen (bounded wait; navigation is never blocked on network I/O).
+        delay(700)
+        var waited = 0L
+        while (waited < 2_300L && (latestState.syncDispatchPending || latestState.backupPending)) {
+            delay(100)
+            waited += 100
         }
+        onNavigateBack()
     }
 
     LaunchedEffect(uiState.errorMessage) {
@@ -179,6 +187,18 @@ fun InspectionFormScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             val isPassed = uiState.isAllChecksPassed
+
+            // Post-save confirmation + unobtrusive webhook/backup status (never a blocking dialog)
+            InspectionSyncStatusPolicy.banner(
+                saved = uiState.isSavedSuccess,
+                syncDispatchPending = uiState.syncDispatchPending,
+                syncDispatchError = uiState.syncDispatchError,
+                pendingWebhookDispatches = uiState.pendingWebhookDispatches,
+                backupPending = uiState.backupPending,
+                backupError = uiState.backupError
+            )?.let { banner ->
+                InspectionSavedSyncBanner(banner)
+            }
 
             // Equipment Asset Details, Audit Timestamp, and Live Compliance Status Banner
             InspectionAssetHeaderSection(
@@ -478,5 +498,56 @@ fun InspectionFormScreen(
                 viewModel.launchBillingFlow(act, tier, seats)
             }
         )
+    }
+}
+
+@Composable
+private fun InspectionSavedSyncBanner(banner: InspectionSyncBanner) {
+    val accent = when {
+        banner.isError -> StatusDeficient
+        banner.isPending -> SafetyAmber
+        else -> StatusPassed
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = accent.copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, accent),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (banner.isPending) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = accent
+                )
+            } else {
+                Icon(
+                    imageVector = if (banner.isError) Icons.Default.Warning else Icons.Default.CheckCircle,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Column {
+                Text(
+                    text = banner.title,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = banner.detail,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }

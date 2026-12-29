@@ -292,12 +292,12 @@ internal fun CompliancePrivacyBanner(
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Zero-Cloud Token Transmission",
+                    text = "Encrypted Token Storage & Server-Verified Sessions",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "OAuth bearer keys are encrypted using Android Keystore-backed keys. Tokens are never exposed in logs, crash dumps, or unencrypted backups.",
+                    text = "Sign-in tokens are exchanged over HTTPS with the account service and stored encrypted with Android Keystore-backed AES-256-GCM on this device. Tokens are never exposed in logs, crash dumps, or unencrypted backups.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 11.sp

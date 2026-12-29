@@ -82,22 +82,29 @@ internal fun KeystoreDiagnosticsCard(
                     }
                 }
 
+                val diag = uiState.keystoreDiagnostics
+                val selfTestFailed = diag != null && !diag.isFunctional
+                val chipColor = if (selfTestFailed) StatusDeficient else StatusPassed
                 Surface(
-                    color = StatusPassed.copy(alpha = 0.15f),
+                    color = chipColor.copy(alpha = 0.15f),
                     shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, StatusPassed.copy(alpha = 0.3f))
+                    border = BorderStroke(1.dp, chipColor.copy(alpha = 0.3f))
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(StatusPassed))
+                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(chipColor))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (uiState.keystoreDiagnostics?.isFunctional == true) "AES-256 ACTIVE" else "INITIALIZING",
+                            text = when {
+                                selfTestFailed -> "SELF-TEST FAILED"
+                                diag?.isFunctional == true -> "AES-256 ACTIVE"
+                                else -> "INITIALIZING"
+                            },
                             fontSize = 10.sp,
                             fontWeight = FontWeight.ExtraBold,
-                            color = StatusPassed
+                            color = chipColor
                         )
                     }
                 }

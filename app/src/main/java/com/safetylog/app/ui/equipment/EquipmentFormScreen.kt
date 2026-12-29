@@ -114,7 +114,9 @@ fun EquipmentFormScreen(
         onReviewDateSelected = viewModel::onAssignedReviewDateChanged,
         showInstallDatePicker = showInstallDatePicker,
         onDismissInstallDatePicker = { showInstallDatePicker = false },
-        onInstallDateSelected = viewModel::onInstallDateChanged
+        onInstallDateSelected = viewModel::onInstallDateChanged,
+        reviewDateInput = uiState.assignedReviewDate,
+        installDateInput = uiState.installDate
     )
 
     val selectedProtocol = remember(uiState.assignedChecklist) {
@@ -410,26 +412,44 @@ fun EquipmentFormScreen(
             Spacer(modifier = Modifier.height(10.dp))
 
             // Action Buttons
+            val saveBlocked = uiState.isSaving || uiState.isSavedSuccess
             Button(
                 onClick = {
+                    // Double-tap / post-success guard: ignore taps while a save is in flight.
+                    if (uiState.isSaving || uiState.isSavedSuccess) return@Button
                     attemptedSave = true
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     viewModel.saveEquipment()
                 },
+                enabled = !saveBlocked,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 54.dp)
-                    .shadow(4.dp, RoundedCornerShape(14.dp)),
+                    .shadow(if (saveBlocked) 0.dp else 4.dp, RoundedCornerShape(14.dp)),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = SafetyOrange)
             ) {
-                Icon(Icons.Default.CheckCircle, contentDescription = null)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = if (uiState.isEditing) "Save Asset Specifications & Schedule" else "Register Safety Asset",
-                    fontWeight = FontWeight.Bold,
-                    style = MaterialTheme.typography.titleMedium
-                )
+                if (uiState.isSaving) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.dp
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Saving Asset…",
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                } else {
+                    Icon(Icons.Default.CheckCircle, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (uiState.isEditing) "Save Asset Specifications & Schedule" else "Register Safety Asset",
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                }
             }
 
             OutlinedButton(

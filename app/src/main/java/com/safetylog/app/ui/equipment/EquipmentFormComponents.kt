@@ -68,6 +68,28 @@ internal val TIME_PRESETS = listOf(
     "05:00 PM"
 )
 
+/**
+ * Material DatePicker works in UTC midnight millis, so a stored "MMM dd, yyyy" value is parsed
+ * in UTC. Unparseable/blank values fall back to [fallbackMillis] (never crash the picker).
+ */
+internal fun storedDateToUtcMillis(
+    value: String,
+    pattern: String,
+    fallbackMillis: Long
+): Long {
+    val text = value.trim()
+    if (text.isEmpty()) return fallbackMillis
+    return try {
+        val format = SimpleDateFormat(pattern, Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+            isLenient = false
+        }
+        format.parse(text)?.time ?: fallbackMillis
+    } catch (_: Exception) {
+        fallbackMillis
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun EquipmentDatePickerDialogs(
@@ -76,13 +98,20 @@ internal fun EquipmentDatePickerDialogs(
     onReviewDateSelected: (String) -> Unit,
     showInstallDatePicker: Boolean,
     onDismissInstallDatePicker: () -> Unit,
-    onInstallDateSelected: (String) -> Unit
+    onInstallDateSelected: (String) -> Unit,
+    reviewDateInput: String = "",
+    installDateInput: String = ""
 ) {
     val haptic = LocalHapticFeedback.current
 
     if (showReviewDatePicker) {
+        // Open on the asset's current saved review date instead of always today.
         val datePickerState = rememberDatePickerState(
-            initialSelectedDateMillis = System.currentTimeMillis()
+            initialSelectedDateMillis = storedDateToUtcMillis(
+                value = reviewDateInput,
+                pattern = "MMM dd, yyyy",
+                fallbackMillis = System.currentTimeMillis()
+            )
         )
         DatePickerDialog(
             onDismissRequest = onDismissReviewDatePicker,
@@ -118,7 +147,11 @@ internal fun EquipmentDatePickerDialogs(
 
     if (showInstallDatePicker) {
         val datePickerState = rememberDatePickerState(
-            initialSelectedDateMillis = System.currentTimeMillis()
+            initialSelectedDateMillis = storedDateToUtcMillis(
+                value = installDateInput,
+                pattern = "yyyy-MM-dd",
+                fallbackMillis = System.currentTimeMillis()
+            )
         )
         DatePickerDialog(
             onDismissRequest = onDismissInstallDatePicker,
@@ -398,6 +431,10 @@ internal fun AssignedReviewScheduleCard(
                 placeholder = { Text("e.g. Nov 19, 2026") },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
+                isError = uiState.reviewScheduleInvalid,
+                supportingText = if (uiState.reviewScheduleInvalid) {
+                    { Text("Enter a valid date such as Jan 26, 2027.", color = StatusDeficient) }
+                } else null,
                 shape = RoundedCornerShape(12.dp),
                 leadingIcon = {
                     Icon(Icons.Default.CalendarMonth, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -521,6 +558,10 @@ internal fun AssignedReviewScheduleCard(
                 placeholder = { Text("e.g. 09:00 AM") },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
+                isError = uiState.reviewScheduleInvalid,
+                supportingText = if (uiState.reviewScheduleInvalid) {
+                    { Text("Enter a valid time such as 09:00 AM.", color = StatusDeficient) }
+                } else null,
                 shape = RoundedCornerShape(12.dp),
                 leadingIcon = {
                     Icon(Icons.Default.Schedule, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)

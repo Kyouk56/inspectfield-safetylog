@@ -114,7 +114,7 @@ class PaywallPolicyTest {
 
         assertEquals("Total: 5 users × $0.50 = \$2.50/month", PaywallPolicy.enterpriseSeatTotalLabel(5, testControlsEnabled = true))
         assertNull("release must not present a computed charge", PaywallPolicy.enterpriseSeatTotalLabel(5, testControlsEnabled = false))
-        assertTrue(PaywallPolicy.enterpriseSeatNote(false).contains("Google Play"))
+        assertTrue(PaywallPolicy.enterpriseSeatNote(false).contains("provisioned by your organization administrator"))
         assertEquals("", PaywallPolicy.enterpriseSeatNote(true))
     }
 

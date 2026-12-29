@@ -53,13 +53,18 @@ fun SignaturePad(
     // otherwise show "Signature Captured" while the ViewModel's signaturePath is null; the
     // ViewModel path is the single source of truth for a captured signature.
     var isConfirmed by remember { mutableStateOf(false) }
+    var currentSignaturePath by remember { mutableStateOf(existingSignaturePath?.takeIf { it.isNotBlank() }) }
     val hasExistingSignature = !existingSignaturePath.isNullOrBlank()
     LaunchedEffect(existingSignaturePath) {
         if (existingSignaturePath.isNullOrBlank()) isConfirmed = false
+        currentSignaturePath = existingSignaturePath?.takeIf { it.isNotBlank() }
     }
     val isCaptured = isConfirmed || hasExistingSignature
     var drawTrigger by remember { mutableLongStateOf(0L) }
     var canvasSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+    // Bumped on every new stroke / Clear so an in-flight IO save that finishes after the
+    // pad was cleared or redrawn is discarded instead of resurrecting a stale signature.
+    var captureGeneration by remember { mutableIntStateOf(0) }
 
     val isDark = LocalIsDarkTheme.current
     val padBg = if (isDark) DarkSurfaceCard else Color(0xFFF8FAFC)
@@ -73,6 +78,8 @@ fun SignaturePad(
         val pathSnapshot = paths.map { android.graphics.Path(it.asAndroidPath()) }
         val capturedWidth = canvasSize.width
         val capturedHeight = canvasSize.height
+        val generation = captureGeneration
+        val previousPath = currentSignaturePath
         coroutineScope.launch {
             val signatureFile = withContext(Dispatchers.IO) {
                 val bitmap = Bitmap.createBitmap(800, 300, Bitmap.Config.ARGB_8888)
@@ -113,11 +120,18 @@ fun SignaturePad(
                     bitmap.recycle()
                 }
             }
-            if (signatureFile != null) {
-                isConfirmed = true
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onSignatureCaptured(signatureFile.absolutePath)
+            if (signatureFile == null) return@launch
+            if (generation != captureGeneration) {
+                // Cleared or redrawn while the IO save was running: this file is stale.
+                withContext(Dispatchers.IO) { deleteOwnedSignatureFiles(context, listOf(signatureFile.absolutePath)) }
+                return@launch
             }
+            isConfirmed = true
+            currentSignaturePath = signatureFile.absolutePath
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            onSignatureCaptured(signatureFile.absolutePath)
+            // The replaced signature file is now superseded; only one sig_*.png is kept.
+            withContext(Dispatchers.IO) { deleteOwnedSignatureFiles(context, listOf(previousPath)) }
         }
     }
 
@@ -131,7 +145,7 @@ fun SignaturePad(
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(
-                modifier = Modifier.fillMaxWidth().weight(1f),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -191,6 +205,7 @@ fun SignaturePad(
                             detectDragGestures(
                                 onDragStart = { offset ->
                                     isConfirmed = false
+                                    captureGeneration++
                                     val path = Path().apply { moveTo(offset.x, offset.y) }
                                     currentPath = path
                                     paths.add(path)
@@ -248,10 +263,16 @@ fun SignaturePad(
                 OutlinedButton(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        captureGeneration++
+                        val clearedPath = currentSignaturePath
+                        currentSignaturePath = null
                         paths.clear()
                         drawTrigger++
                         isConfirmed = false
                         onSignatureCaptured("")
+                        coroutineScope.launch {
+                            withContext(Dispatchers.IO) { deleteOwnedSignatureFiles(context, listOf(clearedPath)) }
+                        }
                     },
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     enabled = paths.isNotEmpty() || isCaptured,
@@ -277,6 +298,29 @@ fun SignaturePad(
                     Text("Save Signature", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
+        }
+    }
+}
+
+/**
+ * Deletes superseded signature files, but only files that actually live in this app's
+ * private `files/signatures` directory (sig_*.png) so an arbitrary path is never removed.
+ */
+internal fun deleteOwnedSignatureFiles(context: android.content.Context, paths: List<String?>) {
+    val signaturesDir = try {
+        File(context.filesDir, "signatures").canonicalFile
+    } catch (_: Exception) {
+        return
+    }
+    paths.forEach { path ->
+        if (path.isNullOrBlank()) return@forEach
+        try {
+            val file = File(path).canonicalFile
+            if (file.parentFile == signaturesDir && file.name.startsWith("sig_") && file.name.endsWith(".png")) {
+                file.delete()
+            }
+        } catch (_: Exception) {
+            // Best-effort cleanup; a failed delete leaves a harmless orphan file.
         }
     }
 }

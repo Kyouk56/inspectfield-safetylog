@@ -24,6 +24,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -122,6 +124,9 @@ fun DashboardScreen(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false)
                                 )
+                                // Status chip is a non-interactive label (the app bar is too
+                                // short for a 48dp target); its details are in the account
+                                // menu as a full-size "Network Status" item.
                                 Surface(
                                     shape = RoundedCornerShape(4.dp),
                                     color = if (uiState.isOnline) {
@@ -132,21 +137,20 @@ fun DashboardScreen(
                                     border = BorderStroke(0.5.dp, if (uiState.isOnline) StatusPassed else SafetyOrange),
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(4.dp))
-                                        .clickable {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            showNetworkInfoDialog = true
+                                        .semantics {
+                                            contentDescription = if (uiState.isOnline) "Network status: Online" else "Network status: Offline"
                                         }
                                 ) {
                                     Text(
                                         text = if (uiState.isOnline) "ONLINE" else "OFFLINE",
-                                        fontSize = 8.sp,
+                                        fontSize = 10.sp,
                                         fontWeight = FontWeight.ExtraBold,
                                         color = if (uiState.isOnline) {
                                             if (isDarkTheme) Color(0xFF34D399) else Color(0xFF047857)
                                         } else {
                                             SafetyOrange
                                         },
-                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
                                         letterSpacing = 0.5.sp,
                                         maxLines = 1,
                                         softWrap = false
@@ -157,24 +161,20 @@ fun DashboardScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                val canOpenRoleDialog = TestControls.isEnabled || uiState.canPreviewLowerRoles
+                                // Role chip is a status label; "Role & Permissions" in the
+                                // account menu is the accessible 48dp action.
                                 Surface(
                                     shape = RoundedCornerShape(4.dp),
                                     color = Color(uiState.userRole.badgeColorHex),
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(4.dp))
-                                        .then(
-                                            if (canOpenRoleDialog) {
-                                                Modifier.clickable {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    showRoleDialog = true
-                                                }
-                                            } else Modifier
-                                        )
+                                        .semantics {
+                                            contentDescription = "Role: ${uiState.userRole.title}"
+                                        }
                                 ) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                                     ) {
                                         val badgeLabel = when (uiState.userRole) {
                                             UserRole.OWNER -> "OWNER"
@@ -184,22 +184,13 @@ fun DashboardScreen(
                                         }
                                         Text(
                                             text = badgeLabel,
-                                            fontSize = 8.sp,
+                                            fontSize = 10.sp,
                                             fontWeight = FontWeight.ExtraBold,
                                             color = Color.White,
                                             letterSpacing = 0.5.sp,
                                             maxLines = 1,
                                             softWrap = false
                                         )
-                                        if (canOpenRoleDialog) {
-                                            Spacer(modifier = Modifier.width(2.dp))
-                                            Icon(
-                                                imageVector = Icons.Default.ArrowDropDown,
-                                                contentDescription = "Change Role",
-                                                tint = Color.White.copy(alpha = 0.85f),
-                                                modifier = Modifier.size(10.dp)
-                                            )
-                                        }
                                     }
                                 }
                                 Text(
@@ -309,6 +300,31 @@ fun DashboardScreen(
                                 },
                                 leadingIcon = {
                                     Icon(Icons.Default.VpnKey, contentDescription = null)
+                                }
+                            )
+
+                            DropdownMenuItem(
+                                text = { Text("Network Status: ${if (uiState.isOnline) "Online" else "Offline"}") },
+                                onClick = {
+                                    showAccountMenu = false
+                                    showNetworkInfoDialog = true
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (uiState.isOnline) Icons.Default.Wifi else Icons.Default.WifiOff,
+                                        contentDescription = null
+                                    )
+                                }
+                            )
+
+                            DropdownMenuItem(
+                                text = { Text("Role & Permissions: ${uiState.userRole.title}") },
+                                onClick = {
+                                    showAccountMenu = false
+                                    showRoleDialog = true
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Security, contentDescription = null)
                                 }
                             )
 

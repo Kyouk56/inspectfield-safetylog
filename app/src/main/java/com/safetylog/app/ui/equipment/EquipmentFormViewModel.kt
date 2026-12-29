@@ -137,23 +137,24 @@ class EquipmentFormViewModel(
         _uiState.update {
             it.copy(
                 reviewFrequency = frequency,
-                assignedReviewDate = calculateDefaultReviewDate(frequency)
+                assignedReviewDate = calculateDefaultReviewDate(frequency),
+                reviewScheduleInvalid = false
             )
         }
     }
 
     fun onAssignedReviewDateChanged(date: String) {
-        _uiState.update { it.copy(assignedReviewDate = date) }
+        _uiState.update { it.copy(assignedReviewDate = date, reviewScheduleInvalid = false) }
     }
 
     fun setReviewDateOffsetDays(days: Int) {
         val cal = Calendar.getInstance()
         cal.add(Calendar.DAY_OF_YEAR, days)
-        _uiState.update { it.copy(assignedReviewDate = dateFormat.format(cal.time)) }
+        _uiState.update { it.copy(assignedReviewDate = dateFormat.format(cal.time), reviewScheduleInvalid = false) }
     }
 
     fun onAssignedReviewTimeChanged(time: String) {
-        _uiState.update { it.copy(assignedReviewTime = time) }
+        _uiState.update { it.copy(assignedReviewTime = time, reviewScheduleInvalid = false) }
     }
 
     fun onSerialNumberChanged(serial: String) {

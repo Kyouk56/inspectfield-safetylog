@@ -111,13 +111,26 @@ fun EquipmentHistoryScreen(
             coroutineScope.launch(Dispatchers.IO) {
                 try {
                     val pdf = generatedPdfFile ?: return@launch
-                    context.contentResolver.openOutputStream(destinationUri)?.use { out ->
+                    // A null stream means the chosen provider refused/failed to open the
+                    // destination; that is a failure, never report it as saved.
+                    val out = context.contentResolver.openOutputStream(destinationUri)
+                    if (out == null) {
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(
+                                context,
+                                "Could not save the PDF: the selected location could not be opened",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        return@launch
+                    }
+                    out.use { stream ->
                         pdf.inputStream().use { input ->
-                            input.copyTo(out)
+                            input.copyTo(stream)
                         }
                     }
                     withContext(Dispatchers.Main) {
-                        Toast.makeText(context, "Log synced and saved to Google Drive / Cloud successfully!", Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, "Audit PDF saved to the selected location", Toast.LENGTH_LONG).show()
                     }
                 } catch (e: Exception) {
                     withContext(Dispatchers.Main) {

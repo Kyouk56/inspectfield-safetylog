@@ -287,7 +287,7 @@ fun PaywallBottomSheet(
                     price = "Free",
                     frequency = "Banner Ad-Supported",
                     bullet1 = "Up to 5 monthly equipment inspection logs with bottom banner sponsorship",
-                    bullet2 = "Offline Room storage & Android Keystore-backed inspector credentials",
+                    bullet2 = "Offline local storage & Android Keystore-encrypted session secrets",
                     onClick = { selectedTier = SubscriptionTier.FREE }
                 )
 
@@ -302,7 +302,7 @@ fun PaywallBottomSheet(
                     price = "$2.99",
                     frequency = "One-Time Flat Rate",
                     bullet1 = "Removes all banner ads across the entire app permanently",
-                    bullet2 = "Offline Room storage & Android Keystore-backed credentials (5 monthly logs)",
+                    bullet2 = "Offline local storage & Android Keystore-encrypted session secrets (5 monthly logs)",
                     onClick = { selectedTier = SubscriptionTier.AD_FREE }
                 )
 

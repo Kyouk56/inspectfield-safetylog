@@ -234,9 +234,20 @@ async function readDeletionTombstone(env: Env, email: string): Promise<number | 
   return Number.isFinite(epochSeconds) && epochSeconds > 0 ? Math.floor(epochSeconds) : null;
 }
 
-async function clearDeletionTombstone(env: Env, email: string): Promise<void> {
-  const key = await deletionTombstoneKey(email);
-  if ((await env.AUTH_REGISTRY.get(key)) !== null) await env.AUTH_REGISTRY.delete(key);
+async function writeDeletionTombstone(env: Env, email: string, nowSeconds: number): Promise<void> {
+  await env.AUTH_REGISTRY.put(await deletionTombstoneKey(email), String(nowSeconds), {
+    expirationTtl: DELETION_TOMBSTONE_TTL_SECONDS,
+  });
+}
+
+/**
+ * authTime for a fresh explicit sign-in. The tombstone is never cleared (old snapshots stay
+ * rejected until the tombstone's 90-day TTL), so a sign-in in the same second as the deletion
+ * must land strictly after it: authTime = max(now, tombstone + 1).
+ */
+async function freshAuthTime(env: Env, email: string, nowSeconds: number): Promise<number> {
+  const deletedAt = await readDeletionTombstone(env, email);
+  return deletedAt !== null && nowSeconds <= deletedAt ? deletedAt + 1 : nowSeconds;
 }
 
 /** Per-account email login failure state; only failed password attempts write to KV. */
@@ -305,11 +316,23 @@ async function requireSnapshot(
   if (!payload) throw new UnauthorizedError("Invalid or expired authorization snapshot");
   if (!options.allowDeleted) {
     // A completed account deletion invalidates every snapshot issued before it on every route
-    // (only the idempotent DELETE /v1/account itself opts out).
+    // (only the idempotent DELETE /v1/account itself opts out). The tombstone is retained for
+    // its TTL; a fresh sign-in gets an authTime strictly after it.
     const deletedAt = await readDeletionTombstone(env, payload.email);
     const authTime = payload.authTime ?? payload.iat;
     if (deletedAt !== null && typeof authTime === "number" && authTime <= deletedAt) {
       throw new UnauthorizedError("account_deleted");
+    }
+    // A password rotation bumps the credential sessionVersion: snapshots carrying an older
+    // version are invalid on every route, not only on refresh. Legacy snapshots without a
+    // sessionVersion keep working while the credential exists (credential removal writes a
+    // tombstone, so a deleted login's tokens are already rejected above).
+    if (payload.sub.startsWith("email:") && payload.sessionVersion !== undefined) {
+      const email = payload.sub.slice("email:".length).trim().toLowerCase();
+      const credential = email ? await getCredential(env.AUTH_REGISTRY, email) : null;
+      if (credential && payload.sessionVersion !== credential.sessionVersion) {
+        throw new UnauthorizedError("Session revoked");
+      }
     }
   }
   return payload;
@@ -390,12 +413,10 @@ async function exchange(request: Request, env: Env): Promise<Response> {
   const nonce = stringField(body, "nonce");
 
   const identity = await verifyGoogleIdToken(idToken, env.WEB_CLIENT_ID, nonce);
-  // A fresh explicit sign-in overrides a previous deletion.
-  await clearDeletionTombstone(env, identity.email);
-  // Google sessions carry authTime (for the absolute session ceiling) and never a sessionVersion.
-  const claims = await registryFor(env).claimsFor(identity, ttlSeconds(env), null, {
-    authTime: Math.floor(Date.now() / 1000),
-  });
+  // Google sessions carry authTime (for the absolute session ceiling and the deletion
+  // tombstone) and never a sessionVersion. The tombstone is kept; authTime lands after it.
+  const authTime = await freshAuthTime(env, identity.email, Math.floor(Date.now() / 1000));
+  const claims = await registryFor(env).claimsFor(identity, ttlSeconds(env), null, { authTime });
   const snapshot = await issueSnapshot(claims, env);
   return json(env, request, { snapshot, expiresAt: claims.exp, email: claims.email, role: claims.role });
 }
@@ -435,14 +456,14 @@ async function emailSignIn(request: Request, env: Env): Promise<Response> {
       console.warn("login failure counter clear failed", error);
     }
   }
-  // A fresh explicit sign-in overrides a previous deletion.
-  await clearDeletionTombstone(env, email);
+  // The deletion tombstone is kept; this fresh sign-in lands strictly after it.
+  const authTime = await freshAuthTime(env, email, now);
   const overrideRole = (registry.isOwner(email) || (await registry.hasRoleEntry(email))) ? null : credential.role;
   const claims = await registry.claimsFor(
     { email, subject: `email:${email}`, name: null },
     ttlSeconds(env),
     overrideRole,
-    { authTime: now, sessionVersion: credential.sessionVersion }
+    { authTime, sessionVersion: credential.sessionVersion }
   );
   return json(env, request, { snapshot: await issueSnapshot(claims, env), expiresAt: claims.exp, email: claims.email, role: claims.role });
 }
@@ -469,6 +490,8 @@ async function removeCredentialForOwner(request: Request, env: Env): Promise<Res
   const email = stringField(body, "email").toLowerCase();
   await deleteCredential(env.AUTH_REGISTRY, email);
   await registryFor(env).setRole(email, "USER", caller.email);
+  // Tombstone so already-issued email snapshots stop working immediately, not just on refresh.
+  await writeDeletionTombstone(env, email, Math.floor(Date.now() / 1000));
   return json(env, request, { ok: true, email });
 }
 
@@ -939,7 +962,7 @@ async function deletePurchaseBindingsForEmail(env: Env, callerEmail: string): Pr
 /**
  * Self-service account deletion (Google Play data-deletion requirement). Deletes only the data
  * keyed by the caller's verified snapshot email — never another account's — and writes a
- * tombstone so snapshots issued before the deletion can no longer be refreshed.
+ * tombstone so snapshots issued before the deletion are rejected on every authenticated route.
  */
 async function deleteAccount(request: Request, env: Env): Promise<Response> {
   // allowDeleted keeps the repeat call idempotent after the tombstone exists.
@@ -957,11 +980,7 @@ async function deleteAccount(request: Request, env: Env): Promise<Response> {
   const bindings = await deletePurchaseBindingsForEmail(env, callerEmail);
   // Login failure counters are account-scoped KV data too.
   await env.AUTH_REGISTRY.delete(`login_fail:${await sha256Hex(callerEmail)}`);
-  await env.AUTH_REGISTRY.put(
-    await deletionTombstoneKey(callerEmail),
-    String(Math.floor(Date.now() / 1000)),
-    { expirationTtl: DELETION_TOMBSTONE_TTL_SECONDS }
-  );
+  await writeDeletionTombstone(env, callerEmail, Math.floor(Date.now() / 1000));
 
   return json(env, request, { ok: true, deleted: { credential, role, entitlement, rosterMember, bindings } });
 }

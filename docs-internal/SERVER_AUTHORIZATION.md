@@ -112,8 +112,8 @@ curl -X POST https://<worker>/v1/admin/entitlement \
 | `POST` | `/v1/auth/email` | `{email, password}` | verify PBKDF2 inspector credential, return signed snapshot (`authTime` + `sessionVersion`) |
 | `POST` | `/v1/auth/refresh` | snapshot bearer | re-read registry, issue fresh snapshot; carries `authTime`/`sessionVersion` unchanged |
 | `GET` | `/v1/me` | snapshot bearer | decoded authoritative claims |
-| `POST` | `/v1/admin/credential` | OWNER snapshot | `{email, password, role}` — create/replace an inspector login (min 12 chars, never OWNER); replacing bumps `sessionVersion`, revoking old refresh chains |
-| `DELETE` | `/v1/admin/credential` | OWNER snapshot | `{email}` — revoke an inspector login (existing snapshots stop refreshing with `401 Credential revoked`) |
+| `POST` | `/v1/admin/credential` | OWNER snapshot | `{email, password, role}` — create/replace an inspector login (min 12 chars, never OWNER); replacing bumps `sessionVersion`, invalidating old snapshots on every authenticated route (`401 Session revoked`) |
+| `DELETE` | `/v1/admin/credential` | OWNER snapshot | `{email}` — revoke an inspector login and write a deletion tombstone, so already-issued email snapshots are rejected immediately (`401 account_deleted`) |
 | `POST` | `/v1/admin/role` | OWNER snapshot | assign a non-owner role (preserves credential `sessionVersion`) |
 | `POST` | `/v1/admin/entitlement` | OWNER/ACCOUNT_ADMIN snapshot | set tier, status, seats (Enterprise seats are provisioned here) |
 | `PUT` | `/v1/admin/team` | OWNER/ACCOUNT_ADMIN/MANAGER snapshot | replace roster (max 100 members, 16 KiB JSON) |
@@ -135,19 +135,24 @@ Session model:
   sessions. Legacy snapshots without `authTime` fall back to `iat`.
 - Inspector credentials store `sessionVersion` (legacy records without it read as `0`).
   `POST /v1/admin/credential` replacing an existing credential increments it; `/v1/admin/role`
-  keeps it. `/v1/auth/refresh` for `email:<address>` subjects requires the credential to exist
-  AND `snapshot.sessionVersion === credential.sessionVersion` (`401 Session revoked` otherwise),
-  so a password rotation invalidates all existing refresh chains.
+  keeps it. `requireSnapshot` enforces it on **every authenticated route**: for `email:<address>`
+  snapshots that carry `sessionVersion`, a mismatch with the stored credential is rejected
+  `401 Session revoked` — a password rotation invalidates existing snapshots immediately, not
+  only their refresh chain. Legacy snapshots without `sessionVersion` stay valid while the
+  credential exists (default version `0`); a removed credential is covered by the tombstone
+  below. `/v1/auth/refresh` additionally requires the credential to exist (`401 Credential
+  revoked`) and the version to match.
 
 Server-side hardening on these routes (all fail closed):
 
 - `/v1/auth/exchange` rejects a missing/blank `nonce` (400) and accepts the token's nonce
   claim when it equals the raw nonce or `sha256Hex(nonce)`.
 - `/v1/auth/refresh` rejects a snapshot whose `sub` is `email:<address>` once that inspector
-  credential has been deleted (401 `Credential revoked`) or rotated (`sessionVersion`
-  mismatch, 401 `Session revoked`), accepts expired snapshots only within
+  credential has been deleted (401 `Credential revoked` / `account_deleted`) or rotated
+  (`sessionVersion` mismatch, 401 `Session revoked`), accepts expired snapshots only within
   `REFRESH_GRACE_SECONDS` (default 86400 = 24h), and enforces the absolute `MAX_SESSION_SECONDS`
-  ceiling (default 30 days) for both Google and email sessions.
+  ceiling (default 30 days) for both Google and email sessions. `requireSnapshot` applies the
+  same deletion-tombstone and credential-`sessionVersion` checks to every authenticated route.
 - `/v1/auth/email` and `/v1/auth/exchange` are rate limited per client IP with per-route
   buckets — 20 requests per route per window (`/v1/auth/email` and `/v1/auth/exchange` each
   get their own bucket; `AUTH_RATE_LIMIT_MAX` default 20, clamped 1..10000 /
@@ -315,18 +320,24 @@ this route (with **Clear Local Data**); the policy text is maintained separately
   writes, `/v1/purchases/verify`): any snapshot whose `authTime` (or legacy `iat`) is `<=` the
   tombstone epoch is rejected immediately with `401 {error: "account_deleted"}`, so a
   pre-deletion token cannot call write endpoints until its `exp` either. Only the idempotent
-  `DELETE /v1/account` repeat opts out of the tombstone check. A fresh explicit sign-in —
-  `POST /v1/auth/exchange` or a re-provisioned `POST /v1/auth/email` — clears the tombstone and
-  starts a clean account (default `USER`/`FREE`, no roster row, no entitlement). After deletion
-  the credential is gone, so email sign-in fails until an OWNER re-provisions it.
+  `DELETE /v1/account` repeat opts out of the tombstone check. The tombstone is **never
+  cleared** by a fresh sign-in (it expires via its 90-day TTL): `POST /v1/auth/exchange` and a
+  re-provisioned `POST /v1/auth/email` give the new snapshot `authTime = max(now, tombstone + 1)`,
+  so a fresh sign-in — including one in the same second as the deletion — passes while old
+  pre-deletion snapshots stay rejected on read and refresh routes. The fresh sign-in starts a
+  clean account (default `USER`/`FREE`, no roster row, no entitlement). After deletion the
+  credential is gone, so email sign-in fails until an OWNER re-provisions it. `DELETE
+  /v1/admin/credential` writes the same tombstone, so revoking an inspector login invalidates
+  its existing email snapshots immediately.
 - **OWNER allowlist:** allowlisted accounts can still delete their stored credential /
   entitlement / roster row / bindings, but the `OWNER` role itself comes from `OWNER_EMAILS`
   configuration, so a subsequent Google sign-in is `OWNER` again with fresh default state.
 - **Credential sequence:** the monotonic `cred_seq:<emailHash>` key is deliberately retained
   after deletion (one small key per email that ever had a credential). Re-provisioning starts
-  at `max(previous sessionVersion, stored sequence) + 1`, so a pre-deletion refresh chain can
-  never be revived by a delete/re-create cycle once a new sign-in clears the tombstone (it is
-  rejected as `401 Session revoked`).
+  at `max(previous sessionVersion, stored sequence) + 1`, so a pre-deletion credential token
+  can never be revived by a delete/re-create cycle: the tombstone rejects it while it lives
+  and the version check rejects it afterwards (`401 Session revoked`), and `requireSnapshot`
+  enforces the version on every authenticated route.
 - **Idempotent:** calling it again with a still-valid snapshot returns `200` with `false`/`0`
   values; the tombstone epoch is refreshed. Response contains booleans/counts only, no PII:
   `{ ok: true, deleted: { credential, role, entitlement, rosterMember, bindings } }` where

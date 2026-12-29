@@ -2493,7 +2493,7 @@ test("DELETE /v1/account removes only the caller's server data and blocks the ol
   assert.equal(store.has(otherBinding), true);
 });
 
-test("a fresh Google exchange after account deletion creates a clean account and clears the tombstone", async () => {
+test("a fresh Google exchange after account deletion creates a clean account and keeps the tombstone", async () => {
   const { kv, store } = storeKv();
   const env = makeEnv(kv, "owner@example.com");
   const registry = new Registry(kv, ["owner@example.com"]);
@@ -2531,8 +2531,17 @@ test("a fresh Google exchange after account deletion creates a clean account and
     assert.equal(snapshot?.tier, "FREE");
     assert.equal(snapshot?.effectiveTier, "FREE");
     assert.deepEqual(snapshot?.team, [], "deleted member row stays removed");
-    assert.equal(store.has(`deleted:${await digestHex("buyer@example.com")}`), false, "fresh sign-in clears the tombstone");
+    const tombstoneKey = `deleted:${await digestHex("buyer@example.com")}`;
+    assert.equal(store.has(tombstoneKey), true, "fresh sign-in keeps the tombstone");
+    const tombstoneEpoch = Number(store.get(tombstoneKey));
+    assert.ok(typeof snapshot?.authTime === "number" && snapshot.authTime > tombstoneEpoch, "fresh authTime lands after the tombstone");
     assert.equal((await req(env, "/v1/auth/refresh", "POST", undefined, body.snapshot)).status, 200);
+    // The pre-deletion token stays rejected on read and refresh routes even after the fresh sign-in.
+    for (const [path, method] of [["/v1/me", "GET"], ["/v1/auth/refresh", "POST"]] as const) {
+      const stale = await req(env, path, method, undefined, buyerSnapshot, { "CF-Connecting-IP": "203.0.113.91" });
+      assert.equal(stale.status, 401, `${method} ${path}`);
+      assert.equal((await stale.json() as { error: string }).error, "account_deleted");
+    }
   } finally {
     fixture.restore();
     resetGoogleJwksCache();
@@ -2648,7 +2657,7 @@ test("a pre-deletion snapshot is rejected on every authenticated route until a f
   // Another account's snapshot is unaffected.
   assert.equal((await req(env, "/v1/me", "GET", undefined, adminSnapshot)).status, 200);
 
-  // A fresh Google sign-in clears the tombstone and works on authenticated routes.
+  // A fresh Google sign-in lands after the retained tombstone and works on authenticated routes.
   resetGoogleJwksCache();
   const fixture = await googleExchangeFixture();
   const now = Math.floor(Date.now() / 1000);
@@ -2668,10 +2677,87 @@ test("a pre-deletion snapshot is rejected on every authenticated route until a f
     const meBody = await me.json() as { role: string; tier: string };
     assert.equal(meBody.role, "USER");
     assert.equal(meBody.tier, "FREE");
+    // The pre-deletion token is still rejected even now that a fresh account exists.
+    await expectDeleted("/v1/me", "GET");
+    await expectDeleted("/v1/auth/refresh", "POST");
   } finally {
     fixture.restore();
     resetGoogleJwksCache();
   }
+});
+
+test("password rotation rejects an existing snapshot on read and write routes, not just refresh", async () => {
+  const kv = fakeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
+  await setCredential(kv, "tech@example.com", "password1234", "MANAGER");
+  const signIn = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "password1234" }, undefined, { "CF-Connecting-IP": "203.0.113.99" });
+  assert.equal(signIn.status, 200);
+  const oldToken = (await signIn.json() as { snapshot: string }).snapshot;
+  assert.equal((await readSnapshot(oldToken, env))?.sessionVersion, 1);
+  assert.equal((await req(env, "/v1/me", "GET", undefined, oldToken)).status, 200);
+
+  // Rotate the password (bumps sessionVersion to 2).
+  const rotated = await req(env, "/v1/admin/credential", "POST", {
+    email: "tech@example.com", password: "new-password-1234", role: "MANAGER",
+  }, ownerTok);
+  assert.equal(rotated.status, 200);
+
+  for (const [path, method, body] of [
+    ["/v1/me", "GET", undefined],
+    ["/v1/admin/entitlement", "POST", { email: "someone@example.com", tier: "ENTERPRISE", seats: 1 }],
+    ["/v1/admin/team", "PUT", { members: [] }],
+    ["/v1/auth/refresh", "POST", undefined],
+  ] as const) {
+    const res = await req(env, path, method, body, oldToken, { "CF-Connecting-IP": "203.0.113.99" });
+    assert.equal(res.status, 401, `${method} ${path}`);
+    assert.match((await res.json() as { message: string }).message, /Session revoked/, `${method} ${path}`);
+  }
+
+  const fresh = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "new-password-1234" }, undefined, { "CF-Connecting-IP": "203.0.113.99" });
+  assert.equal(fresh.status, 200);
+  assert.equal((await req(env, "/v1/me", "GET", undefined, (await fresh.json() as { snapshot: string }).snapshot)).status, 200);
+});
+
+test("deleting an inspector credential tombstones its existing snapshots and same-second re-sign-in is not self-rejected", async () => {
+  const { kv, store } = storeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
+  await setCredential(kv, "tech@example.com", "password1234", "MANAGER");
+  const signIn = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "password1234" }, undefined, { "CF-Connecting-IP": "203.0.113.100" });
+  assert.equal(signIn.status, 200);
+  const oldToken = (await signIn.json() as { snapshot: string }).snapshot;
+
+  const removed = await req(env, "/v1/admin/credential", "DELETE", { email: "tech@example.com" }, ownerTok);
+  assert.equal(removed.status, 200);
+  assert.ok(store.has(`deleted:${await digestHex("tech@example.com")}`), "credential removal writes a tombstone");
+
+  for (const [path, method] of [["/v1/me", "GET"], ["/v1/auth/refresh", "POST"]] as const) {
+    const res = await req(env, path, method, undefined, oldToken, { "CF-Connecting-IP": "203.0.113.100" });
+    assert.equal(res.status, 401, `${method} ${path}`);
+    assert.equal((await res.json() as { error: string }).error, "account_deleted");
+  }
+
+  // Simulate a same-second edge: tombstone epoch at/after "now"; a fresh sign-in must still land after it.
+  const futureTombstone = Math.floor(Date.now() / 1000) + 50;
+  await kv.put(`deleted:${await digestHex("edge@example.com")}`, String(futureTombstone));
+  const edgeCredential = await setCredential(kv, "edge@example.com", "password1234", "USER");
+  assert.ok(edgeCredential.sessionVersion >= 1);
+  const edgeSignIn = await req(env, "/v1/auth/email", "POST", { email: "edge@example.com", password: "password1234" }, undefined, { "CF-Connecting-IP": "203.0.113.100" });
+  assert.equal(edgeSignIn.status, 200);
+  const edgeSnapshot = (await edgeSignIn.json() as { snapshot: string }).snapshot;
+  const edgePayload = await readSnapshot(edgeSnapshot, env);
+  assert.equal(edgePayload?.authTime, futureTombstone + 1, "same-second sign-in bumps past the tombstone epoch");
+  assert.equal((await req(env, "/v1/me", "GET", undefined, edgeSnapshot)).status, 200, "fresh snapshot is not self-rejected");
+
+  // A snapshot stamped exactly at the tombstone epoch is still rejected.
+  const atTombstone = await issueSnapshot(claims({
+    sub: "email:edge@example.com", email: "edge@example.com", role: "USER",
+    authTime: futureTombstone, sessionVersion: edgeCredential.sessionVersion,
+  }), env);
+  const rejected = await req(env, "/v1/me", "GET", undefined, atTombstone, { "CF-Connecting-IP": "203.0.113.100" });
+  assert.equal(rejected.status, 401);
+  assert.equal((await rejected.json() as { error: string }).error, "account_deleted");
 });
 
 test("credential sessionVersion stays monotonic across account deletion and re-provisioning", async () => {
@@ -2701,11 +2787,24 @@ test("credential sessionVersion stays monotonic across account deletion and re-p
   const snapshot2 = (await signIn2.json() as { snapshot: string }).snapshot;
   assert.equal((await readSnapshot(snapshot2, env))?.sessionVersion, 2, "re-provisioned credential does not restart at 1");
 
-  // Once the tombstone is cleared by the fresh sign-in, the old v1 token is still rejected by version.
+  // The retained tombstone keeps rejecting the pre-deletion token on read and refresh routes.
+  const staleMe = await req(env, "/v1/me", "GET", undefined, snapshot1, { "CF-Connecting-IP": "203.0.113.96" });
+  assert.equal(staleMe.status, 401);
+  assert.equal((await staleMe.json() as { error: string }).error, "account_deleted");
   const staleAfter = await req(env, "/v1/auth/refresh", "POST", undefined, snapshot1);
   assert.equal(staleAfter.status, 401);
-  assert.match((await staleAfter.json() as { message: string }).message, /Session revoked/);
+  assert.equal((await staleAfter.json() as { error: string }).error, "account_deleted");
   assert.equal((await req(env, "/v1/auth/refresh", "POST", undefined, snapshot2)).status, 200);
+
+  // A token landed after the tombstone but carrying the old credential version is rejected too.
+  const snapshot2Claims = await readSnapshot(snapshot2, env);
+  const oldVersionNewToken = await issueSnapshot(claims({
+    sub: "email:tech@example.com", email: "tech@example.com", role: "USER",
+    authTime: snapshot2Claims?.authTime, sessionVersion: 1,
+  }), env);
+  const versionRejected = await req(env, "/v1/me", "GET", undefined, oldVersionNewToken, { "CF-Connecting-IP": "203.0.113.96" });
+  assert.equal(versionRejected.status, 401);
+  assert.match((await versionRejected.json() as { message: string }).message, /Session revoked/);
 
   // A second cycle increments again.
   assert.equal((await req(env, "/v1/account", "DELETE", undefined, snapshot2, { "CF-Connecting-IP": "203.0.113.96" })).status, 200);

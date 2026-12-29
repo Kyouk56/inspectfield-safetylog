@@ -54,9 +54,18 @@ class SafetyLogApp : Application() {
     val authRepository: com.safetylog.app.data.auth.AuthRepository by lazy {
         com.safetylog.app.data.auth.AuthRepository(this, secureTokenStorage, authorizationRepository).also { repo ->
             // Sign-out and account switches must not leave the previous account's billing
-            // entitlement, team roster or company webhook config on the device. Wired here
-            // so every sign-out path (Dashboard/Profile/Auth/Settings ViewModels) is covered.
-            repo.onAccountStateReset = { billingRepository.resetAccountState() }
+            // entitlement, team roster, company webhook config or sync data (endpoint, outbox,
+            // dedicated sync token) on the device. Wired here so every sign-out path
+            // (Dashboard/Profile/Auth/Settings ViewModels) is covered.
+            repo.onAccountStateReset = {
+                billingRepository.resetAccountState()
+                try {
+                    com.safetylog.app.data.sync.SyncAccountState.clearAll(this@SafetyLogApp)
+                    secureTokenStorage.setSyncToken(null)
+                } catch (e: Exception) {
+                    Log.w("SafetyLogApp", "Failed to clear per-account sync state", e)
+                }
+            }
         }
     }
     val teamSyncEngine by lazy {
@@ -87,6 +96,12 @@ class SafetyLogApp : Application() {
         }
     )
 
+    /**
+     * Application-lifetime scope for work that must outlive a screen/ViewModel (e.g.
+     * post-save webhook dispatch and cloud backup run after auto-navigation pops the form).
+     */
+    val applicationScope: CoroutineScope get() = appScope
+
     val reminderManager by lazy { com.safetylog.app.data.reminder.InspectionReminderManager(this) }
     val networkMonitor by lazy { com.safetylog.app.util.NetworkMonitor(this) }
 
@@ -100,65 +115,102 @@ class SafetyLogApp : Application() {
     val startupReady: StateFlow<Boolean> = startupGate.ready
     val startupFailed: StateFlow<Boolean> = startupGate.failed
 
-    /** Retry entry point for the startup error screen: resets a failed gate and re-runs init. */
+    private val startupLock = Any()
+    private var startupJob: kotlinx.coroutines.Job? = null
+    private var startupHooksWired = false
+
+    /** Retry entry point for the startup error screen: starts a fresh attempt (cancels any old one). */
     fun retryStartup() {
-        if (!startupGate.reset()) return
-        runStartupOnIo()
+        val attempt = startupGate.startAttempt() ?: return
+        launchStartupAttempt(attempt)
     }
 
-    private fun runStartupOnIo() {
-        startupGate.startWatchdog(appScope) {
-            Log.e(
-                "SafetyLogApp",
-                "Startup did not finish within ${STARTUP_TIMEOUT_MS}ms; showing retry/error screen"
-            )
-        }
-        appScope.launch {
-            try {
-                // Construct every heavy repository HERE on IO (fixed order: the cached server
-                // decision is restored before billing is built). The UI holds behind
-                // startupReady until this completes, so the main thread never triggers a lazy
-                // Keystore decrypt/Play query when composing the nav graph.
-                val storage = secureTokenStorage
-                storage.initVault()
-                val authz = authorizationRepository
-                authz.restoreCachedSnapshot()
-                authz.startAutoRefresh(appScope)
-                val billing = billingRepository
-                billing.onAcknowledgementRetryNeeded = { token, delayMs ->
-                    scheduleAcknowledgementRetry(token, delayMs)
-                }
-                authz.onSnapshotStored = { onSnapshotStored() }
-                billing.queryPurchases()
-                // Remaining lazy components are also initialized off the main thread.
-                database
-                entitlementManager
-                teamSyncEngine
-                reminderManager
-                networkMonitor
-                pdfGenerator
-                authRepository
-                inspectionMediaCleanup
-                accountDataManager
-                // Retry queued failed inspection dispatches now that config is decrypted.
-                val config = billing.companyOAuthConfig.value
-                if (config.webhookAutoDispatch && config.webhookUrl.isNotBlank()) {
-                    try {
-                        teamSyncEngine.retryOutboxDispatches(config)
-                    } catch (_: Exception) {
-                        // Queued entries stay for the next save/start.
+    private fun launchStartupAttempt(attempt: Long) {
+        synchronized(startupLock) {
+            // A superseded attempt's job is cancelled; its completion/timeout are ignored by
+            // the gate's attempt token even if a blocking call delays cancellation.
+            startupJob?.cancel()
+            startupGate.startWatchdog(appScope, attempt) {
+                Log.e(
+                    "SafetyLogApp",
+                    "Startup did not finish within ${STARTUP_TIMEOUT_MS}ms (attempt $attempt); showing retry/error screen"
+                )
+            }
+            startupJob = appScope.launch {
+                try {
+                    if (!startupGate.isCurrentAttempt(attempt)) return@launch
+                    // Construct every heavy repository HERE on IO (fixed order: the cached
+                    // server decision is restored before billing is built). The UI holds
+                    // behind startupReady until this completes, so the main thread never
+                    // triggers a lazy Keystore decrypt/Play query composing the nav graph.
+                    val storage = secureTokenStorage
+                    storage.initVault()
+                    if (!startupGate.isCurrentAttempt(attempt)) return@launch
+                    val authz = authorizationRepository
+                    authz.restoreCachedSnapshot()
+                    authz.startAutoRefresh(appScope)
+                    if (!startupGate.isCurrentAttempt(attempt)) return@launch
+                    val billing = billingRepository
+                    wireStartupHooksOnce(billing, authz)
+                    if (!startupGate.isCurrentAttempt(attempt)) return@launch
+                    billing.queryPurchases()
+                    // Remaining lazy components are also initialized off the main thread.
+                    database
+                    entitlementManager
+                    teamSyncEngine
+                    reminderManager
+                    networkMonitor
+                    pdfGenerator
+                    authRepository
+                    inspectionMediaCleanup
+                    accountDataManager
+                    if (!startupGate.isCurrentAttempt(attempt)) return@launch
+                    // Retry queued failed inspection dispatches and pending cloud backups now
+                    // that the account config is decrypted and validated for this account.
+                    val config = billing.companyOAuthConfig.value
+                    if (config.webhookAutoDispatch && config.webhookUrl.isNotBlank()) {
+                        try {
+                            teamSyncEngine.retryOutboxDispatches(config)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // Queued entries stay for the next save/start.
+                        }
                     }
+                    try {
+                        teamSyncEngine.retryPendingBackupIfAny()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Pending backup stays queued for the next start/save.
+                    }
+                    if (!startupGate.isCurrentAttempt(attempt)) return@launch
+                    startupGate.markReady(attempt)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Never release the UI with unbuilt dependencies: surface the retry screen.
+                    Log.e("SafetyLogApp", "Startup initialization failed", e)
+                    startupGate.markFailed(attempt)
                 }
-                startupGate.markReady()
-            } catch (e: Exception) {
-                // Never release the UI with unbuilt dependencies: surface the retry screen.
-                Log.e("SafetyLogApp", "Startup initialization failed", e)
-                startupGate.markFailed()
             }
         }
     }
 
-
+    /** Wires the Play/snapshot hooks exactly once across startup attempts. */
+    private fun wireStartupHooksOnce(
+        billing: BillingRepository,
+        authz: com.safetylog.app.data.auth.AuthorizationRepository
+    ) {
+        synchronized(startupLock) {
+            if (startupHooksWired) return
+            startupHooksWired = true
+            billing.onAcknowledgementRetryNeeded = { token, delayMs ->
+                scheduleAcknowledgementRetry(token, delayMs)
+            }
+            authz.onSnapshotStored = { onSnapshotStored() }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -174,10 +226,10 @@ class SafetyLogApp : Application() {
         com.safetylog.app.ui.theme.ThemeManager.init(this)
 
         // Vault init, snapshot restore, heavy repository construction and the bounded
-        // outbox retry all run sequentially on IO; the UI stays on the loading splash until
-        // they finish, or shows a retry screen if startup fails/times out (never composes
-        // the nav graph with unbuilt lazy repos).
-        runStartupOnIo()
+        // outbox/backup retry all run sequentially on IO; the UI stays on the loading splash
+        // until they finish, or shows a retry screen if startup fails/times out (never
+        // composes the nav graph with unbuilt lazy repos).
+        startupGate.startAttempt()?.let { launchStartupAttempt(it) }
 
         // NOTE: No mock or seed data is automatically created by default.
         // Mock data is only generated when an Owner-Admin explicitly enables Test View.

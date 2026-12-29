@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.safetylog.app.data.AccountDataManager
+import com.safetylog.app.data.ClearLocalDataResult
 import com.safetylog.app.data.auth.AccountDeletionOutcome
 import com.safetylog.app.ui.theme.*
 import kotlinx.coroutines.launch
@@ -219,16 +220,16 @@ internal fun SettingsAccountDataCard(
                         isClearing = true
                         resultMessage = null
                         coroutineScope.launch {
-                            val ok = try {
+                            val result = try {
                                 manager.clearLocalData()
-                                true
-                            } catch (_: Exception) {
-                                false
+                            } catch (e: Exception) {
+                                ClearLocalDataResult(success = false, failures = listOf("unexpected error"))
                             }
+                            val ok = result.success
                             isClearing = false
                             showClearDialog = false
                             resultIsError = !ok
-                            resultMessage = AccountDataPolicy.clearLocalMessage(ok)
+                            resultMessage = AccountDataPolicy.clearLocalMessage(result)
                             if (ok) {
                                 Toast.makeText(
                                     context,
@@ -301,12 +302,15 @@ internal fun SettingsAccountDataCard(
                         isDeleting = true
                         resultMessage = null
                         coroutineScope.launch {
-                            val outcome = try {
+                            val combined = try {
                                 manager.deleteAccountAndClearLocalData()
                             } catch (e: Exception) {
-                                AccountDeletionOutcome.InvalidResponse(e.message ?: "Unexpected error")
+                                com.safetylog.app.data.AccountDeletionAndClearResult(
+                                    AccountDeletionOutcome.InvalidResponse(e.message ?: "Unexpected error"),
+                                    null
+                                )
                             }
-                            val result = AccountDataPolicy.accountDeletionResult(outcome)
+                            val result = AccountDataPolicy.accountDeletionResult(combined)
                             isDeleting = false
                             showDeleteDialog = false
                             resultIsError = !result.success

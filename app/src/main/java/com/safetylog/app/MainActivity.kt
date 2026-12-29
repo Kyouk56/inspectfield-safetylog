@@ -360,7 +360,8 @@ fun SafetyLogNavGraph(
                     authRepository = app.authRepository,
                     authorizationRepository = app.authorizationRepository,
                     teamSyncEngine = app.teamSyncEngine,
-                    reminderManager = app.reminderManager
+                    reminderManager = app.reminderManager,
+                    postSaveScope = app.applicationScope
                 )
             )
             InspectionFormScreen(

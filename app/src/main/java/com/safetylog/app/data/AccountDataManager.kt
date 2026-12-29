@@ -6,18 +6,70 @@ import com.safetylog.app.data.auth.AuthRepository
 import com.safetylog.app.data.auth.SecureTokenStorage
 import com.safetylog.app.data.reminder.InspectionReminderManager
 import com.safetylog.app.util.CrashLogVault
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
+
+/** Structured result of wiping local account data: truthful partial-failure reporting. */
+data class ClearLocalDataResult(
+    val success: Boolean,
+    val failures: List<String>
+) {
+    val partialFailure: Boolean get() = !success && failures.isNotEmpty()
+
+    companion object {
+        val SUCCESS = ClearLocalDataResult(success = true, failures = emptyList())
+    }
+}
+
+/**
+ * Result of "Delete Account & Data": the server outcome plus (only when the server confirmed
+ * deletion) the local wipe result so a partial local failure is surfaced truthfully instead
+ * of being reported as full success.
+ */
+data class AccountDeletionAndClearResult(
+    val outcome: AccountDeletionOutcome,
+    val localClear: ClearLocalDataResult?
+) {
+    val serverDeleted: Boolean
+        get() = outcome is AccountDeletionOutcome.Deleted || outcome is AccountDeletionOutcome.AlreadyDeleted
+}
+
+/**
+ * Pure step-failure collector so local-wipe failure aggregation is unit-testable.
+ * Cancellation propagates; any other exception records the step name as a failure.
+ */
+class LocalClearFailureCollector {
+    @PublishedApi
+    internal val failures = mutableListOf<String>()
+
+    /**
+     * Inline so suspend cleanup steps can be passed from a coroutine; cancellation propagates
+     * while any other exception records the step name as a failure.
+     */
+    inline fun run(stepName: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failures += stepName
+        }
+    }
+
+    fun result(): ClearLocalDataResult =
+        ClearLocalDataResult(success = failures.isEmpty(), failures = failures.toList())
+}
 
 /**
  * Account-deletion + local vault reset entry points for the Settings screen.
  *
  * [deleteAccountAndClearLocalData] deletes the server account with the signed snapshot and,
  * only when the server confirms deletion (or reports an active account_deleted tombstone),
- * wipes local data. [clearLocalData] alone is the "Clear Local Data" action.
- *
- * Never called automatically; the Settings UI must confirm with the user before invoking.
+ * wipes local data. [clearLocalData] alone is the "Clear Local Data" action. Both report
+ * per-category failures instead of swallowing them.
  */
 class AccountDataManager(
     private val context: Context,
@@ -28,18 +80,15 @@ class AccountDataManager(
 ) {
 
     /**
-     * Deletes the server account and clears all local account data on success. Returns the
-     * server outcome; on failure (network/HTTP/invalid) local data is left intact so the
-     * user can retry.
+     * Deletes the server account and clears all local account data on success. On failure
+     * (network/HTTP/invalid) local data is left intact so the user can retry.
      */
-    suspend fun deleteAccountAndClearLocalData(): AccountDeletionOutcome = withContext(Dispatchers.IO) {
+    suspend fun deleteAccountAndClearLocalData(): AccountDeletionAndClearResult = withContext(Dispatchers.IO) {
         val outcome = authRepository.deleteAccount()
         when (outcome) {
-            is AccountDeletionOutcome.Deleted, AccountDeletionOutcome.AlreadyDeleted -> {
-                clearLocalData()
-                outcome
-            }
-            else -> outcome
+            is AccountDeletionOutcome.Deleted, AccountDeletionOutcome.AlreadyDeleted ->
+                AccountDeletionAndClearResult(outcome, clearLocalData())
+            else -> AccountDeletionAndClearResult(outcome, null)
         }
     }
 
@@ -50,56 +99,58 @@ class AccountDataManager(
      * the dedicated sync token and the crash-log vault.
      *
      * App-global appearance preferences (theme/mode) are intentionally NOT deleted.
+     * Returns [ClearLocalDataResult] listing every step that failed so callers never claim
+     * full success when something was left behind.
      */
-    suspend fun clearLocalData() = withContext(Dispatchers.IO) {
+    suspend fun clearLocalData(): ClearLocalDataResult = withContext(Dispatchers.IO) {
+        val collector = LocalClearFailureCollector()
+
         // Cancel every scheduled reminder alarm before the DB is emptied.
-        ignoreFailure {
+        collector.run("reminders") {
             val all = database.equipmentDao().getAllEquipment()
             all.forEach { equipment -> reminderManager.cancelReminder(equipment.id) }
         }
 
         // Revokes the session, clears the secure token/session snapshot and resets per-account
-        // billing/team/webhook state through AuthRepository.onAccountStateReset.
-        ignoreFailure { authRepository.signOut() }
+        // billing/team/webhook/sync state through AuthRepository.onAccountStateReset.
+        collector.run("sign-out") { authRepository.signOut() }
 
         // Empty every Room table (inspector_profiles, equipment_items, inspection_records).
-        ignoreFailure { database.clearAllTables() }
+        collector.run("database") { database.clearAllTables() }
 
         // App-private media and generated caches.
-        ignoreFailure { deleteChildren(File(context.filesDir, "signatures")) }
-        ignoreFailure { deleteChildren(File(context.filesDir, "photos")) }
-        ignoreFailure { deleteChildren(File(context.cacheDir, "pdf")) }
-        ignoreFailure { deleteChildren(File(context.cacheDir, "sync_exports")) }
-        ignoreFailure { deleteChildren(File(context.cacheDir, "diagnostics")) }
+        collector.run("signature files") { deleteChildrenOrThrow(File(context.filesDir, "signatures")) }
+        collector.run("defect photos") { deleteChildrenOrThrow(File(context.filesDir, "photos")) }
+        collector.run("pdf cache") { deleteChildrenOrThrow(File(context.cacheDir, "pdf")) }
+        collector.run("sync exports") { deleteChildrenOrThrow(File(context.cacheDir, "sync_exports")) }
+        collector.run("crash diagnostics") { deleteChildrenOrThrow(File(context.cacheDir, "diagnostics")) }
 
         // Vault-scoped preferences (sync endpoint/outbox, reminder fired state, quota counter,
         // per-install notification token). Theme preferences are separate and kept.
         ACCOUNT_PREFS.forEach { name ->
-            ignoreFailure {
-                context.getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear().commit()
-            }
+            collector.run("preferences ($name)") { clearPrefsOrThrow(name) }
         }
 
         // Dedicated enterprise sync token (encrypted secure prefs); keep user/device config.
-        ignoreFailure { secureTokenStorage.setSyncToken(null) }
+        collector.run("sync token") { secureTokenStorage.setSyncToken(null) }
 
         // Crash diagnostics vault.
-        ignoreFailure { CrashLogVault.clearVault(context) }
+        collector.run("crash vault") { CrashLogVault.clearVault(context) }
+
+        collector.result()
     }
 
-    private inline fun ignoreFailure(block: () -> Unit) {
-        try {
-            block()
-        } catch (_: Exception) {
-            // Best-effort cleanup step; keep clearing the remaining categories.
-        }
+    private fun clearPrefsOrThrow(name: String) {
+        val cleared = context.getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear().commit()
+        if (!cleared) throw IOException("Failed to clear preferences: $name")
     }
 
-    private fun deleteChildren(dir: File) {
+    private fun deleteChildrenOrThrow(dir: File) {
         if (!dir.exists() || !dir.isDirectory) return
         dir.listFiles()?.forEach { child ->
-            ignoreFailure {
-                if (child.isDirectory) child.deleteRecursively() else child.delete()
+            val deleted = if (child.isDirectory) child.deleteRecursively() else child.delete()
+            if (!deleted && child.exists()) {
+                throw IOException("Failed to delete ${child.name}")
             }
         }
     }

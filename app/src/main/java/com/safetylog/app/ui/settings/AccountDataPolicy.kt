@@ -1,5 +1,7 @@
 package com.safetylog.app.ui.settings
 
+import com.safetylog.app.data.AccountDeletionAndClearResult
+import com.safetylog.app.data.ClearLocalDataResult
 import com.safetylog.app.data.auth.AccountDeletionOutcome
 
 /** Pure account/data deletion copy + outcome mapping so the Settings UI is unit-testable. */
@@ -33,6 +35,31 @@ object AccountDataPolicy {
 
     fun clearLocalMessage(success: Boolean): String =
         if (success) CLEAR_LOCAL_SUCCESS else CLEAR_LOCAL_FAILURE
+
+    /** Truthful message for a structured clear result, naming the steps that failed. */
+    fun clearLocalMessage(result: ClearLocalDataResult): String = when {
+        result.success -> CLEAR_LOCAL_SUCCESS
+        result.failures.isEmpty() -> CLEAR_LOCAL_FAILURE
+        else -> "Some local data could not be cleared (${result.failures.joinToString(", ")}). " +
+            "Try Clear Local Data again."
+    }
+
+    /**
+     * Combined "Delete Account & Data" result: never claims full success when the server
+     * deletion succeeded but some local data could not be cleared.
+     */
+    fun accountDeletionResult(result: AccountDeletionAndClearResult): AccountDeletionResult {
+        val base = accountDeletionResult(result.outcome)
+        if (!base.success) return base
+        val local = result.localClear ?: return base
+        if (local.success) return base
+        val detail = if (local.failures.isEmpty()) "some local data" else local.failures.joinToString(", ")
+        return AccountDeletionResult(
+            success = false,
+            message = "Your account was deleted from the account service, but some local data could not be cleared: " +
+                "$detail. Use Clear Local Data to retry."
+        )
+    }
 
     fun accountDeletionResult(outcome: AccountDeletionOutcome): AccountDeletionResult = when (outcome) {
         is AccountDeletionOutcome.Deleted -> AccountDeletionResult(

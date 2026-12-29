@@ -15,6 +15,7 @@ import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.SubscriptionTier
 import com.safetylog.app.data.auth.TeamMember
 import com.safetylog.app.data.auth.UserRole
+import com.safetylog.app.data.sync.SyncAccountState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -1433,6 +1434,14 @@ class BillingRepository private constructor(
                 .apply()
         } catch (e: Exception) {
             Log.w(TAG, "Failed to clear persisted account billing state", e)
+        }
+        // Per-account sync artifacts (endpoint/outbox/pending backup + dedicated sync token)
+        // must not carry over to the next account on this device.
+        try {
+            context?.let { SyncAccountState.clearAll(it) }
+            secureStorage?.setSyncToken(null)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to clear per-account sync state", e)
         }
         _currentTier.value = SubscriptionTier.FREE
         _paymentStatus.value = PaymentStatus.ACTIVE

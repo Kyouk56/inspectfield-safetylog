@@ -47,4 +47,18 @@ class SyncOutboxCodecTest {
         assertEquals(emptyList<SyncOutboxCodec.Entry>(), SyncOutboxCodec.list(null))
         assertEquals(emptyList<SyncOutboxCodec.Entry>(), SyncOutboxCodec.list(""))
     }
+
+    @Test
+    fun entriesCarryOwnerAndOtherAccountsEntriesAreDropped() {
+        var json = SyncOutboxCodec.enqueue(null, "a", "{}", 1L, owner = "old@example.com")
+        json = SyncOutboxCodec.enqueue(json, "b", "{}", 2L, owner = "new@example.com")
+        json = SyncOutboxCodec.enqueue(json, "c", "{}", 3L, owner = "NEW@example.com")
+
+        val keptForNew = SyncOutboxCodec.dropMismatchedOwners(json, "new@example.com")
+        assertEquals(listOf("b", "c"), SyncOutboxCodec.list(keptForNew).map { it.id })
+
+        // Signed-out (blank owner) keeps nothing tagged to an account.
+        val keptSignedOut = SyncOutboxCodec.dropMismatchedOwners(json, "")
+        assertEquals(emptyList<SyncOutboxCodec.Entry>(), SyncOutboxCodec.list(keptSignedOut))
+    }
 }

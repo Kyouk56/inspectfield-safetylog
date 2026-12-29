@@ -19,6 +19,7 @@ import com.safetylog.app.data.sync.TeamSyncEngine
 import com.safetylog.app.domain.EntitlementManager
 import com.safetylog.app.util.ReviewSchedule
 import com.safetylog.app.util.ServerAuthorization
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
@@ -91,8 +92,13 @@ class InspectionViewModel(
     private val authRepository: AuthRepository,
     private val authorizationRepository: AuthorizationRepository,
     private val teamSyncEngine: TeamSyncEngine? = null,
-    private val reminderManager: InspectionReminderManager? = null
+    private val reminderManager: InspectionReminderManager? = null,
+    // Application-owned scope for post-save webhook/backup work; must outlive this ViewModel
+    // because the form auto-navigates away (cancelling viewModelScope) right after save.
+    private val postSaveScope: CoroutineScope? = null
 ) : ViewModel() {
+
+    private val effectivePostSaveScope: CoroutineScope get() = postSaveScope ?: viewModelScope
 
     private val _uiState = MutableStateFlow(InspectionUiState())
     val uiState: StateFlow<InspectionUiState> = _uiState.asStateFlow()
@@ -258,6 +264,8 @@ class InspectionViewModel(
 
     fun saveInspection(forcedSignaturePath: String? = null) {
         val currentState = _uiState.value
+        // Double-tap guard: reject a second save while one is already in flight.
+        if (!shouldStartSave(currentState.isSaving)) return
         val sigPath = forcedSignaturePath ?: currentState.signaturePath
 
         val signaturePath = when (val check = currentState.saveCheck(sigPath)) {
@@ -268,9 +276,12 @@ class InspectionViewModel(
             is InspectionSaveCheck.Ready -> check.signaturePath
         }
 
+        // Set isSaving synchronously BEFORE launching so a rapid second tap is rejected even
+        // before the coroutine starts running.
+        _uiState.update { it.copy(isSaving = true) }
+
         viewModelScope.launch {
             try {
-                _uiState.update { it.copy(isSaving = true) }
                 // The cached signed snapshot is authoritative when a server is configured
                 // and still within the bounded offline grace (matching the dashboard);
                 // local billing state is the fallback once the grace expires or with no
@@ -367,43 +378,60 @@ class InspectionViewModel(
         if (!canDispatch) return
         val engine = teamSyncEngine ?: return
         val companyConfig = billingRepository.companyOAuthConfig.value
-        viewModelScope.launch {
-            if (companyConfig.webhookAutoDispatch && companyConfig.webhookUrl.isNotBlank()) {
-                try {
-                    // Retry previously queued failures first (bounded; still-failing stay queued).
-                    engine.retryOutboxDispatches(companyConfig)
-                } catch (_: Exception) {}
+        // Runs on the application scope (not viewModelScope) so auto-navigation popping the
+        // form cannot cancel an in-flight webhook/backup request.
+        val scope = effectivePostSaveScope
+        if (companyConfig.webhookAutoDispatch && companyConfig.webhookUrl.isNotBlank()) {
+            com.safetylog.app.util.PostSaveSync.launch(
+                scope = scope,
+                onSuccess = {
+                    _uiState.update {
+                        it.copy(
+                            syncDispatchPending = false,
+                            syncDispatchError = null,
+                            pendingWebhookDispatches = engine.pendingOutboxCount()
+                        )
+                    }
+                },
+                onFailure = { msg ->
+                    _uiState.update {
+                        it.copy(
+                            syncDispatchPending = false,
+                            syncDispatchError = msg ?: "Webhook dispatch failed; queued for retry.",
+                            pendingWebhookDispatches = engine.pendingOutboxCount()
+                        )
+                    }
+                }
+            ) {
                 _uiState.update {
                     it.copy(syncDispatchPending = true, syncDispatchError = null, pendingWebhookDispatches = engine.pendingOutboxCount())
                 }
-                val result = try {
-                    engine.dispatchInspectionWithOutbox(savedRecord, equipment, companyConfig)
-                } catch (e: Exception) {
-                    Result.failure(e)
-                }
-                val failedMessage = result.exceptionOrNull()?.localizedMessage
-                    ?: if (result.isFailure) "Webhook dispatch failed; queued for retry." else null
-                _uiState.update {
-                    it.copy(
-                        syncDispatchPending = false,
-                        syncDispatchError = failedMessage,
-                        pendingWebhookDispatches = engine.pendingOutboxCount()
-                    )
-                }
+                try {
+                    // Retry previously queued failures first (bounded; still-failing stay queued).
+                    engine.retryOutboxDispatches(companyConfig)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {}
+                engine.dispatchInspectionWithOutbox(savedRecord, equipment, companyConfig)
             }
-            if (companyConfig.cloudDriveAutoBackup && companyConfig.cloudDriveFolderUri.isNotBlank()) {
+        }
+        if (companyConfig.cloudDriveAutoBackup && companyConfig.cloudDriveFolderUri.isNotBlank()) {
+            com.safetylog.app.util.PostSaveSync.launch(
+                scope = scope,
+                onSuccess = {
+                    _uiState.update { it.copy(backupPending = false, backupError = null) }
+                },
+                onFailure = { msg ->
+                    _uiState.update {
+                        it.copy(
+                            backupPending = false,
+                            backupError = msg ?: "Cloud backup failed; it will retry automatically."
+                        )
+                    }
+                }
+            ) {
                 _uiState.update { it.copy(backupPending = true, backupError = null) }
-                val backup = try {
-                    engine.backupToCloudDriveFolder(companyConfig.cloudDriveFolderUri)
-                } catch (e: Exception) {
-                    Result.failure(e)
-                }
-                _uiState.update {
-                    it.copy(
-                        backupPending = false,
-                        backupError = backup.exceptionOrNull()?.localizedMessage
-                    )
-                }
+                engine.backupToCloudDriveFolderWithOutbox(companyConfig.cloudDriveFolderUri)
             }
         }
     }
@@ -489,7 +517,8 @@ class InspectionViewModel(
         private val authRepository: AuthRepository,
         private val authorizationRepository: AuthorizationRepository,
         private val teamSyncEngine: TeamSyncEngine? = null,
-        private val reminderManager: InspectionReminderManager? = null
+        private val reminderManager: InspectionReminderManager? = null,
+        private val postSaveScope: CoroutineScope? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -502,7 +531,8 @@ class InspectionViewModel(
                 authRepository = authRepository,
                 authorizationRepository = authorizationRepository,
                 teamSyncEngine = teamSyncEngine,
-                reminderManager = reminderManager
+                reminderManager = reminderManager,
+                postSaveScope = postSaveScope
             ) as T
         }
     }
@@ -511,5 +541,8 @@ class InspectionViewModel(
         /** Standard Free has no Play product to buy; it is only a downgrade/close path. */
         internal fun launchesPlayBillingFlow(tier: SubscriptionTier): Boolean =
             tier != SubscriptionTier.FREE
+
+        /** Pure double-tap guard used by [saveInspection]. */
+        internal fun shouldStartSave(isSaving: Boolean): Boolean = !isSaving
     }
 }

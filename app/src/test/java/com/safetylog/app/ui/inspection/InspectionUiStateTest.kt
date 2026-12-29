@@ -62,6 +62,12 @@ class InspectionUiStateTest {
     }
 
     @Test
+    fun doubleTapSaveGuardRejectsWhenAlreadySaving() {
+        assertTrue(InspectionViewModel.shouldStartSave(isSaving = false))
+        assertFalse(InspectionViewModel.shouldStartSave(isSaving = true))
+    }
+
+    @Test
     fun standardFreeNeverLaunchesPlayBillingFlow() {
         assertFalse(InspectionViewModel.launchesPlayBillingFlow(SubscriptionTier.FREE))
         assertTrue(InspectionViewModel.launchesPlayBillingFlow(SubscriptionTier.AD_FREE))

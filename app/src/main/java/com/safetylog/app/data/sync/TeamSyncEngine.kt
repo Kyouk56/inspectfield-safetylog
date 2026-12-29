@@ -69,6 +69,12 @@ class TeamSyncEngine(
         internal const val OUTBOX_KEY = "dispatch_outbox"
         internal const val MAX_CACHED_EXPORTS = 10
         internal const val CACHE_MAX_AGE_MS = 7L * 24L * 60L * 60L * 1000L
+        internal const val KEY_PENDING_BACKUP_URI = "pending_backup_uri"
+        internal const val KEY_PENDING_BACKUP_ATTEMPTS = "pending_backup_attempts"
+        internal const val MAX_BACKUP_RETRY_ATTEMPTS = 5
+
+        /** Bounded retry: a persistently failing cloud backup is retried at most this many times. */
+        internal fun shouldRetryBackup(attempts: Int): Boolean = attempts < MAX_BACKUP_RETRY_ATTEMPTS
 
         /**
          * Enterprise sync/webhook endpoints must always use TLS and must not target
@@ -711,9 +717,9 @@ class TeamSyncEngine(
     }
 
     /**
-     * Dispatches an inspection and persists a failed delivery in the bounded retry outbox
-     * (deduplicated by the inspection's stable syncId) so it is retried later instead of
-     * being silently dropped. A successful dispatch clears any queued copy for that syncId.
+     * Dispatches an inspection and persists it in the bounded retry outbox BEFORE the network
+     * attempt (write-ahead), so process death or cancellation mid-request can never lose it.
+     * A successful dispatch removes the queued copy for that stable syncId (deduped).
      */
     suspend fun dispatchInspectionWithOutbox(
         inspection: InspectionRecord,
@@ -725,6 +731,7 @@ class TeamSyncEngine(
         }
         val id = inspection.syncId
         val body = buildInspectionWebhookPayload(inspection, equipment, config).toString()
+        enqueueOutboxEntry(id, body)
         val result = postWebhookJson(
             urlString = config.webhookUrl,
             secret = config.webhookSecret,
@@ -734,8 +741,6 @@ class TeamSyncEngine(
         )
         if (result.isSuccess) {
             removeOutboxEntry(id)
-        } else {
-            enqueueOutboxEntry(id, body)
         }
         result
     }
@@ -743,12 +748,16 @@ class TeamSyncEngine(
     /** Number of failed inspection dispatches waiting for retry. */
     fun pendingOutboxCount(): Int = SyncOutboxCodec.list(outboxPrefs.getString(OUTBOX_KEY, null)).size
 
-    internal fun enqueueOutboxEntry(id: String, payloadJson: String) {
+    private fun currentAccountEmail(): String =
+        try { secureStorage.loadUser()?.email.orEmpty() } catch (_: Exception) { "" }
+
+    internal fun enqueueOutboxEntry(id: String, payloadJson: String, owner: String = currentAccountEmail()) {
         val updated = SyncOutboxCodec.enqueue(
             existingJson = outboxPrefs.getString(OUTBOX_KEY, null),
             id = id,
             payloadJson = payloadJson,
-            nowMillis = System.currentTimeMillis()
+            nowMillis = System.currentTimeMillis(),
+            owner = owner
         )
         outboxPrefs.edit().putString(OUTBOX_KEY, updated).apply()
     }
@@ -761,11 +770,20 @@ class TeamSyncEngine(
 
     /**
      * Retries queued inspection dispatches against [config] (the current company webhook).
-     * Successful entries are removed; failures remain queued (bounded). Returns successes.
+     * Entries owned by a different/signed-out account are dropped (never dispatched to the
+     * next account's endpoint). Successful entries are removed; failures remain queued.
      */
     suspend fun retryOutboxDispatches(config: CompanyOAuthConfig): Int = withContext(Dispatchers.IO) {
         if (config.webhookUrl.isBlank()) return@withContext 0
-        val entries = SyncOutboxCodec.list(outboxPrefs.getString(OUTBOX_KEY, null))
+        val currentEmail = currentAccountEmail()
+        // No signed-in account: do not dispatch account-tagged payloads anywhere.
+        if (currentEmail.isBlank()) return@withContext 0
+        val existingRaw = outboxPrefs.getString(OUTBOX_KEY, null)
+        val filtered = SyncOutboxCodec.dropMismatchedOwners(existingRaw, currentEmail)
+        if (filtered != (existingRaw ?: "")) {
+            outboxPrefs.edit().putString(OUTBOX_KEY, filtered).apply()
+        }
+        val entries = SyncOutboxCodec.list(filtered)
         if (entries.isEmpty()) return@withContext 0
         var sent = 0
         for (entry in entries) {
@@ -782,6 +800,64 @@ class TeamSyncEngine(
             }
         }
         sent
+    }
+
+    /** True when a cloud-drive backup failed and is queued for retry. */
+    fun hasPendingBackup(): Boolean =
+        !prefs.getString(KEY_PENDING_BACKUP_URI, null).isNullOrBlank()
+
+    fun pendingBackupAttempts(): Int = prefs.getInt(KEY_PENDING_BACKUP_ATTEMPTS, 0)
+
+    private fun queuePendingBackup(treeUriString: String) {
+        if (treeUriString.isBlank()) return
+        prefs.edit()
+            .putString(KEY_PENDING_BACKUP_URI, treeUriString)
+            .putInt(KEY_PENDING_BACKUP_ATTEMPTS, 0)
+            .apply()
+    }
+
+    private fun clearPendingBackup() {
+        prefs.edit()
+            .remove(KEY_PENDING_BACKUP_URI)
+            .remove(KEY_PENDING_BACKUP_ATTEMPTS)
+            .apply()
+    }
+
+    private fun recordPendingBackupFailure() {
+        val attempts = pendingBackupAttempts() + 1
+        if (shouldRetryBackup(attempts)) {
+            prefs.edit().putInt(KEY_PENDING_BACKUP_ATTEMPTS, attempts).apply()
+        } else {
+            // Bounded: stop retrying a backup that keeps failing (user can retry from Settings).
+            clearPendingBackup()
+        }
+    }
+
+    /**
+     * Cloud backup with a persisted pending marker (write-ahead): a failed or interrupted
+     * backup stays queued and is retried on the next save/startup up to
+     * [MAX_BACKUP_RETRY_ATTEMPTS]. Success clears the marker.
+     */
+    suspend fun backupToCloudDriveFolderWithOutbox(treeUriString: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            if (treeUriString.isBlank()) {
+                return@withContext Result.failure(IllegalArgumentException("No cloud drive folder selected."))
+            }
+            val currentPending = prefs.getString(KEY_PENDING_BACKUP_URI, null)
+            if (currentPending.isNullOrBlank() || currentPending != treeUriString) {
+                queuePendingBackup(treeUriString)
+            }
+            val result = backupToCloudDriveFolder(treeUriString)
+            if (result.isSuccess) clearPendingBackup() else recordPendingBackupFailure()
+            result
+        }
+
+    /** Retries a queued failed cloud backup, if any; returns null when nothing is pending. */
+    suspend fun retryPendingBackupIfAny(): Result<String>? = withContext(Dispatchers.IO) {
+        val uri = prefs.getString(KEY_PENDING_BACKUP_URI, null)?.takeIf { it.isNotBlank() } ?: return@withContext null
+        val result = backupToCloudDriveFolder(uri)
+        if (result.isSuccess) clearPendingBackup() else recordPendingBackupFailure()
+        result
     }
 
     /**

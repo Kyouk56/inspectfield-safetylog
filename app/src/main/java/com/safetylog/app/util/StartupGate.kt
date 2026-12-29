@@ -13,14 +13,18 @@ import kotlinx.coroutines.withTimeoutOrNull
  * Readiness gate the UI waits on while startup (vault init, cached snapshot restore,
  * heavy repository construction) runs on a background coroutine.
  *
- * [markReady] is idempotent. The watchdog does NOT release the gate with unfinished
- * dependencies: on timeout it marks the gate [StartupState.FAILED] so the UI shows a
- * retry/error screen instead of composing screens that would lazily run heavy Keystore
- * work on the main thread. [reset] allows the retry button to start startup again.
+ * All state transitions are synchronized/atomic. Every startup run takes an attempt token
+ * ([startAttempt]); only the latest attempt may publish READY/FAILED and a stale attempt's
+ * completion or watchdog timeout is ignored. On timeout/failure the gate is FAILED (never
+ * READY) so the UI shows a retry/error screen; [startAttempt] from FAILED begins a clean retry.
  */
 internal class StartupGate(val timeoutMs: Long) {
 
     enum class State { LOADING, READY, FAILED }
+
+    private val lock = Any()
+    private var attemptCounter = 0L
+    private var currentAttempt = 0L
 
     private val _state = MutableStateFlow(State.LOADING)
     val state: StateFlow<State> = _state.asStateFlow()
@@ -29,47 +33,101 @@ internal class StartupGate(val timeoutMs: Long) {
     private val _failed = MutableStateFlow(false)
     val failed: StateFlow<Boolean> = _failed.asStateFlow()
 
-    val isReady: Boolean get() = _state.value == State.READY
-    val isFailed: Boolean get() = _state.value == State.FAILED
+    val isReady: Boolean get() = synchronized(lock) { _state.value == State.READY }
+    val isFailed: Boolean get() = synchronized(lock) { _state.value == State.FAILED }
+    val currentAttemptToken: Long get() = synchronized(lock) { currentAttempt }
 
-    /** Marks startup complete. Returns true only on the first LOADING -> READY transition. */
-    fun markReady(): Boolean {
+    private fun publishLocked(newState: State) {
+        _state.value = newState
+        _ready.value = newState == State.READY
+        _failed.value = newState == State.FAILED
+    }
+
+    /**
+     * Begins a startup attempt: allowed for the initial LOADING state (no active attempt yet)
+     * or as a retry from FAILED. Returns the attempt token, or null when startup is already
+     * in flight or READY (a double-tapped Retry cannot spawn a second concurrent attempt).
+     */
+    fun startAttempt(): Long? = synchronized(lock) {
+        when (_state.value) {
+            State.READY -> null
+            State.LOADING -> {
+                if (currentAttempt != 0L) {
+                    null
+                } else {
+                    attemptCounter++
+                    currentAttempt = attemptCounter
+                    currentAttempt
+                }
+            }
+            State.FAILED -> {
+                attemptCounter++
+                currentAttempt = attemptCounter
+                publishLocked(State.LOADING)
+                currentAttempt
+            }
+        }
+    }
+
+    fun isCurrentAttempt(attempt: Long): Boolean = synchronized(lock) {
+        attempt != 0L && attempt == currentAttempt
+    }
+
+    /** Marks the current attempt ready. Returns true only on the first LOADING -> READY transition. */
+    fun markReady(): Boolean = synchronized(lock) { markReadyLocked(currentAttempt) }
+
+    /** Attempt-scoped variant: a stale attempt can never publish READY. */
+    fun markReady(attempt: Long): Boolean = synchronized(lock) {
+        if (attempt == 0L || attempt != currentAttempt) false else markReadyLocked(attempt)
+    }
+
+    private fun markReadyLocked(@Suppress("UNUSED_PARAMETER") attempt: Long): Boolean {
         if (_state.value != State.LOADING) return false
-        _state.value = State.READY
-        _ready.value = true
-        _failed.value = false
+        publishLocked(State.READY)
         return true
     }
 
-    /** Marks startup failed (timeout or initialization error). Only valid while LOADING. */
-    fun markFailed(): Boolean {
+    /** Marks the current attempt failed. Only valid while LOADING; stale attempts are ignored. */
+    fun markFailed(): Boolean = synchronized(lock) { markFailedLocked() }
+
+    fun markFailed(attempt: Long): Boolean = synchronized(lock) {
+        if (attempt == 0L || attempt != currentAttempt) false else markFailedLocked()
+    }
+
+    private fun markFailedLocked(): Boolean {
         if (_state.value != State.LOADING) return false
-        _state.value = State.FAILED
-        _ready.value = false
-        _failed.value = true
+        publishLocked(State.FAILED)
         return true
     }
 
     /** Returns the gate to LOADING after a failure so startup can be retried. */
-    fun reset(): Boolean {
-        if (_state.value != State.FAILED) return false
-        _state.value = State.LOADING
-        _ready.value = false
-        _failed.value = false
-        return true
+    fun reset(): Boolean = synchronized(lock) {
+        if (_state.value != State.FAILED) return@synchronized false
+        publishLocked(State.LOADING)
+        true
     }
 
     /**
-     * Launches the timeout watchdog on [scope]: it completes when startup finishes first,
-     * and otherwise runs [onTimeout] and marks the gate FAILED (never READY). The UI then
-     * shows a retry/error screen rather than composing the nav graph with unbuilt repos.
-     * Cancellation-safe with the scope.
+     * Launches the timeout watchdog on [scope] for [attempt] (defaults to the current
+     * attempt). When the timeout elapses and that attempt is still the active LOADING attempt,
+     * marks the gate FAILED and runs [onTimeout]. A stale watchdog from a superseded attempt
+     * does nothing (it can never fail a newer retry).
      */
-    fun startWatchdog(scope: CoroutineScope, onTimeout: () -> Unit = {}): Job = scope.launch {
-        withTimeoutOrNull(timeoutMs) { state.first { it != State.LOADING } }
-        if (_state.value == State.LOADING) {
-            onTimeout()
-            markFailed()
+    fun startWatchdog(
+        scope: CoroutineScope,
+        attempt: Long = currentAttemptToken,
+        onTimeout: () -> Unit = {}
+    ): Job = scope.launch {
+        val timedOut = withTimeoutOrNull(timeoutMs) { state.first { it != State.LOADING } } == null
+        if (!timedOut) return@launch
+        val fired = synchronized(lock) {
+            if (attempt == currentAttempt && _state.value == State.LOADING) {
+                publishLocked(State.FAILED)
+                true
+            } else {
+                false
+            }
         }
+        if (fired) onTimeout()
     }
 }

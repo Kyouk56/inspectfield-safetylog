@@ -432,12 +432,13 @@ class AuthRepository(
                 if (password.isNullOrBlank()) {
                     return@withContext AuthResult.Error("Inspector password is required.")
                 }
+                // Wipe the previous account's billing/sync state BEFORE the server call:
+                // store() triggers onSnapshotStored (Play query) during sign-in, and it must
+                // run after a reset, not against the old account (matches the Google path).
+                resetAccountStateForSignIn(resolvedEmail)
                 return@withContext when (val result = authorizationRepository.signInWithEmail(resolvedEmail, password)) {
                     is ApiResult.Success -> {
                         val snapshot = result.value
-                        // Server authenticated the new account: wipe any previous account's
-                        // per-account billing state before publishing the new session.
-                        resetAccountStateForSignIn(resolvedEmail)
                         val local = createSandboxUser(
                             displayName = resolvedName,
                             email = resolvedEmail,

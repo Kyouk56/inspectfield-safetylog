@@ -153,7 +153,7 @@ class AuthorizationAutoRefreshTest {
     }
 
     @Test
-    fun rateLimited429RetriesAtTheBaseIntervalWithoutDroppingTheSnapshot() = runTest {
+    fun rateLimited429BacksOffExponentiallyWithoutDroppingTheSnapshot() = runTest {
         var refreshCalls = 0
         var rejected = 0
         val job = backgroundScope.launch {
@@ -169,12 +169,24 @@ class AuthorizationAutoRefreshTest {
             )
         }
 
-        repeat(4) {
-            advanceTimeBy(1_000L)
-            runCurrent()
-        }
-        assertEquals("429 never escalates the backoff", 4, refreshCalls)
-        assertEquals("429 is not a session rejection", 0, rejected)
+        // First refresh at the base interval, then back off 2s, 4s, 8s (capped) instead of
+        // polling at the floor interval during a rate limit.
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(1, refreshCalls)
+        advanceTimeBy(1_999L)
+        runCurrent()
+        assertEquals("429 backs off (no retry before 2s)", 1, refreshCalls)
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(2, refreshCalls)
+        advanceTimeBy(4_000L)
+        runCurrent()
+        assertEquals(3, refreshCalls)
+        advanceTimeBy(8_000L)
+        runCurrent()
+        assertEquals(4, refreshCalls)
+        assertEquals("429 is never a session rejection", 0, rejected)
         job.cancel()
     }
 

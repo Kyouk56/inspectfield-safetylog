@@ -94,4 +94,52 @@ class StartupGateTest {
         assertFalse(gate.isReady)
         assertFalse(gate.isFailed)
     }
+
+    @Test
+    fun attemptTokensPreventStaleCompletionAndDuplicateRetries() = runTest {
+        val gate = StartupGate(timeoutMs = 1_000L)
+        val first = gate.startAttempt()
+        assertTrue(first != null && first > 0L)
+        // A second startAttempt while LOADING is rejected (double-tapped Retry / re-entry).
+        assertEquals("no concurrent attempt while one is loading", null, gate.startAttempt())
+
+        // First attempt wedges and times out -> FAILED.
+        var timeouts = 0
+        gate.startWatchdog(backgroundScope, first!!) { timeouts++ }
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(1, timeouts)
+        assertTrue(gate.isFailed)
+
+        // Retry begins a fresh attempt.
+        val second = gate.startAttempt()
+        assertTrue(second != null && second != first)
+        assertFalse(gate.isFailed)
+        assertFalse(gate.isReady)
+
+        // The stale first attempt's late completion / failure is ignored.
+        assertFalse("stale attempt must not publish READY", gate.markReady(first))
+        assertFalse("stale attempt must not publish FAILED", gate.markFailed(first))
+        assertFalse(gate.isReady)
+        assertFalse(gate.isFailed)
+
+        // A stale watchdog from attempt 1 timing out must not fail attempt 2.
+        val gate2 = StartupGate(timeoutMs = 1_000L)
+        val a1 = gate2.startAttempt()!!
+        val staleWatchdog = gate2.startWatchdog(backgroundScope, a1) {}
+        gate2.markFailed(a1)
+        val a2 = gate2.startAttempt()!!
+        advanceTimeBy(500L)
+        runCurrent()
+        assertFalse("stale watchdog must not fail newer attempt", gate2.isFailed)
+        assertFalse(gate2.isCurrentAttempt(a1))
+        assertTrue(gate2.isCurrentAttempt(a2))
+        staleWatchdog.cancel()
+
+        // Current attempt publishes READY; no further attempts are accepted.
+        assertTrue(gate.markReady(second!!))
+        assertTrue(gate.isReady)
+        assertEquals(null, gate.startAttempt())
+        assertFalse("failed gate cannot go ready from a newer stale token", gate.markReady(first))
+    }
 }

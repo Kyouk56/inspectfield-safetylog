@@ -197,6 +197,14 @@ class TeamSyncEngineTest {
     }
 
     @Test
+    fun backlogRetentionIsBoundedForCloudBackupRetries() {
+        assertTrue(TeamSyncEngine.shouldRetryBackup(0))
+        assertTrue(TeamSyncEngine.shouldRetryBackup(TeamSyncEngine.MAX_BACKUP_RETRY_ATTEMPTS - 1))
+        assertFalse(TeamSyncEngine.shouldRetryBackup(TeamSyncEngine.MAX_BACKUP_RETRY_ATTEMPTS))
+        assertFalse(TeamSyncEngine.shouldRetryBackup(TeamSyncEngine.MAX_BACKUP_RETRY_ATTEMPTS + 3))
+    }
+
+    @Test
     fun packageIncludesInspectorProfileWhenProvided() {
         val profile = com.safetylog.app.data.model.InspectorProfile(
             companyName = "Acme Safety",

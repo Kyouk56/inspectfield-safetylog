@@ -85,7 +85,15 @@ class PlayBillingAndPolicyTest {
         assertTrue("Policy must disclose Android Keystore", content.contains("Android Keystore"))
         assertTrue("Policy must disclose AdMob / Advertising", content.contains("Google Mobile Ads (AdMob)"))
         assertTrue(
-            "Policy must state paid tiers do not initialize the ads SDK",
+            "Policy must state paid tiers request and show no ads",
+            content.contains("paid users see no ads")
+        )
+        assertTrue(
+            "Policy must disclose that the ads SDK may still initialize/optimize on paid tiers",
+            content.contains("even though no ads are requested or shown to paid users")
+        )
+        assertFalse(
+            "Policy must not overclaim that the paid tiers do not initialize the ads SDK",
             content.contains("does not initialize the Google Mobile Ads SDK")
         )
         assertFalse(
@@ -94,7 +102,7 @@ class PlayBillingAndPolicyTest {
         )
         assertTrue("Policy must disclose Google Play Billing", content.contains("Google Play In-App Billing"))
         assertTrue("Policy must disclose Account and Data Deletion", content.contains("Account and Data Deletion"))
-        assertTrue("Policy must disclose Clear All Local Data option", content.contains("Clear All Local Data"))
+        assertTrue("Policy must disclose the Clear Local Data option", content.contains("Clear Local Data"))
     }
 
     @Test
@@ -147,7 +155,15 @@ class PlayBillingAndPolicyTest {
         )
         assertTrue("Hosted HTML must disclose Exact Alarms", htmlContent.contains("android.permission.SCHEDULE_EXACT_ALARM"))
         assertTrue(
-            "Hosted HTML must state paid tiers do not initialize the ads SDK",
+            "Hosted HTML must state paid tiers request and show no ads",
+            htmlContent.contains("paid users see no ads")
+        )
+        assertTrue(
+            "Hosted HTML must disclose that the ads SDK may still initialize/optimize on paid tiers",
+            htmlContent.contains("even though no ads are requested or shown to paid users")
+        )
+        assertFalse(
+            "Hosted HTML must not overclaim that the paid tiers do not initialize the ads SDK",
             htmlContent.contains("does not initialize the Google Mobile Ads SDK")
         )
         assertFalse(

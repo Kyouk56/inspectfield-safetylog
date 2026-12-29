@@ -19,7 +19,9 @@ data class AuthorizationSnapshot(
     val paymentStatus: PaymentStatus,
     val seats: Int,
     val team: List<TeamMember>,
-    val expiresAtEpochSeconds: Long
+    val expiresAtEpochSeconds: Long,
+    /** `iat` claim (epoch seconds); 0 when the server omitted it. Used to reject out-of-order stores. */
+    val issuedAtEpochSeconds: Long = 0L
 ) {
     val isExpired: Boolean
         get() = expiresAtEpochSeconds * 1000L <= System.currentTimeMillis()
@@ -74,7 +76,8 @@ data class AuthorizationSnapshot(
                         .getOrDefault(PaymentStatus.CANCELLED),
                     seats = payload.optInt("seats", 1).coerceAtLeast(1),
                     team = team,
-                    expiresAtEpochSeconds = payload.getLong("exp")
+                    expiresAtEpochSeconds = payload.getLong("exp"),
+                    issuedAtEpochSeconds = payload.optLong("iat", 0L)
                 )
             }.getOrNull()
         }

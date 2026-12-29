@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
 import com.android.billingclient.api.*
+import com.safetylog.app.BuildConfig
 import com.safetylog.app.util.ServerAuthorization
 import com.safetylog.app.util.TestControls
 import com.safetylog.app.data.auth.CompanyOAuthProvider
@@ -24,24 +25,33 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * How a recognised Play purchase's acknowledgement is handled:
- *  - [ACKNOWLEDGE_NOW]: debug/local builds acknowledge immediately (Play refunds purchases
- *    left unacknowledged for three days).
- *  - [DEFER_UNTIL_VERIFIED]: release-like builds wait for the authorization server verdict,
- *    so a purchase the server authoritatively rejects stays unacknowledged and Play
- *    auto-refunds it.
+ *  - [ACKNOWLEDGE_NOW]: debug builds acknowledge immediately (Play refunds purchases left
+ *    unacknowledged for three days, and debug testers have no server verdict to wait for).
+ *  - [DEFER_UNTIL_VERIFIED]: release builds with the authorization server wait for its
+ *    verdict, so a purchase the server authoritatively rejects stays unacknowledged and
+ *    Play auto-refunds it.
  *  - [DO_NOT_ACKNOWLEDGE]: unrecognised or already-acknowledged purchase; nothing to do.
  */
 internal enum class AcknowledgementPlan { ACKNOWLEDGE_NOW, DEFER_UNTIL_VERIFIED, DO_NOT_ACKNOWLEDGE }
 
-/** A server-rejected purchase remembered across process death: SKU plus rejection time. */
-private data class RejectedTokenRecord(val sku: String, val rejectedAtMs: Long)
+/**
+ * A server-rejected purchase remembered across process death: SKU, rejection time and the
+ * account scope it was rejected for (a rejection under one app account must never block
+ * the legitimate owner of the same Play purchase on the same device).
+ */
+private data class RejectedTokenRecord(
+    val tokenHash: String,
+    val sku: String,
+    val rejectedAtMs: Long,
+    val account: String
+)
 
 class BillingRepository private constructor(
     private val context: Context?,
     private val prefs: SharedPreferences,
     private val debugMode: Boolean = TestControls.isEnabled,
     private val secureStorage: SecureTokenStorage? = null,
-    private val deferAcknowledgement: Boolean = ServerAuthorization.isConfigured && !TestControls.isEnabled,
+    private val deferAcknowledgement: Boolean = defaultDeferAcknowledgement(),
     initialOnPurchaseVerified: ((productId: String, purchaseToken: String) -> Unit)? = null,
     initialObfuscatedAccountIdProvider: (() -> String?)? = null,
     private val nowMs: () -> Long = { System.currentTimeMillis() }
@@ -85,7 +95,7 @@ class BillingRepository private constructor(
         context.getSharedPreferences("safetylog_prefs", Context.MODE_PRIVATE),
         TestControls.isEnabled,
         secureStorage,
-        ServerAuthorization.isConfigured && !TestControls.isEnabled,
+        defaultDeferAcknowledgement(),
         onPurchaseVerified,
         obfuscatedAccountIdProvider
     )
@@ -129,7 +139,7 @@ class BillingRepository private constructor(
     private val _paymentStatus = MutableStateFlow(loadInitialPaymentStatus())
     val paymentStatus: StateFlow<PaymentStatus> = _paymentStatus.asStateFlow()
 
-    private val _enterpriseSeats = MutableStateFlow(prefs.getInt(KEY_ENTERPRISE_SEATS, 5).coerceAtLeast(1))
+    private val _enterpriseSeats = MutableStateFlow(prefs.getInt(KEY_ENTERPRISE_SEATS, DEFAULT_ENTERPRISE_SEATS).coerceAtLeast(1))
     val enterpriseSeats: StateFlow<Int> = _enterpriseSeats.asStateFlow()
 
     private val _hasOneTimeAdFree = MutableStateFlow(
@@ -196,6 +206,11 @@ class BillingRepository private constructor(
     // Product type ("subs"/"inapp") of each missing-snapshot token so an OK Play query for
     // one product type only consumes the work that query could have re-delivered.
     private val missingSnapshotProductType: ConcurrentHashMap<String, String> = ConcurrentHashMap()
+    // Tokens whose verification ended inconclusive (KEEP: 401/429/5xx/Network/...): even
+    // though the purchase was acknowledged, the next stored signed snapshot must re-query
+    // Play so a paying customer is not stuck on a FREE snapshot until process restart.
+    private val needsReverifyTokens: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val needsReverifyProductType: ConcurrentHashMap<String, String> = ConcurrentHashMap()
     // In-process retry bookkeeping for inconclusive verifications: attempts consumed per
     // token and when the next scheduled retry becomes due.
     private val verificationAttempts: ConcurrentHashMap<String, Int> = ConcurrentHashMap()
@@ -213,9 +228,9 @@ class BillingRepository private constructor(
     private val ackSentAtMs: ConcurrentHashMap<String, Long> = ConcurrentHashMap()
     // Tokens the authorization server authoritatively rejected: Play keeps re-delivering
     // the unacknowledged purchase, which must not re-apply the rejected grant. Tracked for
-    // this process as raw tokens and across process death as SHA-256 hashes (never the raw
-    // token) with SKU + rejection time in plain prefs.
-    private val rejectedTokens: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    // this process as raw token -> account scopes that rejected it, and across process death
+    // as SHA-256 hashes (never the raw token) with SKU + time + account scope in plain prefs.
+    private val rejectedTokens: ConcurrentHashMap<String, MutableSet<String>> = ConcurrentHashMap()
     private val rejectedTokenRecords: ConcurrentHashMap<String, RejectedTokenRecord> =
         loadRejectedTokenRecords()
     // Rejection records are written from the verification coroutine (IO) and pruned from
@@ -240,6 +255,8 @@ class BillingRepository private constructor(
     }
 
     init {
+        // Legacy builds wrote the raw Play purchase token into plaintext prefs; never keep it.
+        if (prefs.contains(KEY_LEGACY_PURCHASE_TOKEN)) prefs.edit().remove(KEY_LEGACY_PURCHASE_TOKEN).apply()
         if (pruneExpiredRejectedTokens(nowMs())) persistRejectedTokenRecords()
         startBillingConnection()
         recalculateEntitlements()
@@ -684,10 +701,6 @@ class BillingRepository private constructor(
             // isAdFreePurchase && hasHigherActiveTier: keep active higher tier; do not downgrade.
         }
 
-        try {
-            prefs.edit().putString(KEY_PURCHASE_TOKEN, purchaseToken).apply()
-        } catch (_: Exception) {}
-
         // Every recognised purchase is routed through server verification, including an
         // AD_FREE purchase made while a higher tier is active: the server has to record
         // the lifetime licence so the deferred purchase is acknowledged (Play auto-refunds
@@ -843,6 +856,7 @@ class BillingRepository private constructor(
         if (purchaseToken.isBlank()) return
         verifiedTokens.add(purchaseToken)
         verificationRequestedTokens.remove(purchaseToken)
+        clearSnapshotDependentWorkFor(purchaseToken)
         clearVerificationRetryState(purchaseToken)
     }
 
@@ -855,16 +869,42 @@ class BillingRepository private constructor(
     /** Test seam: tokens whose verification is waiting on a signed snapshot. */
     internal fun missingSnapshotPurchaseTokens(): Set<String> = missingSnapshotTokens.toSet()
 
-    /** Test seam: tokens the authorization server rejected in this process. */
-    internal fun rejectedPurchaseTokens(): Set<String> = rejectedTokens.toSet()
+    /** Test seam: tokens the authorization server rejected for the signed-in account in this process. */
+    internal fun rejectedPurchaseTokens(): Set<String> {
+        val account = currentAccountScope()
+        return rejectedTokens.filterValues { account in it }.keys.toSet()
+    }
 
     /** Test seam: tokens already sent for verification in this process. */
     internal fun verificationRequestedTokensSnapshot(): Set<String> = verificationRequestedTokens.toSet()
 
-    /** Tokens rejected by the server in this process OR a previous one (persisted hashes). */
-    internal fun isRejectedToken(purchaseToken: String): Boolean =
-        purchaseToken in rejectedTokens ||
-            rejectedTokenRecords.containsKey(hashPurchaseToken(purchaseToken))
+    /** Test seam: tokens awaited for re-verification after an inconclusive (KEEP) verdict. */
+    internal fun needsReverifyPurchaseTokens(): Set<String> = needsReverifyTokens.toSet()
+
+    /** Account scope a rejection record is keyed under: the Play obfuscated account id, or "anon". */
+    private fun currentAccountScope(): String =
+        obfuscatedAccountIdProvider?.invoke()?.trim()?.takeIf { it.isNotBlank() } ?: ANONYMOUS_ACCOUNT
+
+    private fun rejectionKey(purchaseToken: String, account: String = currentAccountScope()): String =
+        "$account|${hashPurchaseToken(purchaseToken)}"
+
+    /**
+     * Tokens rejected by the server for the CURRENT account in this process, or a previous
+     * one (persisted hash records are account-scoped, so another account's rejection can
+     * never block the purchase's legitimate owner on the same device).
+     */
+    internal fun isRejectedToken(purchaseToken: String): Boolean {
+        val account = currentAccountScope()
+        if (rejectedTokens[purchaseToken]?.contains(account) == true) return true
+        return rejectedTokenRecords.containsKey(rejectionKey(purchaseToken, account))
+    }
+
+    /** Records an in-process rejection of [purchaseToken] under the current account scope. */
+    private fun rememberRejectedInMemory(purchaseToken: String) {
+        rejectedTokens
+            .computeIfAbsent(purchaseToken) { ConcurrentHashMap.newKeySet() }
+            .add(currentAccountScope())
+    }
 
     /**
      * Records an authoritative server rejection of [purchaseToken] and rolls back only the
@@ -879,12 +919,11 @@ class BillingRepository private constructor(
      */
     fun recordVerificationRejection(purchaseToken: String, productId: String) {
         if (purchaseToken.isBlank()) return
-        rejectedTokens.add(purchaseToken)
+        rememberRejectedInMemory(purchaseToken)
         pendingAckTokens.remove(purchaseToken)
         verificationRequestedTokens.remove(purchaseToken)
         verifiedTokens.remove(purchaseToken)
-        missingSnapshotTokens.remove(purchaseToken)
-        missingSnapshotProductType.remove(purchaseToken)
+        clearSnapshotDependentWorkFor(purchaseToken)
         clearVerificationRetryState(purchaseToken)
         if (productId.isNotBlank()) trackTokenSku(purchaseToken, productId)
         val sku = productId.ifBlank { trackedSkuByToken[purchaseToken].orEmpty() }
@@ -927,6 +966,7 @@ class BillingRepository private constructor(
         if (purchaseToken.isBlank()) return null
         if (isRejectedToken(purchaseToken)) return null
         verificationRequestedTokens.remove(purchaseToken)
+        markPurchaseNeedsReverify(purchaseToken)
         val attempt = verificationAttempts.merge(purchaseToken, 1, Int::plus) ?: 1
         val delayMs = verificationRetryDelayMs(attempt)
         if (delayMs == null) {
@@ -965,11 +1005,38 @@ class BillingRepository private constructor(
     }
 
     /**
-     * True when any Play purchase verification is waiting on a signed snapshot. Peeks only:
-     * the work is consumed by [onQueryPurchasesResponse] when a Play query actually answers
-     * OK, so a disconnected/outage query leaves it armed for the next snapshot or retry.
+     * Records that a purchase's verification ended inconclusive (KEEP) even though it was
+     * acknowledged: the next stored signed snapshot re-queries Play so the purchase is
+     * re-verified with the fresh snapshot rather than staying locked to an old decision.
      */
-    internal fun hasSnapshotDependentWork(): Boolean = missingSnapshotTokens.isNotEmpty()
+    fun markPurchaseNeedsReverify(purchaseToken: String) {
+        if (purchaseToken.isBlank()) return
+        if (isRejectedToken(purchaseToken)) return
+        if (purchaseToken in verifiedTokens) return
+        needsReverifyTokens.add(purchaseToken)
+        val sku = trackedSkuByToken[purchaseToken]
+        if (!sku.isNullOrBlank()) {
+            needsReverifyProductType[purchaseToken] = productTypeForSku(sku)
+        }
+    }
+
+    /** Drops snapshot-dependent bookkeeping for a token that reached a terminal verdict. */
+    private fun clearSnapshotDependentWorkFor(purchaseToken: String) {
+        missingSnapshotTokens.remove(purchaseToken)
+        missingSnapshotProductType.remove(purchaseToken)
+        needsReverifyTokens.remove(purchaseToken)
+        needsReverifyProductType.remove(purchaseToken)
+    }
+
+    /**
+     * True when any Play purchase verification is waiting on a signed snapshot: a token
+     * that could not be verified at all (missing snapshot) or one whose verified verdict
+     * was inconclusive (KEEP) and must be re-queried once a snapshot is (re)stored. Peeks
+     * only: the work is consumed by [onQueryPurchasesResponse] when a Play query actually
+     * answers OK, so a disconnected/outage query leaves it armed for the next snapshot.
+     */
+    internal fun hasSnapshotDependentWork(): Boolean =
+        missingSnapshotTokens.isNotEmpty() || needsReverifyTokens.isNotEmpty()
 
     /**
      * Consumes snapshot-dependent work after a Play purchases query for [productType]
@@ -979,15 +1046,22 @@ class BillingRepository private constructor(
      * for their own query. Returns true when any work was consumed.
      */
     internal fun consumeSnapshotDependentWork(productType: String? = null): Boolean {
-        val waiting = missingSnapshotTokens.filter { token ->
+        val waitingMissing = missingSnapshotTokens.filter { token ->
             productType == null ||
                 missingSnapshotProductType[token]?.let { it == productType } ?: true
         }
-        if (waiting.isEmpty()) return false
-        waiting.forEach { token ->
-            missingSnapshotTokens.remove(token)
-            missingSnapshotProductType.remove(token)
+        val waitingReverify = needsReverifyTokens.filter { token ->
+            productType == null ||
+                needsReverifyProductType[token]?.let { it == productType } ?: true
+        }
+        if (waitingMissing.isEmpty() && waitingReverify.isEmpty()) return false
+        waitingMissing.forEach { token ->
+            clearSnapshotDependentWorkFor(token)
             clearVerificationRetryState(token)
+        }
+        waitingReverify.forEach { token ->
+            needsReverifyTokens.remove(token)
+            needsReverifyProductType.remove(token)
         }
         return true
     }
@@ -1028,19 +1102,22 @@ class BillingRepository private constructor(
         return true
     }
 
-    /** Persists the hash-only rejection record for [purchaseToken] (raw tokens never stored). */
+    /** Persists the hash-only, account-scoped rejection record for [purchaseToken]. */
     private fun rememberRejectedToken(purchaseToken: String, sku: String, now: Long) {
         synchronized(rejectedTokenLock) {
             var changed = pruneExpiredRejectedTokens(now)
             if (sku.isNotBlank()) {
-                rejectedTokenRecords[hashPurchaseToken(purchaseToken)] = RejectedTokenRecord(sku, now)
+                val account = currentAccountScope()
+                val tokenHash = hashPurchaseToken(purchaseToken)
+                rejectedTokenRecords["$account|$tokenHash"] =
+                    RejectedTokenRecord(tokenHash, sku, now, account)
                 changed = true
             }
             if (changed) persistRejectedTokenRecords()
         }
     }
 
-    /** Loads the persisted hash-only rejection records; malformed entries are ignored. */
+    /** Loads the persisted hash-only rejection records; malformed/legacy entries are ignored. */
     private fun loadRejectedTokenRecords(): ConcurrentHashMap<String, RejectedTokenRecord> {
         val loaded = ConcurrentHashMap<String, RejectedTokenRecord>()
         val raw = prefs.getString(KEY_REJECTED_PURCHASE_TOKENS, null) ?: return loaded
@@ -1049,10 +1126,11 @@ class BillingRepository private constructor(
             for (i in 0 until array.length()) {
                 val obj = array.optJSONObject(i) ?: continue
                 val hash = obj.optString("hash", "")
+                val account = obj.optString("account", "").trim()
                 val sku = obj.optString("sku", "")
                 val rejectedAt = obj.optLong("rejectedAtMs", 0L)
-                if (!TOKEN_HASH_PATTERN.matches(hash) || sku.isBlank() || rejectedAt <= 0L) continue
-                loaded[hash] = RejectedTokenRecord(sku, rejectedAt)
+                if (!TOKEN_HASH_PATTERN.matches(hash) || account.isBlank() || sku.isBlank() || rejectedAt <= 0L) continue
+                loaded["$account|$hash"] = RejectedTokenRecord(hash, sku, rejectedAt, account)
             }
         } catch (_: Exception) {
             // Corrupt payload: start empty rather than block billing state.
@@ -1068,10 +1146,11 @@ class BillingRepository private constructor(
                 return
             }
             val array = JSONArray()
-            for ((hash, record) in rejectedTokenRecords.toSortedMap()) {
+            for ((_, record) in rejectedTokenRecords.toSortedMap()) {
                 array.put(
                     JSONObject()
-                        .put("hash", hash)
+                        .put("hash", record.tokenHash)
+                        .put("account", record.account)
                         .put("sku", record.sku)
                         .put("rejectedAtMs", record.rejectedAtMs)
                 )
@@ -1082,17 +1161,23 @@ class BillingRepository private constructor(
 
     /** Drops rejection records past the retention window; true when any were removed. */
     private fun pruneExpiredRejectedTokens(now: Long): Boolean {
-        val expiredHashes = mutableSetOf<String>()
+        val expiredKeys = mutableSetOf<String>()
         val iterator = rejectedTokenRecords.entries.iterator()
         while (iterator.hasNext()) {
-            val (hash, record) = iterator.next()
+            val (key, record) = iterator.next()
             if (now - record.rejectedAtMs > REJECTED_TOKEN_RETENTION_MS) {
                 iterator.remove()
-                expiredHashes += hash
+                expiredKeys += key
             }
         }
-        if (expiredHashes.isEmpty()) return false
-        rejectedTokens.removeAll { hashPurchaseToken(it) in expiredHashes }
+        if (expiredKeys.isEmpty()) return false
+        val tokens = rejectedTokens.entries.iterator()
+        while (tokens.hasNext()) {
+            val (token, accounts) = tokens.next()
+            val hash = hashPurchaseToken(token)
+            accounts.removeAll { account -> "$account|$hash" in expiredKeys }
+            if (accounts.isEmpty()) tokens.remove()
+        }
         return true
     }
 
@@ -1129,8 +1214,7 @@ class BillingRepository private constructor(
             pendingAckTokens.remove(token)
             verificationRequestedTokens.remove(token)
             verifiedTokens.remove(token)
-            missingSnapshotTokens.remove(token)
-            missingSnapshotProductType.remove(token)
+            clearSnapshotDependentWorkFor(token)
             rejectedTokens.remove(token)
             verificationAttempts.remove(token)
             verificationNextRetryAtMs.remove(token)
@@ -1139,16 +1223,25 @@ class BillingRepository private constructor(
             ackSentAtMs.remove(token)
         }
         val presentHashes = presentTokens.mapTo(HashSet()) { hashPurchaseToken(it) }
+        val account = currentAccountScope()
         synchronized(rejectedTokenLock) {
             var changed = pruneExpiredRejectedTokens(nowMs())
             val records = rejectedTokenRecords.entries.iterator()
             while (records.hasNext()) {
-                val (hash, record) = records.next()
+                val (_, record) = records.next()
+                // Only the current account's Play answer is evidence about its own rejections.
+                if (record.account != account) continue
                 if (productTypeForSku(record.sku) != productType) continue
-                if (hash in presentHashes) continue
+                if (record.tokenHash in presentHashes) continue
                 if (record.rejectedAtMs >= pruneCutoff) continue
                 records.remove()
-                rejectedTokens.removeAll { hashPurchaseToken(it) == hash }
+                val tokenEntries = rejectedTokens.entries.iterator()
+                while (tokenEntries.hasNext()) {
+                    val (token, scopes) = tokenEntries.next()
+                    if (hashPurchaseToken(token) != record.tokenHash) continue
+                    scopes.remove(account)
+                    if (scopes.isEmpty()) tokenEntries.remove()
+                }
                 changed = true
             }
             if (changed) persistRejectedTokenRecords()
@@ -1302,6 +1395,70 @@ class BillingRepository private constructor(
         recalculateEntitlements()
     }
 
+    /**
+     * Wipes every per-account billing artifact from this device on sign-out or when the
+     * signed-in account changes: tier/payment status, lifetime ad-free flag, seats, the
+     * encrypted team roster, company OAuth / webhook configuration, stored purchase-token
+     * rejections and all in-flight purchase verification / acknowledgement work. App-global
+     * preferences (theme etc.), the local equipment/inspection database and the inspector
+     * profile row are deliberately NOT touched: they are device-local data shared by whoever
+     * uses this device, not account billing state, and the app has no per-account data
+     * separation for them.
+     */
+    fun resetAccountState() {
+        try {
+            prefs.edit()
+                .remove(KEY_SUBSCRIPTION_TIER)
+                .remove(KEY_PAYMENT_STATUS)
+                .remove(KEY_ONE_TIME_AD_FREE)
+                .remove(KEY_IS_PRO)
+                .remove(KEY_ENTERPRISE_SEATS)
+                .remove(KEY_LEGACY_PURCHASE_TOKEN)
+                .remove(KEY_REJECTED_PURCHASE_TOKENS)
+                .remove(KEY_TEAM_MEMBERS)
+                .remove(KEY_COMPANY_NAME)
+                .remove(KEY_COMPANY_DOMAIN)
+                .remove(KEY_COMPANY_PROVIDER)
+                .remove(KEY_COMPANY_TENANT)
+                .remove(KEY_COMPANY_CLIENT_ID)
+                .remove(KEY_COMPANY_SSO_URL)
+                .remove(KEY_COMPANY_ENFORCE_DOMAIN)
+                .remove(KEY_COMPANY_IS_CONFIGURED)
+                .remove(KEY_COMPANY_WEBHOOK_URL)
+                .remove(KEY_COMPANY_WEBHOOK_SECRET)
+                .remove(KEY_COMPANY_WEBHOOK_AUTO)
+                .remove(KEY_COMPANY_DRIVE_URI)
+                .remove(KEY_COMPANY_DRIVE_NAME)
+                .remove(KEY_COMPANY_DRIVE_AUTO)
+                .apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to clear persisted account billing state", e)
+        }
+        _currentTier.value = SubscriptionTier.FREE
+        _paymentStatus.value = PaymentStatus.ACTIVE
+        _enterpriseSeats.value = DEFAULT_ENTERPRISE_SEATS
+        _hasOneTimeAdFree.value = false
+        _companyOAuthConfig.value = CompanyOAuthConfig()
+        _teamMembers.value = emptyList()
+        synchronized(rejectedTokenLock) { rejectedTokenRecords.clear() }
+        rejectedTokens.clear()
+        verifiedTokens.clear()
+        verificationRequestedTokens.clear()
+        pendingAckTokens.clear()
+        missingSnapshotTokens.clear()
+        missingSnapshotProductType.clear()
+        needsReverifyTokens.clear()
+        needsReverifyProductType.clear()
+        verificationAttempts.clear()
+        verificationNextRetryAtMs.clear()
+        ackAttempts.clear()
+        ackNextRetryAtMs.clear()
+        ackSentAtMs.clear()
+        trackedSkuByToken.clear()
+        trackedAtByToken.clear()
+        recalculateEntitlements()
+    }
+
     fun saveCompanyOAuthConfig(config: CompanyOAuthConfig) {
         val secretToStore = if (config.webhookSecret.isBlank()) {
             ""
@@ -1447,8 +1604,22 @@ class BillingRepository private constructor(
         private const val TAG = "BillingRepository"
         private const val MAX_RECONNECT_ATTEMPTS = 5
         private const val MAX_ENTERPRISE_SEATS = 100_000
+        private const val DEFAULT_ENTERPRISE_SEATS = 5
         private const val PRODUCT_TYPE_SUBS = "subs"
         private const val PRODUCT_TYPE_INAPP = "inapp"
+        private const val ANONYMOUS_ACCOUNT = "anon"
+
+        /**
+         * Play acknowledgement deferral: only release builds configured with the
+         * authorization server wait for a server verdict before acknowledging. Debug builds
+         * acknowledge immediately (Play auto-refunds purchases left unacknowledged after
+         * three days, and a signed-out debug tester never reaches a server verdict).
+         */
+        internal fun defaultDeferAcknowledgement(
+            debugBuild: Boolean = BuildConfig.DEBUG,
+            serverConfigured: Boolean = ServerAuthorization.isConfigured,
+            testControlsEnabled: Boolean = TestControls.isEnabled
+        ): Boolean = !debugBuild && serverConfigured && !testControlsEnabled
 
         const val SKU_AD_FREE = "safetylog_adfree_299"
         const val SKU_INDIVIDUAL_PRO = "safetylog_pro_monthly_99"
@@ -1530,7 +1701,8 @@ class BillingRepository private constructor(
         private const val KEY_PAYMENT_STATUS = "safetylog_payment_status"
         private const val KEY_ONE_TIME_AD_FREE = "safetylog_one_time_ad_free"
         private const val KEY_ENTERPRISE_SEATS = "safetylog_enterprise_seats"
-        private const val KEY_PURCHASE_TOKEN = "safetylog_active_purchase_token"
+        // Write-only legacy key: raw Play purchase token used to be stored in plaintext prefs.
+        private const val KEY_LEGACY_PURCHASE_TOKEN = "safetylog_active_purchase_token"
         private const val KEY_REJECTED_PURCHASE_TOKENS = "safetylog_rejected_purchase_tokens"
         private const val KEY_TEAM_MEMBERS = "safetylog_team_members"
 

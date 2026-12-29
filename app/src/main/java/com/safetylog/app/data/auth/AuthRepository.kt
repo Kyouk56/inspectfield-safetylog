@@ -3,6 +3,7 @@ package com.safetylog.app.data.auth
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
@@ -35,6 +36,13 @@ class AuthRepository(
 
     private val _currentUser = MutableStateFlow<AuthUser?>(null)
     val currentUser: StateFlow<AuthUser?> = _currentUser.asStateFlow()
+
+    /**
+     * Invoked whenever the local account identity is cleared or switched (sign-out, or a
+     * sign-in that replaces a different signed-in account). The app wires this to wipe the
+     * previous account's per-account billing/team/webhook state from the device.
+     */
+    var onAccountStateReset: (() -> Unit)? = null
 
     private val _assignedRole = MutableStateFlow(UserRole.USER)
     val assignedRole: StateFlow<UserRole> = _assignedRole.asStateFlow()
@@ -173,6 +181,7 @@ class AuthRepository(
         try {
             val resolvedName = fallbackDisplayName?.takeIf { it.isNotBlank() } ?: "Safety Inspector"
             val resolvedEmail = fallbackEmail?.takeIf { it.isNotBlank() } ?: "demo.inspector@safetylog.app"
+            resetAccountStateForSignIn(resolvedEmail)
             authorizationRepository?.clear()
             val user = createSandboxUser(
                 displayName = resolvedName,
@@ -232,22 +241,28 @@ class AuthRepository(
             val resolvedName = fallbackDisplayName?.takeIf { it.isNotBlank() } ?: "Safety Inspector"
             val resolvedEmail = fallbackEmail?.takeIf { it.isNotBlank() } ?: "inspector@safetylog.app"
 
-            if (isSandboxMode() || effectiveClientId.isNullOrBlank()) {
-                authorizationRepository?.clear()
-                val user = createSandboxUser(
-                    displayName = resolvedName,
-                    email = resolvedEmail,
-                    provider = AuthProvider.GOOGLE
-                )
-                secureStorage.saveUser(user)
-                _currentUser.value = user
-                // Keep the role flow in sync with currentUser, as every other sign-in path does.
-                _assignedRole.value = user.role
-                AuthResult.Success(user)
-            } else {
-                signInWithGoogleLive(
+            when (resolveGoogleSignInMode(isSandboxMode(), effectiveClientId, ServerAuthorization.isConfigured)) {
+                GoogleSignInMode.UNAVAILABLE ->
+                    // A server-authoritative build with no Web Client ID must not fail open
+                    // into an unverified local session.
+                    AuthResult.Error("Google Sign-In is not configured for this build (missing Google Web Client ID).")
+                GoogleSignInMode.SANDBOX_FALLBACK -> {
+                    resetAccountStateForSignIn(resolvedEmail)
+                    authorizationRepository?.clear()
+                    val user = createSandboxUser(
+                        displayName = resolvedName,
+                        email = resolvedEmail,
+                        provider = AuthProvider.GOOGLE
+                    )
+                    secureStorage.saveUser(user)
+                    _currentUser.value = user
+                    // Keep the role flow in sync with currentUser, as every other sign-in path does.
+                    _assignedRole.value = user.role
+                    AuthResult.Success(user)
+                }
+                GoogleSignInMode.LIVE -> signInWithGoogleLive(
                     hostContext = context,
-                    effectiveClientId = effectiveClientId,
+                    effectiveClientId = effectiveClientId.orEmpty(),
                     resolvedName = resolvedName,
                     resolvedEmail = resolvedEmail
                 )
@@ -342,6 +357,9 @@ class AuthRepository(
                 // signed decision. If the server cannot verify the session, do not leave an
                 // unverified session pretending to be signed in.
                 if (ServerAuthorization.isConfigured && authorizationRepository != null) {
+                    // Switching from a different signed-in account must not carry its
+                    // billing/roster/webhook state into the new session.
+                    resetAccountStateForSignIn(userEmail)
                     when (val result = authorizationRepository.exchange(googleIdToken, rawNonce)) {
                         is ApiResult.Success -> {
                             val authoritativeRole = result.value.role
@@ -352,29 +370,21 @@ class AuthRepository(
                             AuthResult.Success(updated)
                         }
                         is ApiResult.HttpError -> {
-                            secureStorage.clearUser()
-                            authorizationRepository.clear()
-                            _currentUser.value = null
-                            _assignedRole.value = UserRole.USER
+                            clearLocalSession()
                             AuthResult.Error("Authorization server rejected sign-in (HTTP ${result.code}): ${result.message}")
                         }
                         is ApiResult.NetworkError -> {
-                            secureStorage.clearUser()
-                            authorizationRepository.clear()
-                            _currentUser.value = null
-                            _assignedRole.value = UserRole.USER
+                            clearLocalSession()
                             AuthResult.Error("Could not verify sign-in with the authorization server: ${result.error.message ?: "network error"}")
                         }
                         is ApiResult.InvalidResponse -> {
-                            secureStorage.clearUser()
-                            authorizationRepository.clear()
-                            _currentUser.value = null
-                            _assignedRole.value = UserRole.USER
+                            clearLocalSession()
                             AuthResult.Error("Authorization server returned an invalid response; sign-in was not verified.")
                         }
                     }
                 } else {
                     // Local/non-server mode: persist the session.
+                    resetAccountStateForSignIn(userEmail)
                     secureStorage.saveUser(user)
                     _currentUser.value = user
                     _assignedRole.value = user.role
@@ -425,6 +435,9 @@ class AuthRepository(
                 return@withContext when (val result = authorizationRepository.signInWithEmail(resolvedEmail, password)) {
                     is ApiResult.Success -> {
                         val snapshot = result.value
+                        // Server authenticated the new account: wipe any previous account's
+                        // per-account billing state before publishing the new session.
+                        resetAccountStateForSignIn(resolvedEmail)
                         val local = createSandboxUser(
                             displayName = resolvedName,
                             email = resolvedEmail,
@@ -442,6 +455,7 @@ class AuthRepository(
                 }
             }
 
+            resetAccountStateForSignIn(resolvedEmail)
             authorizationRepository?.clear()
             val user = createSandboxUser(
                 displayName = resolvedName,
@@ -471,6 +485,7 @@ class AuthRepository(
         }
         _isLoading.value = true
         try {
+            resetAccountStateForSignIn(email)
             authorizationRepository?.clear()
             val user = createSandboxUser(
                 displayName = displayName,
@@ -503,6 +518,7 @@ class AuthRepository(
         try {
             val cleanDomain = companyDomain.trim().lowercase().removePrefix("@")
             val email = "auditor@$cleanDomain"
+            resetAccountStateForSignIn(email)
             authorizationRepository?.clear()
             val user = createSandboxUser(
                 displayName = officerName.ifBlank { "Corporate Safety Inspector" },
@@ -545,20 +561,14 @@ class AuthRepository(
                 }
             )
         } else {
-            InspectorProfile(
-                id = 1,
-                companyName = "InspectField Safety Services",
-                inspectorName = user.displayName.ifBlank { "Safety Inspector" },
-                certificationNumber = "OSHA/NFPA Certified",
-                contactEmail = user.email.ifBlank { "" },
-                contactPhone = ""
-            )
+            defaultInspectorProfile(user)
         }
         profileDao.upsertProfile(updatedProfile)
     }
 
     /**
-     * Securely revokes session, clears encrypted tokens, and signs out
+     * Securely revokes session, clears encrypted tokens, wipes the previous account's
+     * billing/team/webhook state, and signs out.
      */
     suspend fun signOut() = withContext(Dispatchers.IO) {
         refreshAuthConfig()
@@ -567,13 +577,37 @@ class AuthRepository(
             try {
                 credentialManager.clearCredentialState(ClearCredentialStateRequest())
             } catch (_: Exception) {}
-            secureStorage.clearUser()
-            authorizationRepository?.clear()
-            _currentUser.value = null
-            _assignedRole.value = UserRole.USER
+            clearLocalSession()
         } finally {
             _isLoading.value = false
         }
+    }
+
+    /** Clears the local session/snapshot and wipes the previous account's billing state. */
+    private fun clearLocalSession() {
+        secureStorage.clearUser()
+        authorizationRepository?.clear()
+        _currentUser.value = null
+        _assignedRole.value = UserRole.USER
+        invokeAccountStateReset()
+    }
+
+    private fun invokeAccountStateReset() {
+        try {
+            onAccountStateReset?.invoke()
+        } catch (e: Exception) {
+            Log.w(TAG, "Account state reset hook failed", e)
+        }
+    }
+
+    /**
+     * Wipes per-account billing state when a sign-in replaces a DIFFERENT signed-in account.
+     * A signed-out state has nothing to leak (sign-out already wiped it).
+     */
+    private fun resetAccountStateForSignIn(newEmail: String) {
+        val previousEmail = _currentUser.value?.email
+            ?: runCatching { secureStorage.loadUser()?.email }.getOrNull()
+        if (shouldResetAccountState(previousEmail, newEmail)) invokeAccountStateReset()
     }
 
     fun updateUserRole(newRole: UserRole) {
@@ -623,6 +657,49 @@ class AuthRepository(
             lastLoginEpochMs = now,
             isHardwareEncrypted = true,
             keyAlias = secureStorage.masterKeyAlias
+        )
+    }
+
+    /** How a Google sign-in request should be handled for the current build configuration. */
+    internal enum class GoogleSignInMode { LIVE, SANDBOX_FALLBACK, UNAVAILABLE }
+
+    companion object {
+        private const val TAG = "AuthRepository"
+
+        /**
+         * Google sign-in routing. The unverified local fallback is only allowed in sandbox
+         * mode, or for a non-server build without a Web Client ID. A server-authoritative
+         * build with a blank client ID must fail closed instead of minting a local session.
+         */
+        internal fun resolveGoogleSignInMode(
+            sandboxMode: Boolean,
+            effectiveClientId: String?,
+            serverConfigured: Boolean
+        ): GoogleSignInMode = when {
+            sandboxMode -> GoogleSignInMode.SANDBOX_FALLBACK
+            !effectiveClientId.isNullOrBlank() -> GoogleSignInMode.LIVE
+            serverConfigured -> GoogleSignInMode.UNAVAILABLE
+            else -> GoogleSignInMode.SANDBOX_FALLBACK
+        }
+
+        /** True when a sign-in as [newEmail] replaces a different signed-in account. */
+        internal fun shouldResetAccountState(previousEmail: String?, newEmail: String?): Boolean {
+            if (previousEmail.isNullOrBlank()) return false
+            return !previousEmail.trim().equals(newEmail?.trim().orEmpty(), ignoreCase = true)
+        }
+
+        /**
+         * Neutral first-run profile for a newly signed-in inspector. The certification
+         * number stays blank (PDFs render "N/A") — the app must never stamp a credential the
+         * inspector has not entered.
+         */
+        internal fun defaultInspectorProfile(user: AuthUser): InspectorProfile = InspectorProfile(
+            id = 1,
+            companyName = "InspectField Safety Services",
+            inspectorName = user.displayName.ifBlank { "Safety Inspector" },
+            certificationNumber = "",
+            contactEmail = user.email.ifBlank { "" },
+            contactPhone = ""
         )
     }
 }

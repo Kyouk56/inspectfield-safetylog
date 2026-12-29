@@ -20,7 +20,7 @@ class SafetyLogApp : Application() {
 
     val database by lazy { SafetyLogDatabase.getDatabase(this) }
     val entitlementManager by lazy { EntitlementManager(database.inspectionDao()) }
-    val billingRepository by lazy {
+    val billingRepository: BillingRepository by lazy {
         BillingRepository(
             context = this,
             secureStorage = secureTokenStorage,
@@ -49,8 +49,13 @@ class SafetyLogApp : Application() {
             secureStorage = secureTokenStorage
         )
     }
-    val authRepository by lazy {
-        com.safetylog.app.data.auth.AuthRepository(this, secureTokenStorage, authorizationRepository)
+    val authRepository: com.safetylog.app.data.auth.AuthRepository by lazy {
+        com.safetylog.app.data.auth.AuthRepository(this, secureTokenStorage, authorizationRepository).also { repo ->
+            // Sign-out and account switches must not leave the previous account's billing
+            // entitlement, team roster or company webhook config on the device. Wired here
+            // so every sign-out path (Dashboard/Profile/Auth/Settings ViewModels) is covered.
+            repo.onAccountStateReset = { billingRepository.resetAccountState() }
+        }
     }
     val teamSyncEngine by lazy {
         com.safetylog.app.data.sync.TeamSyncEngine(
@@ -226,9 +231,12 @@ class SafetyLogApp : Application() {
                 }
                 Log.w(
                     "SafetyLogApp",
-                    "Purchase verification inconclusive (${PurchaseVerificationPolicy.reason(result)}); keeping local grant"
+                    "Purchase verification inconclusive (${PurchaseVerificationPolicy.reason(result)}); keeping local grant and marking for re-verification on the next snapshot"
                 )
                 billingRepository.acknowledgePendingPurchase(purchaseToken)
+                // scheduleVerificationRetry also records the token as needing re-verification,
+                // so the next stored snapshot re-queries Play even though the purchase was
+                // acknowledged here.
                 scheduleVerificationRetry(productId, purchaseToken)
             }
         }

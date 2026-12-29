@@ -12,7 +12,7 @@ import java.net.URL
 /** Small result type so callers can distinguish "server denied" from "server unreachable". */
 sealed class ApiResult<out T> {
     data class Success<T>(val value: T) : ApiResult<T>()
-    data class HttpError(val code: Int, val message: String) : ApiResult<Nothing>()
+    data class HttpError(val code: Int, val message: String, val errorCode: String? = null) : ApiResult<Nothing>()
     data class NetworkError(val error: Throwable) : ApiResult<Nothing>()
     data class InvalidResponse(val message: String) : ApiResult<Nothing>()
 }
@@ -152,8 +152,12 @@ class AuthorizationApi(private val transport: AuthorizationTransport) {
 
     private fun snapshotFrom(response: TransportResponse): ApiResult<String> {
         if (response.code !in 200..299) {
-            val message = response.body?.let { runCatching { JSONObject(it).optString("error") }.getOrNull() }.orEmpty()
-            return ApiResult.HttpError(response.code, message.ifBlank { "HTTP ${response.code}" })
+            val body = response.body?.let { runCatching { JSONObject(it) }.getOrNull() }
+            val message = body?.optString("error").orEmpty()
+            // Some verdicts carry a machine-readable `code` (e.g. 402 product_mismatch) that
+            // callers need to tell a binding mismatch apart from a real purchase refusal.
+            val errorCode = body?.optString("code")?.trim()?.takeIf { it.isNotBlank() }
+            return ApiResult.HttpError(response.code, message.ifBlank { "HTTP ${response.code}" }, errorCode)
         }
         val raw = response.body ?: return ApiResult.InvalidResponse("Empty response")
         return runCatching { JSONObject(raw).getString("snapshot") }

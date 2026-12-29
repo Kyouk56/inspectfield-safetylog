@@ -77,6 +77,42 @@ class PurchaseVerificationPolicyTest {
     }
 
     @Test
+    fun productMismatch402KeepsTheLocalGrantAndNeverBlacklists() {
+        // Server contract: 402 {error: "purchase_not_entitled", code: "product_mismatch"}
+        // is a binding mismatch, not a verdict on a live purchase. It must not revert the
+        // grant or record a rejection.
+        val result = ApiResult.HttpError(402, "purchase_not_entitled", "product_mismatch")
+        assertEquals(PurchaseVerificationAction.KEEP_LOCAL_GRANT, PurchaseVerificationPolicy.decide(result))
+        assertFalse(PurchaseVerificationPolicy.isAuthoritativeRejection(result))
+        // Also tolerate a body where the code is carried in the message.
+        val messageOnly = ApiResult.HttpError(402, PurchaseVerificationPolicy.PRODUCT_MISMATCH_CODE)
+        assertEquals(PurchaseVerificationAction.KEEP_LOCAL_GRANT, PurchaseVerificationPolicy.decide(messageOnly))
+    }
+
+    @Test
+    fun other402CodesAnd403StayAuthoritative() {
+        assertTrue(PurchaseVerificationPolicy.isAuthoritativeRejection(ApiResult.HttpError(402, "purchase_not_entitled", "not_entitled")))
+        assertTrue(PurchaseVerificationPolicy.isAuthoritativeRejection(ApiResult.HttpError(402, "purchase_not_entitled", "not_found")))
+        assertTrue(PurchaseVerificationPolicy.isAuthoritativeRejection(ApiResult.HttpError(402, "purchase_not_entitled", "account_mismatch")))
+        assertTrue(PurchaseVerificationPolicy.isAuthoritativeRejection(ApiResult.HttpError(403, "purchase_token_replay")))
+        assertEquals(
+            PurchaseVerificationAction.REVERT_LOCAL_GRANT,
+            PurchaseVerificationPolicy.decide(ApiResult.HttpError(402, "purchase_not_entitled", "not_entitled"))
+        )
+        assertEquals(
+            PurchaseVerificationAction.REVERT_LOCAL_GRANT,
+            PurchaseVerificationPolicy.decide(ApiResult.HttpError(403, "purchase_token_replay"))
+        )
+    }
+
+    @Test
+    fun reasonIncludesTheServerErrorCodeForDiagnostics() {
+        val reason = PurchaseVerificationPolicy.reason(ApiResult.HttpError(402, "purchase_not_entitled", "product_mismatch"))
+        assertTrue(reason.contains("402"))
+        assertTrue(reason.contains("product_mismatch"))
+    }
+
+    @Test
     fun unlistedClientStatusesAreNotAuthoritative() {
         // Only the allow-list reverts; e.g. 404/408/410/413/499 are not purchase verdicts.
         for (code in listOf(404, 408, 410, 413, 499)) {

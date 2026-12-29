@@ -16,6 +16,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -44,14 +46,16 @@ private class SecureTokenSnapshotStore(private val secureStorage: SecureTokenSto
  * their server-issued tier while the refresh loop catches up. When the server keeps
  * rejecting the cached snapshot (repeated 401s) the session is marked rejected and
  * nothing local is trusted until a successful sign-in stores a new snapshot. Privileged
- * mutations require a fresh server round-trip (fail-closed offline).
+ * mutations are gated by [AuthorizationPolicy.privilegedActionAllowed] (unexpired signed
+ * snapshot plus connectivity, fail-closed offline), not by this repository.
  */
 class AuthorizationRepository internal constructor(
     private val api: AuthorizationApi,
     private val snapshotStore: AuthorizationSnapshotStore,
     private val publicKeySpkiBase64: String = ServerAuthorization.PUBLIC_KEY_SPKI_BASE64,
     // Persisting a snapshot touches Keystore-backed storage; tests inject a test dispatcher.
-    private val persistenceDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val persistenceDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val nowMs: () -> Long = { System.currentTimeMillis() }
 ) {
     constructor(
         api: AuthorizationApi,
@@ -79,6 +83,11 @@ class AuthorizationRepository internal constructor(
 
     private var refreshJob: Job? = null
 
+    // Serializes snapshot persistence (and the ordering check inside it) and refresh calls
+    // so overlapping refresh / verify / auto-refresh responses can never interleave writes.
+    private val storeMutex = Mutex()
+    private val refreshMutex = Mutex()
+
     /**
      * Invoked after a NEW signed snapshot is stored ([store]). The app wires this to retry
      * Play purchase verifications that were waiting for a snapshot (no-op when nothing is
@@ -98,6 +107,9 @@ class AuthorizationRepository internal constructor(
                 hasSnapshot = { _snapshot.value != null },
                 refresh = { refresh() },
                 snapshotGeneration = snapshotGeneration,
+                // Refresh ahead of the current snapshot's own expiry so a shorter server
+                // TTL (SNAPSHOT_TTL_SECONDS can be as low as 60s) never lapses between ticks.
+                intervalForSnapshot = { currentRefreshIntervalMs() },
                 // The server kept rejecting the cached snapshot token: drop it (memory and
                 // secure storage) and mark the session rejected so nothing local is trusted.
                 onSessionRejected = { rejectSession() }
@@ -157,10 +169,10 @@ class AuthorizationRepository internal constructor(
             is ApiResult.InvalidResponse -> result
         }
 
-    suspend fun refresh(): ApiResult<AuthorizationSnapshot> {
+    suspend fun refresh(): ApiResult<AuthorizationSnapshot> = refreshMutex.withLock {
         val current = _snapshot.value
-            ?: return ApiResult.InvalidResponse("No authorization snapshot to refresh")
-        return when (val result = api.refresh(current.token)) {
+            ?: return@withLock ApiResult.InvalidResponse("No authorization snapshot to refresh")
+        when (val result = api.refresh(current.token)) {
             is ApiResult.Success -> store(result.value)
             is ApiResult.HttpError -> result
             is ApiResult.NetworkError -> result
@@ -186,10 +198,24 @@ class AuthorizationRepository internal constructor(
         // 401 on a cached snapshot means the snapshot is stale, not that the purchase was
         // refused: refresh once and retry once with the refreshed snapshot (no recursion).
         if (result is ApiResult.HttpError && result.code == 401) {
-            if (refresh() is ApiResult.Success) {
-                val refreshed = _snapshot.value ?: return result
-                return verifyWithSnapshot(purchaseToken, productId, refreshed.token)
+            if (refresh() !is ApiResult.Success) {
+                // No usable snapshot could be obtained: report a missing snapshot so the
+                // caller keeps the purchase pending (unacknowledged) and re-verifies after
+                // the next snapshot, instead of acknowledging against a rejected snapshot.
+                return ApiResult.InvalidResponse(PurchaseVerificationPolicy.NO_SNAPSHOT_MESSAGE)
             }
+            val refreshed = _snapshot.value
+                ?: return ApiResult.InvalidResponse(PurchaseVerificationPolicy.NO_SNAPSHOT_MESSAGE)
+            val retried = verifyWithSnapshot(purchaseToken, productId, refreshed.token)
+            // Still unauthorized, or a malformed/unverifiable answer: still no verdict on
+            // the purchase and no usable snapshot, so keep it pending the same way.
+            if (retried is ApiResult.HttpError && retried.code == 401) {
+                return ApiResult.InvalidResponse(PurchaseVerificationPolicy.NO_SNAPSHOT_MESSAGE)
+            }
+            if (retried is ApiResult.InvalidResponse) {
+                return ApiResult.InvalidResponse(PurchaseVerificationPolicy.NO_SNAPSHOT_MESSAGE)
+            }
+            return retried
         }
         return result
     }
@@ -205,16 +231,6 @@ class AuthorizationRepository internal constructor(
             is ApiResult.NetworkError -> result
             is ApiResult.InvalidResponse -> result
         }
-
-    /**
-     * Fail-closed gate for role / billing / membership mutations. A cached snapshot is
-     * deliberately NOT sufficient: the server must confirm the caller's current authority.
-     */
-    suspend fun authorizePrivilegedAction(): Boolean {
-        if (allowsLocalFallback) return true
-        if (!ServerAuthorization.isConfigured) return false
-        return refresh() is ApiResult.Success
-    }
 
     fun clear() {
         _snapshot.value = null
@@ -236,9 +252,16 @@ class AuthorizationRepository internal constructor(
         // Keep refreshJob alive so auto-refresh can recover on subsequent sign-in.
     }
 
+    /** Base refresh interval for the current snapshot: ahead of its own expiry when short. */
+    private fun currentRefreshIntervalMs(): Long =
+        autoRefreshIntervalMs(_snapshot.value?.expiresAtEpochSeconds ?: 0L, nowMs())
+
     companion object {
         private const val TAG = "AuthorizationRepository"
-        private const val AUTO_REFRESH_INTERVAL_MS = 5 * 60 * 1000L
+        internal const val AUTO_REFRESH_INTERVAL_MS = 5 * 60 * 1000L
+
+        /** Floor for a computed refresh delay so a nearly-expired snapshot cannot spin. */
+        internal const val AUTO_REFRESH_MIN_INTERVAL_MS = 30_000L
 
         /**
          * Backoff ceiling: the default server snapshot TTL (15 minutes). A backed-off loop
@@ -248,6 +271,21 @@ class AuthorizationRepository internal constructor(
 
         /** Consecutive 401 responses before the cached snapshot is treated as revoked. */
         internal const val MAX_CONSECUTIVE_UNAUTHORIZED = 3
+
+        /**
+         * Refresh delay for a snapshot expiring at [expiresAtEpochSeconds]: 75% of its
+         * remaining lifetime so the token is renewed before it expires, clamped to
+         * [AUTO_REFRESH_MIN_INTERVAL_MS]..[AUTO_REFRESH_INTERVAL_MS]. A missing expiry
+         * (0) or a long TTL uses the base interval; an already-expired snapshot uses the
+         * floor so the refresh loop polls promptly without spinning.
+         */
+        internal fun autoRefreshIntervalMs(expiresAtEpochSeconds: Long, nowMs: Long): Long {
+            if (expiresAtEpochSeconds <= 0L) return AUTO_REFRESH_INTERVAL_MS
+            val remainingMs = expiresAtEpochSeconds * 1000L - nowMs
+            if (remainingMs <= 0L) return AUTO_REFRESH_MIN_INTERVAL_MS
+            val target = remainingMs - remainingMs / 4
+            return target.coerceIn(AUTO_REFRESH_MIN_INTERVAL_MS, AUTO_REFRESH_INTERVAL_MS)
+        }
 
         /**
          * Auto-refresh loop: every interval it refreshes while a snapshot is cached. It
@@ -264,7 +302,9 @@ class AuthorizationRepository internal constructor(
          *    longer trusted and [onSessionRejected] fires; the loop keeps polling at the base
          *    interval so a later sign-in is picked up;
          *  - a success, a cleared snapshot or a new snapshot generation resets the state, and
-         *    a newly stored snapshot wakes the loop out of its backoff immediately.
+         *    a newly stored snapshot wakes the loop out of its backoff immediately;
+         *  - [intervalForSnapshot] supplies the base interval for the current snapshot (its
+         *    remaining TTL); [intervalMs] is only its default.
          */
         internal suspend fun runAutoRefreshLoop(
             intervalMs: Long,
@@ -273,7 +313,8 @@ class AuthorizationRepository internal constructor(
             maxBackoffMs: Long = AUTO_REFRESH_MAX_BACKOFF_MS,
             snapshotGeneration: StateFlow<Long> = MutableStateFlow(0L),
             maxConsecutiveUnauthorized: Int = MAX_CONSECUTIVE_UNAUTHORIZED,
-            onSessionRejected: () -> Unit = {}
+            onSessionRejected: () -> Unit = {},
+            intervalForSnapshot: () -> Long = { intervalMs }
         ) {
             var consecutiveFailures = 0
             var consecutiveUnauthorized = 0
@@ -281,7 +322,7 @@ class AuthorizationRepository internal constructor(
                 val generationAtWait = snapshotGeneration.value
                 // Wait out the (possibly backed off) interval, or wake early when a new
                 // snapshot is stored so a fresh sign-in is not stuck behind old failures.
-                withTimeoutOrNull(refreshDelayMs(intervalMs, consecutiveFailures, maxBackoffMs)) {
+                withTimeoutOrNull(refreshDelayMs(intervalForSnapshot(), consecutiveFailures, maxBackoffMs)) {
                     snapshotGeneration.first { it != generationAtWait }
                 }
                 if (snapshotGeneration.value != generationAtWait) {
@@ -340,24 +381,45 @@ class AuthorizationRepository internal constructor(
     private suspend fun store(token: String): ApiResult<AuthorizationSnapshot> {
         val parsed = AuthorizationSnapshot.parseAndVerify(token, publicKeySpkiBase64)
             ?: return ApiResult.InvalidResponse("Server returned an invalid signed snapshot")
+        var storedNew = false
         // Persisting touches Keystore-backed storage and the hook may reach Play/billing, so
         // both run off the caller's dispatcher (callers include model scopes on Main).
-        withContext(persistenceDispatcher) {
-            snapshotStore.setSnapshotToken(token)
-            _snapshot.value = parsed
-            // A newly issued snapshot clears any session rejection and resets the auto-refresh
-            // backoff and wakes a backed-off loop.
-            _sessionRejected.value = false
-            snapshotStore.setSessionRejected(false)
-            snapshotGeneration.update { it + 1 }
-            onSnapshotStored?.let { hook ->
-                try {
-                    hook()
-                } catch (e: Exception) {
-                    Log.w(TAG, "onSnapshotStored hook failed", e)
+        // The mutex + iat comparison make overlapping refresh/verify/auto-refresh answers
+        // unable to replace a newer server decision with an older one.
+        val effective = storeMutex.withLock {
+            val current = _snapshot.value
+            if (current != null &&
+                parsed.issuedAtEpochSeconds > 0L &&
+                current.issuedAtEpochSeconds > 0L &&
+                parsed.issuedAtEpochSeconds < current.issuedAtEpochSeconds
+            ) {
+                Log.w(TAG, "Ignoring out-of-order snapshot older than the stored decision")
+                current
+            } else {
+                withContext(persistenceDispatcher) {
+                    snapshotStore.setSnapshotToken(token)
+                    _snapshot.value = parsed
+                    // A newly issued snapshot clears any session rejection and resets the
+                    // auto-refresh backoff and wakes a backed-off loop.
+                    _sessionRejected.value = false
+                    snapshotStore.setSessionRejected(false)
+                    snapshotGeneration.update { it + 1 }
+                }
+                storedNew = true
+                parsed
+            }
+        }
+        if (storedNew) {
+            withContext(persistenceDispatcher) {
+                onSnapshotStored?.let { hook ->
+                    try {
+                        hook()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "onSnapshotStored hook failed", e)
+                    }
                 }
             }
         }
-        return ApiResult.Success(parsed)
+        return ApiResult.Success(effective)
     }
 }

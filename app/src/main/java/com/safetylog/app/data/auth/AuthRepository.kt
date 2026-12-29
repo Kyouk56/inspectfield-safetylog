@@ -567,6 +567,17 @@ class AuthRepository(
     }
 
     /**
+     * Self-service server account deletion via the authorization repository. Never creates
+     * or uses a Google session token; requires the current signed snapshot. Callers should
+     * clear local data (AccountDataManager) after Deleted/AlreadyDeleted.
+     */
+    suspend fun deleteAccount(): AccountDeletionOutcome = withContext(Dispatchers.IO) {
+        val repo = authorizationRepository
+            ?: return@withContext AccountDeletionOutcome.InvalidResponse("Authorization server is not configured")
+        repo.deleteAccount()
+    }
+
+    /**
      * Securely revokes session, clears encrypted tokens, wipes the previous account's
      * billing/team/webhook state, and signs out.
      */

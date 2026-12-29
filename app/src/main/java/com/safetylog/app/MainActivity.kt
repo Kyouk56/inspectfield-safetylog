@@ -127,11 +127,12 @@ class MainActivity : ComponentActivity() {
             val pendingNotification by pendingNotificationData.collectAsStateWithLifecycle()
             val effectiveEquipmentId = pendingNotification?.first ?: -1L
             val effectiveAction = pendingNotification?.second
-            // Startup restores the cached signed snapshot and constructs the billing
-            // repository on IO; wait for it before building the nav graph so no screen can
-            // touch the lazy app state while its initializer is still running (or run the
-            // Keystore decrypt on main).
+            // Startup restores the cached signed snapshot and constructs the billing/heavy
+            // repositories on IO; wait for it before building the nav graph so no screen can
+            // touch lazy app state while its initializer is still running. On failure/timeout
+            // show a retry screen instead of composing the nav graph with unfinished deps.
             val startupReady by app.startupReady.collectAsStateWithLifecycle()
+            val startupFailed by app.startupFailed.collectAsStateWithLifecycle()
 
             SafetyLogTheme(darkTheme = isDarkTheme) {
                 Surface(
@@ -152,10 +153,39 @@ class MainActivity : ComponentActivity() {
                             onToggleTheme = { ThemeManager.toggleTheme() },
                             onThemeModeChange = { ThemeManager.setThemeMode(it) }
                         )
+                    } else if (startupFailed) {
+                        StartupErrorScreen(onRetry = { app.retryStartup() })
                     } else {
                         StartupLoadingScreen()
                     }
                 }
+            }
+        }
+    }
+}
+
+/** Shown when startup timed out or failed, so the user can retry instead of seeing a blocked splash. */
+@Composable
+private fun StartupErrorScreen(onRetry: () -> Unit) {
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Text(
+                text = "SafetyLog couldn't finish starting",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "Your saved vault could not be loaded yet. Tap Retry to try again.",
+                style = MaterialTheme.typography.bodyMedium
+            )
+            androidx.compose.material3.Button(onClick = onRetry) {
+                Text("Retry")
             }
         }
     }
@@ -229,7 +259,8 @@ fun SafetyLogNavGraph(
             authorizationRepository = app.authorizationRepository,
             teamSyncEngine = app.teamSyncEngine,
             reminderManager = app.reminderManager,
-            networkMonitor = app.networkMonitor
+            networkMonitor = app.networkMonitor,
+            mediaCleanup = app.inspectionMediaCleanup
         )
     )
 
@@ -278,7 +309,8 @@ fun SafetyLogNavGraph(
                     equipmentId = null,
                     equipmentDao = app.database.equipmentDao(),
                     reminderManager = app.reminderManager,
-                    canMutate = { sharedDashboardViewModel.canMutateNow() }
+                    canMutate = { sharedDashboardViewModel.canMutateNow() },
+                    canManageAssets = { sharedDashboardViewModel.uiState.value.userRole.canManageAssets }
                 )
             )
             EquipmentFormScreen(
@@ -300,7 +332,8 @@ fun SafetyLogNavGraph(
                     equipmentId = id,
                     equipmentDao = app.database.equipmentDao(),
                     reminderManager = app.reminderManager,
-                    canMutate = { sharedDashboardViewModel.canMutateNow() }
+                    canMutate = { sharedDashboardViewModel.canMutateNow() },
+                    canManageAssets = { sharedDashboardViewModel.uiState.value.userRole.canManageAssets }
                 )
             )
             EquipmentFormScreen(

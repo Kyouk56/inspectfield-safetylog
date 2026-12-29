@@ -19,7 +19,9 @@ import com.safetylog.app.util.PurchaseVerificationPolicy
 class SafetyLogApp : Application() {
 
     val database by lazy { SafetyLogDatabase.getDatabase(this) }
-    val entitlementManager by lazy { EntitlementManager(database.inspectionDao()) }
+    val entitlementManager by lazy {
+        EntitlementManager(database.inspectionDao(), com.safetylog.app.domain.PrefsFreeQuotaStore(this))
+    }
     val billingRepository: BillingRepository by lazy {
         BillingRepository(
             context = this,
@@ -62,7 +64,21 @@ class SafetyLogApp : Application() {
             context = this,
             equipmentDao = database.equipmentDao(),
             inspectionDao = database.inspectionDao(),
-            secureStorage = secureTokenStorage
+            secureStorage = secureTokenStorage,
+            database = database,
+            profileDao = database.profileDao(),
+            reminderManager = reminderManager,
+            entitlementManager = entitlementManager
+        )
+    }
+    val inspectionMediaCleanup by lazy { com.safetylog.app.data.InspectionMediaCleanup(this) }
+    val accountDataManager by lazy {
+        com.safetylog.app.data.AccountDataManager(
+            context = this,
+            database = database,
+            authRepository = authRepository,
+            reminderManager = reminderManager,
+            secureTokenStorage = secureTokenStorage
         )
     }
     private val appScope = CoroutineScope(
@@ -75,14 +91,74 @@ class SafetyLogApp : Application() {
     val networkMonitor by lazy { com.safetylog.app.util.NetworkMonitor(this) }
 
     /**
-     * Startup readiness gate: true once sequential startup finished on the IO coroutine
-     * (cached snapshot restored, auto-refresh started, [billingRepository] constructed —
-     * its Keystore decrypts run there, never on main) or once the watchdog released the
-     * gate after [STARTUP_TIMEOUT_MS]. The UI waits for this before touching app-scoped
-     * lazy state so no composable can race the initializer.
+     * Startup readiness gate: [startupReady] becomes true only after sequential startup
+     * finished on the IO coroutine (vault init, cached snapshot restored, auto-refresh
+     * started, heavy repositories constructed so no Keystore decrypt runs on main). A
+     * timeout/failure sets [startupFailed] and the UI shows a retry screen.
      */
     private val startupGate = com.safetylog.app.util.StartupGate(STARTUP_TIMEOUT_MS)
     val startupReady: StateFlow<Boolean> = startupGate.ready
+    val startupFailed: StateFlow<Boolean> = startupGate.failed
+
+    /** Retry entry point for the startup error screen: resets a failed gate and re-runs init. */
+    fun retryStartup() {
+        if (!startupGate.reset()) return
+        runStartupOnIo()
+    }
+
+    private fun runStartupOnIo() {
+        startupGate.startWatchdog(appScope) {
+            Log.e(
+                "SafetyLogApp",
+                "Startup did not finish within ${STARTUP_TIMEOUT_MS}ms; showing retry/error screen"
+            )
+        }
+        appScope.launch {
+            try {
+                // Construct every heavy repository HERE on IO (fixed order: the cached server
+                // decision is restored before billing is built). The UI holds behind
+                // startupReady until this completes, so the main thread never triggers a lazy
+                // Keystore decrypt/Play query when composing the nav graph.
+                val storage = secureTokenStorage
+                storage.initVault()
+                val authz = authorizationRepository
+                authz.restoreCachedSnapshot()
+                authz.startAutoRefresh(appScope)
+                val billing = billingRepository
+                billing.onAcknowledgementRetryNeeded = { token, delayMs ->
+                    scheduleAcknowledgementRetry(token, delayMs)
+                }
+                authz.onSnapshotStored = { onSnapshotStored() }
+                billing.queryPurchases()
+                // Remaining lazy components are also initialized off the main thread.
+                database
+                entitlementManager
+                teamSyncEngine
+                reminderManager
+                networkMonitor
+                pdfGenerator
+                authRepository
+                inspectionMediaCleanup
+                accountDataManager
+                // Retry queued failed inspection dispatches now that config is decrypted.
+                val config = billing.companyOAuthConfig.value
+                if (config.webhookAutoDispatch && config.webhookUrl.isNotBlank()) {
+                    try {
+                        teamSyncEngine.retryOutboxDispatches(config)
+                    } catch (_: Exception) {
+                        // Queued entries stay for the next save/start.
+                    }
+                }
+                startupGate.markReady()
+            } catch (e: Exception) {
+                // Never release the UI with unbuilt dependencies: surface the retry screen.
+                Log.e("SafetyLogApp", "Startup initialization failed", e)
+                startupGate.markFailed()
+            }
+        }
+    }
+
+
 
     override fun onCreate() {
         super.onCreate()
@@ -97,57 +173,11 @@ class SafetyLogApp : Application() {
         com.safetylog.app.util.CrashLogVault.cleanupDiagnosticExports(this)
         com.safetylog.app.ui.theme.ThemeManager.init(this)
 
-        // Initialize On-Device Hardware Keystore Vault & AES-256 Cipher by default for every individual user
-        // Deferred off the main thread so StrongBox/Keystore generation never blocks app startup
-        appScope.launch { secureTokenStorage.initVault() }
-
-        // Cached snapshot restore and billing construction both touch Keystore/prefs, so
-        // they run sequentially off the main thread — and in a fixed order: the cached
-        // server-signed authorization decision is restored before the billing repository is
-        // constructed, because its Play connection callback runs queryPurchases and a
-        // purchase verified before the snapshot exists would have no snapshot to
-        // authenticate with. Construction decrypts the Keystore-backed webhook secret /
-        // roster synchronously here (in this background coroutine, never on main). The UI
-        // is held behind startupReady until this finishes, so the lazy billingRepository is
-        // already initialized on IO when the first composable touches it.
-        // Watchdog: a wedged Keystore/TEE call or hung billing init must not leave the app on
-        // the loading screen forever, so the gate opens after the timeout with partial state.
-        startupGate.startWatchdog(appScope) {
-            Log.e(
-                "SafetyLogApp",
-                "Startup did not finish within ${STARTUP_TIMEOUT_MS}ms; releasing UI gate with partial state"
-            )
-        }
-
-        appScope.launch {
-            try {
-                authorizationRepository.restoreCachedSnapshot()
-                authorizationRepository.startAutoRefresh(appScope)
-                val billing = billingRepository
-                // Play acknowledgement failures schedule a bounded re-ack on this scope.
-                billing.onAcknowledgementRetryNeeded = { token, delayMs ->
-                    scheduleAcknowledgementRetry(token, delayMs)
-                }
-                // A verified purchase that could not be verified yet because no signed
-                // snapshot was restored (or the payer signed in later) is retried as soon
-                // as a snapshot is stored, instead of waiting for the next process start.
-                authorizationRepository.onSnapshotStored = { onSnapshotStored() }
-                // Re-run the query once the snapshot is restored: if a Play purchase was
-                // delivered before the restore finished, verification found no snapshot and
-                // left it pending (unacknowledged) instead of acknowledging it — this query
-                // re-delivers and verifies it against the restored snapshot.
-                billing.queryPurchases()
-                // The ads SDK is NOT initialized here: SafetyBannerAd initializes it lazily the
-                // first time a banner composes for a non-ad-free user, so paid tiers never
-                // initialize it and a subscription lapse still gets working ads.
-            } catch (e: Exception) {
-                // Never leave the UI stuck behind the readiness gate: log and let the rest of
-                // the app run with whatever state is available.
-                Log.e("SafetyLogApp", "Startup initialization failed; continuing with partial state", e)
-            } finally {
-                startupGate.markReady()
-            }
-        }
+        // Vault init, snapshot restore, heavy repository construction and the bounded
+        // outbox retry all run sequentially on IO; the UI stays on the loading splash until
+        // they finish, or shows a retry screen if startup fails/times out (never composes
+        // the nav graph with unbuilt lazy repos).
+        runStartupOnIo()
 
         // NOTE: No mock or seed data is automatically created by default.
         // Mock data is only generated when an Owner-Admin explicitly enables Test View.

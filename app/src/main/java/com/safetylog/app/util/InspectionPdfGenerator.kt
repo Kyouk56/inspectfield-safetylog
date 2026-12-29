@@ -55,7 +55,48 @@ internal fun wrapAndEllipsize(text: String, maxChars: Int, maxLines: Int): List<
     return lines
 }
 
+/**
+ * Per-record signature coverage for a consolidated report: how many records have a
+ * signature file present, and whether every record shares one identical file (the only
+ * case where drawing one signature image for the whole report is truthful).
+ */
+internal data class SignatureCoverage(
+    val recordsCount: Int,
+    val signedCount: Int,
+    val missingCount: Int,
+    val sharedPath: String?
+) {
+    val allSignedWithSameFile: Boolean get() = recordsCount > 0 && sharedPath != null
+    val noSignaturesRecorded: Boolean get() = recordsCount > 0 && signedCount == 0
+}
+
+internal fun signatureCoverage(
+    records: List<InspectionRecord>,
+    fileExists: (String) -> Boolean
+): SignatureCoverage {
+    val existingPaths = records.map { record ->
+        val path = record.signaturePath
+        path.isNotBlank() && fileExists(path)
+    }
+    val signedCount = existingPaths.count { it }
+    val uniqueSigned = records.map { it.signaturePath }.filterIndexed { index, _ -> existingPaths[index] }.distinct()
+    val sharedPath = if (records.isNotEmpty() && signedCount == records.size && uniqueSigned.size == 1) uniquePaths(uniqueSigned) else null
+    return SignatureCoverage(
+        recordsCount = records.size,
+        signedCount = signedCount,
+        missingCount = records.size - signedCount,
+        sharedPath = sharedPath
+    )
+}
+
+private fun uniquePaths(paths: List<String>): String? = paths.singleOrNull()
+
 class InspectionPdfGenerator(private val context: Context) {
+
+    companion object {
+        internal const val MAX_CACHED_PDFS = 10
+        internal const val PDF_CACHE_MAX_AGE_MS = 7L * 24L * 60L * 60L * 1000L
+    }
 
     /**
      * Downscales during decode so peak memory is a small thumbnail rather than the
@@ -134,7 +175,8 @@ class InspectionPdfGenerator(private val context: Context) {
                 c.drawText("LOCATION", 120f, 110f, paint)
                 c.drawText("EQUIPMENT TYPE", 260f, 110f, paint)
                 c.drawText("STATUS", 420f, 110f, paint)
-                c.drawText("DATE", 510f, 110f, paint)
+                c.drawText("SIGNED", 470f, 110f, paint)
+                c.drawText("DATE", 520f, 110f, paint)
 
                 paint.strokeWidth = 1f
                 paint.color = Color.rgb(203, 213, 225)
@@ -183,7 +225,13 @@ class InspectionPdfGenerator(private val context: Context) {
 
                 paint.typeface = Typeface.DEFAULT
                 paint.color = Color.GRAY
-                canvas.drawText(shortDateFormat.format(Date(record.timestamp)), 510f, currentY, paint)
+                // Per-item signature truth: never present one record's signature as if it
+                // covered every row. Imported records have no local signature file.
+                val hasSigFile = record.signaturePath.isNotBlank() && File(record.signaturePath).exists()
+                paint.textSize = 7.5f
+                canvas.drawText(if (hasSigFile) "YES" else "NO", 470f, currentY, paint)
+                paint.textSize = 8.5f
+                canvas.drawText(shortDateFormat.format(Date(record.timestamp)), 520f, currentY, paint)
             }
 
             // Draw Summary and Signature Block at Footer
@@ -207,13 +255,21 @@ class InspectionPdfGenerator(private val context: Context) {
             // standard as a blanket certification for every equipment type.
             canvas.drawText("Recorded against applicable life-safety inspection protocols and local ordinances.", 40f, 720f, paint)
 
-            // Draw Signature
-            val latestSigPath = itemsWithRecords.lastOrNull()?.second?.signaturePath
+            // Draw signature only when truthful: a single record, or every row shares the same
+            // signature file. Mixed/missing signatures print an explicit note instead of
+            // misleadingly labelling one record's signature as the technician signature.
+            val coverage = signatureCoverage(itemsWithRecords.map { it.second }) { path -> File(path).exists() }
+            val drawableSigPath = when {
+                itemsWithRecords.size == 1 && coverage.signedCount == 1 ->
+                    itemsWithRecords.first().second.signaturePath
+                coverage.allSignedWithSameFile -> coverage.sharedPath
+                else -> null
+            }
             var sigBitmap: android.graphics.Bitmap? = null
             var scaledSig: android.graphics.Bitmap? = null
-            if (!latestSigPath.isNullOrBlank() && File(latestSigPath).exists()) {
+            if (!drawableSigPath.isNullOrBlank()) {
                 try {
-                    sigBitmap = decodeSignature(latestSigPath)
+                    sigBitmap = decodeSignature(drawableSigPath)
                     if (sigBitmap != null) {
                         scaledSig = android.graphics.Bitmap.createScaledBitmap(sigBitmap, 110, 40, true)
                         canvas.drawBitmap(scaledSig, 450f, 715f, null)
@@ -225,7 +281,16 @@ class InspectionPdfGenerator(private val context: Context) {
             paint.textSize = 8f
             paint.color = Color.DKGRAY
             paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            canvas.drawText("Technician Signature", 450f, 765f, paint)
+            if (scaledSig != null) {
+                val label = if (itemsWithRecords.size == 1) "Technician Signature" else "Technician Signature (shared)"
+                canvas.drawText(label, 450f, 765f, paint)
+            } else if (coverage.noSignaturesRecorded) {
+                canvas.drawText("Signature Not Recorded", 450f, 765f, paint)
+            } else {
+                paint.textSize = 7f
+                canvas.drawText("Signatures recorded per item", 450f, 758f, paint)
+                canvas.drawText("(${coverage.signedCount}/${coverage.recordsCount} signed)", 450f, 768f, paint)
+            }
 
             document.finishPage(page)
 
@@ -236,6 +301,7 @@ class InspectionPdfGenerator(private val context: Context) {
             sigBitmap?.recycle()
 
             val pdfDir = File(context.cacheDir, "pdf").apply { mkdirs() }
+            CachePruner.prune(pdfDir, MAX_CACHED_PDFS, PDF_CACHE_MAX_AGE_MS)
             val outputFile = File(pdfDir, "InspectionReport_${System.currentTimeMillis()}.pdf")
             val tempFile = File(pdfDir, "${outputFile.name}.tmp")
             try {
@@ -434,14 +500,16 @@ class InspectionPdfGenerator(private val context: Context) {
                         canvas.drawText(line, 54f, currentY + 46f + lineIndex * 10f, paint)
                     }
 
-                    // Draw Technician Signature for each log
+                    // Draw Technician Signature for each log (explicit "Not recorded" otherwise)
                     val sigPath = record.signaturePath
+                    var drewSignature = false
                     if (sigPath.isNotBlank() && File(sigPath).exists()) {
                         try {
                             val sigBitmap = decodeSignature(sigPath)
                             if (sigBitmap != null) {
                                 val scaledSig = android.graphics.Bitmap.createScaledBitmap(sigBitmap, 90, 32, true)
                                 canvas.drawBitmap(scaledSig, 470f, currentY + 28f, null)
+                                drewSignature = true
                                 pageBitmaps.add(scaledSig)
                                 if (scaledSig != sigBitmap) {
                                     pageBitmaps.add(sigBitmap)
@@ -455,7 +523,12 @@ class InspectionPdfGenerator(private val context: Context) {
                     }
                     paint.textSize = 7.5f
                     paint.color = Color.GRAY
-                    canvas.drawText("Technician Signature", 475f, currentY + 70f, paint)
+                    canvas.drawText(
+                        if (drewSignature) "Technician Signature" else "Signature Not Recorded",
+                        458f,
+                        currentY + 70f,
+                        paint
+                    )
 
                     currentY += 92f
                 }
@@ -478,6 +551,7 @@ class InspectionPdfGenerator(private val context: Context) {
             pageBitmaps.clear()
 
             val pdfDir = File(context.cacheDir, "pdf").apply { mkdirs() }
+            CachePruner.prune(pdfDir, MAX_CACHED_PDFS, PDF_CACHE_MAX_AGE_MS)
             val outputFile = File(pdfDir, "SafetyLog_${sanitizePdfFileNamePart(equipment.tagId)}_AuditRecord_${System.currentTimeMillis()}.pdf")
             val tempFile = File(pdfDir, "${outputFile.name}.tmp")
             try {

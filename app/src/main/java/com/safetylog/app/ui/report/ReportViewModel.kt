@@ -12,7 +12,9 @@ import com.safetylog.app.data.model.EquipmentItem
 import com.safetylog.app.data.model.InspectionRecord
 import com.safetylog.app.data.model.InspectorProfile
 import com.safetylog.app.util.InspectionPdfGenerator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,6 +25,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Calendar
+import java.util.TimeZone
 
 @Immutable
 data class ReportUiState(
@@ -58,6 +61,11 @@ class ReportViewModel(
 
     private val _uiState = MutableStateFlow(ReportUiState())
     val uiState: StateFlow<ReportUiState> = _uiState.asStateFlow()
+
+    private var loadJob: Job? = null
+    private var pdfJob: Job? = null
+    private var loadGeneration = 0L
+    private var rangeGeneration = 0L
 
     init {
         applyPreset(ReportDatePreset.THIS_MONTH)
@@ -95,55 +103,27 @@ class ReportViewModel(
     }
 
     fun applyPreset(preset: ReportDatePreset) {
-        val calendar = Calendar.getInstance()
-        val end = calendar.timeInMillis
-        val start = when (preset) {
-            ReportDatePreset.THIS_MONTH -> {
-                calendar.apply {
-                    set(Calendar.DAY_OF_MONTH, 1)
-                    set(Calendar.HOUR_OF_DAY, 0)
-                    set(Calendar.MINUTE, 0)
-                    set(Calendar.SECOND, 0)
-                    set(Calendar.MILLISECOND, 0)
-                }.timeInMillis
-            }
-            ReportDatePreset.LAST_30_DAYS -> {
-                calendar.apply {
-                    add(Calendar.DAY_OF_YEAR, -30)
-                }.timeInMillis
-            }
-            ReportDatePreset.LAST_90_DAYS -> {
-                calendar.apply {
-                    add(Calendar.DAY_OF_YEAR, -90)
-                }.timeInMillis
-            }
-            ReportDatePreset.ALL_TIME -> 0L
-        }
-
+        val range = rangeForPreset(preset, System.currentTimeMillis())
         _uiState.update {
             it.copy(
-                startDateMillis = start,
-                endDateMillis = end,
+                startDateMillis = range.startMillis,
+                endDateMillis = range.endMillis,
                 selectedPreset = preset,
-                generatedPdfFile = null
+                generatedPdfFile = null,
+                errorMessage = null
             )
         }
-        loadRecords(start, end)
-    }
-
-    fun setCustomDateRange(start: Long, end: Long) {
-        _uiState.update {
-            it.copy(
-                startDateMillis = start,
-                endDateMillis = end,
-                generatedPdfFile = null
-            )
-        }
-        loadRecords(start, end)
+        rangeGeneration++
+        loadRecords(range.startMillis, range.endMillis)
     }
 
     private fun loadRecords(start: Long, end: Long) {
-        viewModelScope.launch {
+        // Cancel any in-flight load and tag this request so a slow older query can never
+        // overwrite the results of a newer preset selection.
+        loadJob?.cancel()
+        val generation = ++loadGeneration
+        val requestRangeGeneration = rangeGeneration
+        loadJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingData = true) }
             val records = inspectionDao.getInspectionsInRange(start, end)
             val equipmentMap = equipmentDao.getAllEquipment().associateBy { it.id }
@@ -153,6 +133,7 @@ class ReportViewModel(
                 if (eq != null) Pair(eq, record) else null
             }
 
+            if (generation != loadGeneration || requestRangeGeneration != rangeGeneration) return@launch
             _uiState.update {
                 it.copy(
                     recordsWithEquipment = pairs,
@@ -169,14 +150,23 @@ class ReportViewModel(
             return
         }
 
-        viewModelScope.launch {
+        pdfJob?.cancel()
+        val generation = rangeGeneration
+        val profile = state.profile
+        val records = state.recordsWithEquipment
+        pdfJob = viewModelScope.launch {
             _uiState.update { it.copy(isGeneratingPdf = true, errorMessage = null) }
             try {
                 val pdfFile = withContext(Dispatchers.IO) {
-                    pdfGenerator.generateReport(state.profile, state.recordsWithEquipment)
+                    pdfGenerator.generateReport(profile, records)
                 }
+                // Preset changed while the PDF was generating: discard the stale result.
+                if (generation != rangeGeneration) return@launch
                 _uiState.update { it.copy(isGeneratingPdf = false, generatedPdfFile = pdfFile) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                if (generation != rangeGeneration) return@launch
                 _uiState.update { it.copy(isGeneratingPdf = false, errorMessage = "Error generating PDF: ${e.message}") }
             }
         }
@@ -184,6 +174,42 @@ class ReportViewModel(
 
     fun clearError() {
         _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    companion object {
+        internal data class ReportRange(val startMillis: Long, val endMillis: Long)
+
+        /**
+         * DST-safe report range per preset, computed in local calendar days (Calendar.add
+         * DAY_OF_YEAR handles 23/25-hour DST days without shifting the day boundary).
+         */
+        internal fun rangeForPreset(
+            preset: ReportDatePreset,
+            nowMillis: Long,
+            timeZone: TimeZone = TimeZone.getDefault()
+        ): ReportRange {
+            val end = nowMillis
+            val start = when (preset) {
+                ReportDatePreset.THIS_MONTH -> Calendar.getInstance(timeZone).apply {
+                    timeInMillis = nowMillis
+                    set(Calendar.DAY_OF_MONTH, 1)
+                    set(Calendar.HOUR_OF_DAY, 0)
+                    set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }.timeInMillis
+                ReportDatePreset.LAST_30_DAYS -> Calendar.getInstance(timeZone).apply {
+                    timeInMillis = nowMillis
+                    add(Calendar.DAY_OF_YEAR, -30)
+                }.timeInMillis
+                ReportDatePreset.LAST_90_DAYS -> Calendar.getInstance(timeZone).apply {
+                    timeInMillis = nowMillis
+                    add(Calendar.DAY_OF_YEAR, -90)
+                }.timeInMillis
+                ReportDatePreset.ALL_TIME -> 0L
+            }
+            return ReportRange(start, end)
+        }
     }
 
     class Factory(

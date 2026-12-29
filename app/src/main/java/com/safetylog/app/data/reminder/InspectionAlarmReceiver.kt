@@ -8,6 +8,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.safetylog.app.MainActivity
 import com.safetylog.app.R
+import kotlinx.coroutines.launch
 
 class InspectionAlarmReceiver : BroadcastReceiver() {
 
@@ -75,6 +76,31 @@ class InspectionAlarmReceiver : BroadcastReceiver() {
             NotificationManagerCompat.from(context).notify(reqCode, notification)
         } catch (_: SecurityException) {
             // Permission revoked or not granted
+        }
+
+        // Persist the last-fired cycle/day so edits/reschedules cannot re-post the same
+        // reminder, then schedule the next follow-up (next day while overdue / next lead day).
+        val dueTimestamp = intent.getLongExtra(InspectionReminderManager.EXTRA_DUE_TIMESTAMP, 0L)
+        val reminderManager = InspectionReminderManager(context)
+        reminderManager.markReminderFired(equipmentId, dueTimestamp)
+
+        val pendingResult = goAsync()
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO).launch {
+            try {
+                kotlinx.coroutines.withTimeout(15_000L) {
+                    val equipment = com.safetylog.app.data.SafetyLogDatabase.getDatabase(context)
+                        .equipmentDao().getEquipmentById(equipmentId)
+                    if (equipment != null && equipment.reminderEnabled) {
+                        reminderManager.scheduleReminder(equipment)
+                    } else {
+                        reminderManager.cancelReminder(equipmentId)
+                    }
+                }
+            } catch (_: Exception) {
+                // Non-fatal: the alarm that fired already delivered its notification.
+            } finally {
+                pendingResult.finish()
+            }
         }
     }
 }

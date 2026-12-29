@@ -170,6 +170,50 @@ class EquipmentFormViewModelTest {
         assertFalse(vm.uiState.value.isSavedSuccess)
     }
 
+    @Test
+    fun invalidReviewDateIsRejectedWithoutPersistingOrSilentFallback() {
+        val dao = FakeEquipmentDao()
+        val vm = EquipmentFormViewModel(null, dao, null, canMutate = { true })
+        vm.onTagIdChanged("FE-101")
+        vm.onLocationChanged("Main Hallway")
+        vm.onAssignedReviewDateChanged("")
+        vm.saveEquipment()
+
+        assertEquals(true, vm.uiState.value.reviewScheduleInvalid)
+        assertTrue(vm.uiState.value.errorMessage!!.contains("valid review date"))
+        assertFalse(vm.uiState.value.isSavedSuccess)
+        assertFalse(vm.uiState.value.isSaving)
+        assertTrue("nothing may be persisted with an invalid review date", dao.items().isEmpty())
+    }
+
+    @Test
+    fun roleWithoutAssetManagementCannotSave() {
+        val dao = FakeEquipmentDao()
+        val vm = EquipmentFormViewModel(null, dao, null, canMutate = { true }, canManageAssets = { false })
+        vm.onTagIdChanged("FE-102")
+        vm.onLocationChanged("West Hallway")
+        vm.saveEquipment()
+
+        assertEquals(EquipmentFormViewModel.ROLE_BLOCKED_MESSAGE, vm.uiState.value.errorMessage)
+        assertFalse(vm.uiState.value.isSavedSuccess)
+        assertTrue(dao.items().isEmpty())
+    }
+
+    @Test
+    fun validSaveCompletesWithoutLeavingIsSavingStuck() {
+        val dao = FakeEquipmentDao()
+        val vm = EquipmentFormViewModel(null, dao, null, canMutate = { true })
+        vm.onTagIdChanged("fe-103")
+        vm.onLocationChanged("Dock")
+        vm.saveEquipment()
+
+        assertTrue(vm.uiState.value.isSavedSuccess)
+        assertFalse(vm.uiState.value.isSaving)
+        assertEquals(1, dao.items().size)
+        assertEquals("FE-103", dao.items().first().tagId)
+        assertTrue(vm.uiState.value.errorMessage == null)
+    }
+
     private class FakeEquipmentDao(
         private val items: MutableList<EquipmentItem> = mutableListOf()
     ) : EquipmentDao {

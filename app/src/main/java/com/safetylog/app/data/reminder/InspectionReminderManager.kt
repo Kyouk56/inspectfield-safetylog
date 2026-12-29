@@ -1,18 +1,24 @@
 package com.safetylog.app.data.reminder
 
+import android.Manifest
 import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.CalendarContract
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import com.safetylog.app.MainActivity
 import com.safetylog.app.R
 import com.safetylog.app.data.model.EquipmentItem
+import java.util.Calendar
+import java.util.Locale
+import java.util.TimeZone
 
 class InspectionReminderManager(private val context: Context) {
 
@@ -45,15 +51,116 @@ class InspectionReminderManager(private val context: Context) {
             )
         }
 
-        /** Per-install secret token verifying notification intents originated from this app. */
+        internal const val REMINDER_STATE_PREFS = "safetylog_reminder_state"
+        internal const val MAX_OVERDUE_FOLLOWUP_DAYS = 30
+        internal const val PROMPT_DELAY_MS = 60_000L
+
+        /**
+         * Per-install secret token verifying notification intents originated from this app.
+         * Synchronized + committed so concurrent callers never generate/persist two different
+         * tokens (MainActivity's trust check always sees the persisted value).
+         */
+        @Synchronized
         fun getOrCreateNotificationToken(context: Context): String {
             val prefs = context.applicationContext.getSharedPreferences("safetylog_internal_tokens", Context.MODE_PRIVATE)
-            return prefs.getString("notification_secret", null) ?: run {
-                val bytes = ByteArray(24)
-                java.security.SecureRandom().nextBytes(bytes)
-                val token = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-                prefs.edit().putString("notification_secret", token).apply()
-                token
+            val existing = prefs.getString("notification_secret", null)
+            if (!existing.isNullOrEmpty()) return existing
+            val bytes = ByteArray(24)
+            java.security.SecureRandom().nextBytes(bytes)
+            val token = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            prefs.edit().putString("notification_secret", token).commit()
+            return prefs.getString("notification_secret", null)?.takeIf { it.isNotEmpty() } ?: token
+        }
+
+        /** Local calendar day key used to suppress duplicate same-day reminders. */
+        internal fun localDayKey(millis: Long, timeZone: TimeZone = TimeZone.getDefault()): String {
+            val cal = Calendar.getInstance(timeZone).apply { timeInMillis = millis }
+            return String.format(
+                Locale.US,
+                "%04d-%02d-%02d",
+                cal.get(Calendar.YEAR),
+                cal.get(Calendar.MONTH) + 1,
+                cal.get(Calendar.DAY_OF_MONTH)
+            )
+        }
+
+        /** Whole local calendar days from [fromMillis] to [toMillis] (DST-safe). */
+        internal fun localDaysBetween(fromMillis: Long, toMillis: Long, timeZone: TimeZone = TimeZone.getDefault()): Long {
+            fun epochDay(millis: Long): Long {
+                val local = Calendar.getInstance(timeZone).apply { timeInMillis = millis }
+                val utc = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+                    clear()
+                    set(local.get(Calendar.YEAR), local.get(Calendar.MONTH), local.get(Calendar.DAY_OF_MONTH))
+                }
+                return utc.timeInMillis / 86_400_000L
+            }
+            return epochDay(toMillis) - epochDay(fromMillis)
+        }
+
+        /**
+         * Lead-time trigger computed with local calendar days (not fixed 24h multiples), so
+         * a DST change between now and the due date never shifts the reminder time-of-day.
+         */
+        internal fun leadTriggerMillis(dueAtMillis: Long, leadDays: Int, timeZone: TimeZone = TimeZone.getDefault()): Long {
+            val cal = Calendar.getInstance(timeZone).apply {
+                timeInMillis = dueAtMillis
+                add(Calendar.DAY_OF_YEAR, -leadDays.coerceAtLeast(0))
+            }
+            return cal.timeInMillis
+        }
+
+        /** Next local calendar day at the same wall-clock time as [referenceMillis]. */
+        internal fun nextLocalDaySameTime(
+            referenceMillis: Long,
+            nowMillis: Long,
+            timeZone: TimeZone = TimeZone.getDefault()
+        ): Long {
+            val ref = Calendar.getInstance(timeZone).apply { timeInMillis = referenceMillis }
+            return Calendar.getInstance(timeZone).apply {
+                timeInMillis = nowMillis
+                set(Calendar.HOUR_OF_DAY, ref.get(Calendar.HOUR_OF_DAY))
+                set(Calendar.MINUTE, ref.get(Calendar.MINUTE))
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+                add(Calendar.DAY_OF_YEAR, 1)
+            }.timeInMillis
+        }
+
+        /**
+         * Trigger time for the next reminder alarm, or null when none should be scheduled.
+         *
+         * - Future due date: fires at the lead-time trigger; if lead time already passed,
+         *   fires promptly unless this cycle already notified today, in which case the next
+         *   daily lead reminder is scheduled.
+         * - Overdue: follows up daily (same local time-of-day) while overdue, capped at
+         *   [MAX_OVERDUE_FOLLOWUP_DAYS] days past due, and never re-posts twice on the same day.
+         */
+        internal fun nextTriggerMillis(
+            dueAtMillis: Long,
+            leadDays: Int,
+            nowMillis: Long,
+            firedCycleMillis: Long?,
+            firedDayKey: String?,
+            timeZone: TimeZone = TimeZone.getDefault()
+        ): Long? {
+            if (dueAtMillis <= 0L) return null
+            val todayKey = localDayKey(nowMillis, timeZone)
+            val firedThisCycleToday = firedCycleMillis == dueAtMillis && firedDayKey == todayKey
+            val leadTrigger = leadTriggerMillis(dueAtMillis, leadDays, timeZone)
+            if (dueAtMillis > nowMillis) {
+                if (leadTrigger > nowMillis) return leadTrigger
+                return if (firedThisCycleToday) {
+                    nextLocalDaySameTime(leadTrigger, nowMillis, timeZone)
+                } else {
+                    nowMillis + PROMPT_DELAY_MS
+                }
+            }
+            val overdueDays = localDaysBetween(dueAtMillis, nowMillis, timeZone)
+            if (overdueDays > MAX_OVERDUE_FOLLOWUP_DAYS) return null
+            return if (firedThisCycleToday) {
+                nextLocalDaySameTime(leadTrigger, nowMillis, timeZone)
+            } else {
+                nowMillis + PROMPT_DELAY_MS
             }
         }
 
@@ -97,9 +204,45 @@ class InspectionReminderManager(private val context: Context) {
     }
 
     private val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+    private val reminderStatePrefs =
+        context.applicationContext.getSharedPreferences(REMINDER_STATE_PREFS, Context.MODE_PRIVATE)
+
+    private fun firedCycleKey(equipmentId: Long) = "fired_cycle_$equipmentId"
+    private fun firedDayKey(equipmentId: Long) = "fired_day_$equipmentId"
+
+    /** Persists that a reminder fired for this equipment cycle at [firedAtMillis]. */
+    fun markReminderFired(
+        equipmentId: Long,
+        dueAtMillis: Long,
+        firedAtMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ) {
+        reminderStatePrefs.edit()
+            .putLong(firedCycleKey(equipmentId), dueAtMillis)
+            .putString(firedDayKey(equipmentId), localDayKey(firedAtMillis, timeZone))
+            .apply()
+    }
+
+    /** Clears persisted fired state (call when equipment is edited/its due date changes). */
+    fun clearFiredState(equipmentId: Long) {
+        reminderStatePrefs.edit()
+            .remove(firedCycleKey(equipmentId))
+            .remove(firedDayKey(equipmentId))
+            .apply()
+    }
+
+    private fun firedCycle(equipmentId: Long): Long? =
+        if (reminderStatePrefs.contains(firedCycleKey(equipmentId))) {
+            reminderStatePrefs.getLong(firedCycleKey(equipmentId), 0L)
+        } else null
+
+    private fun firedDay(equipmentId: Long): String? =
+        reminderStatePrefs.getString(firedDayKey(equipmentId), null)
 
     /**
      * Schedules a proactive Android alarm for an equipment item's next scheduled inspection.
+     * Idempotent per cycle/day: saving or rescheduling the same asset never re-posts the
+     * same reminder, and overdue assets get daily follow-ups instead of one-shot alerts.
      */
     fun scheduleReminder(equipment: EquipmentItem) {
         if (alarmManager == null) return
@@ -109,20 +252,24 @@ class InspectionReminderManager(private val context: Context) {
         }
 
         val now = System.currentTimeMillis()
-        val leadMillis = equipment.reminderLeadDays.toLong().coerceAtLeast(0L) * 24L * 60L * 60L * 1000L
-        // Clamp lead time so it never pushes the trigger before "now" or below zero.
-        val clampedLead = leadMillis.coerceAtMost((equipment.nextReviewTimestamp - now).coerceAtLeast(0L))
-        var triggerAtMillis = equipment.nextReviewTimestamp - clampedLead
-
-        if (triggerAtMillis < now) {
-            if (equipment.nextReviewTimestamp > now) {
-                // Lead time passed, but inspection is still in the future -> trigger prompt shortly
-                triggerAtMillis = now + 60_000L
-            } else {
-                // Already overdue: clear any stale alarm and don't schedule another one.
-                cancelReminder(equipment.id)
-                return
-            }
+        val tz = TimeZone.getDefault()
+        val storedCycle = firedCycle(equipment.id)
+        // The due date changed (edit/inspection advance): old fired state no longer applies.
+        if (storedCycle != null && storedCycle != equipment.nextReviewTimestamp) {
+            clearFiredState(equipment.id)
+        }
+        val effectiveCycle = if (storedCycle == equipment.nextReviewTimestamp) storedCycle else null
+        val triggerAtMillis = nextTriggerMillis(
+            dueAtMillis = equipment.nextReviewTimestamp,
+            leadDays = equipment.reminderLeadDays,
+            nowMillis = now,
+            firedCycleMillis = effectiveCycle,
+            firedDayKey = firedDay(equipment.id),
+            timeZone = tz
+        )
+        if (triggerAtMillis == null) {
+            cancelAlarmOnly(equipment.id)
+            return
         }
 
         val intent = Intent(context, InspectionAlarmReceiver::class.java).apply {
@@ -163,9 +310,14 @@ class InspectionReminderManager(private val context: Context) {
     }
 
     /**
-     * Cancels any pending alarm for the given equipment ID.
+     * Cancels any pending alarm for the given equipment ID and clears its fired state.
      */
     fun cancelReminder(equipmentId: Long) {
+        cancelAlarmOnly(equipmentId)
+        clearFiredState(equipmentId)
+    }
+
+    private fun cancelAlarmOnly(equipmentId: Long) {
         if (alarmManager == null) return
         val intent = Intent(context, InspectionAlarmReceiver::class.java).apply {
             action = ACTION_INSPECTION_REMINDER
@@ -222,11 +374,26 @@ class InspectionReminderManager(private val context: Context) {
         }
     }
 
+    /** True when notifications are enabled and (API 33+) POST_NOTIFICATIONS is granted. */
+    fun areNotificationsAllowed(context: Context): Boolean {
+        val manager = NotificationManagerCompat.from(context)
+        if (!manager.areNotificationsEnabled()) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+        return true
+    }
+
     /**
      * Sends an immediate test notification to verify channel audio, vibration, and banner formatting.
+     * Returns false when notifications are disabled or the POST_NOTIFICATIONS permission is denied.
      */
     fun sendTestNotification(): Boolean {
         initNotificationChannel(context)
+        if (!areNotificationsAllowed(context)) return false
 
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP

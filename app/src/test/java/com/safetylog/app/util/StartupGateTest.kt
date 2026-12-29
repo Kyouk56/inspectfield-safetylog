@@ -20,17 +20,21 @@ class StartupGateTest {
         val gate = StartupGate(timeoutMs = 15_000L)
         assertFalse(gate.isReady)
         assertFalse(gate.ready.value)
+        assertFalse(gate.failed.value)
 
         assertTrue(gate.markReady())
         assertTrue(gate.isReady)
         assertTrue(gate.ready.value)
+        assertFalse(gate.failed.value)
 
         assertFalse("a second markReady must not count as a transition", gate.markReady())
+        assertTrue(gate.isReady)
+        assertFalse("a ready gate cannot be failed", gate.markFailed())
         assertTrue(gate.isReady)
     }
 
     @Test
-    fun watchdogReleasesTheGateWhenStartupWedges() = runTest {
+    fun watchdogMarksFailedInsteadOfReleasingGateWhenStartupWedges() = runTest {
         val gate = StartupGate(timeoutMs = 15_000L)
         var timeouts = 0
         gate.startWatchdog(backgroundScope) { timeouts++ }
@@ -43,13 +47,21 @@ class StartupGateTest {
         advanceTimeBy(1L)
         runCurrent()
         assertEquals("watchdog fires once the timeout elapses", 1, timeouts)
-        assertTrue("a wedged startup must never leave the UI gate closed", gate.isReady)
+        assertTrue("timeout must surface the retry/error state", gate.isFailed)
+        assertTrue(gate.failed.value)
+        assertFalse("timeout must never compose the nav graph with unfinished deps", gate.isReady)
+        assertFalse(gate.ready.value)
 
-        // A later completion from the startup coroutine is an idempotent no-op.
-        advanceTimeBy(60_000L)
-        runCurrent()
-        assertEquals(1, timeouts)
+        // A late startup completion cannot silently flip a failed gate to ready.
         assertFalse(gate.markReady())
+        assertTrue(gate.isFailed)
+
+        // Retry resets a failed gate; next startup can succeed.
+        assertTrue(gate.reset())
+        assertFalse(gate.isFailed)
+        assertTrue(gate.markReady())
+        assertTrue(gate.isReady)
+        assertFalse("reset is only allowed from FAILED", gate.reset())
     }
 
     @Test
@@ -78,7 +90,8 @@ class StartupGateTest {
 
         advanceTimeBy(60_000L)
         runCurrent()
-        assertEquals("a cancelled watchdog never releases the gate", 0, timeouts)
+        assertEquals("a cancelled watchdog never fires", 0, timeouts)
         assertFalse(gate.isReady)
+        assertFalse(gate.isFailed)
     }
 }

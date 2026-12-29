@@ -91,16 +91,24 @@ object ChecklistRegistry {
 
             hasPrefix("extinguisher") || isExtinguisherAgent -> fireExtinguisherChecklist
 
-            // Eyewash stations / safety showers, including compound forms.
+            // Eyewash stations / safety showers, including compound forms. A standalone
+            // "Emergency Shower" / "Safety Shower" routes here, not to lighting.
             hasPrefix("eyewash") ||
-                (has("eye") && (has("wash") || hasPrefix("shower"))) ||
-                (hasPrefix("shower") && has("safety")) -> eyeWashChecklist
+                hasPrefix("shower") ||
+                (has("eye") && (has("wash") || hasPrefix("shower"))) -> eyeWashChecklist
 
             // Fire door assemblies outrank lighting: "fire exit door" is a door.
             (has("fire") && has("door")) || hasPrefix("firedoor") -> fireDoorChecklist
 
-            // Emergency / exit / egress lighting.
-            has("exit") || has("egress") || has("emergency") || hasPrefix("light") -> emergencyLightingChecklist
+            // Emergency / exit / egress lighting. A bare "emergency" word is not enough
+            // ("Emergency Shower" is handled above, "Emergency Generator" stays general);
+            // the name must also mention a lighting fixture, sign, exit or egress.
+            has("exit") || has("egress") ||
+                (has("emergency") && (
+                    hasPrefix("light") || has("lighting") || hasPrefix("lamp") ||
+                        has("lamp") || has("lamps") || has("unit") || has("units") ||
+                        hasPrefix("floodlight") || has("sign") || has("signage")
+                    )) -> emergencyLightingChecklist
 
             else -> generalSafetyChecklist
         }

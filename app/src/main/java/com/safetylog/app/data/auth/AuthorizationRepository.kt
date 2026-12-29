@@ -232,6 +232,22 @@ class AuthorizationRepository internal constructor(
             is ApiResult.InvalidResponse -> result
         }
 
+    /**
+     * Self-service account deletion (DELETE /v1/account). On a confirmed deletion or an
+     * active account_deleted tombstone the local signed snapshot is dropped (it can no longer
+     * refresh). Other failures leave local state untouched.
+     */
+    suspend fun deleteAccount(): AccountDeletionOutcome {
+        val current = _snapshot.value
+            ?: return AccountDeletionOutcome.InvalidResponse("No authorization snapshot")
+        val outcome = api.deleteAccount(current.token)
+        when (outcome) {
+            is AccountDeletionOutcome.Deleted, AccountDeletionOutcome.AlreadyDeleted -> clear()
+            else -> Unit
+        }
+        return outcome
+    }
+
     fun clear() {
         _snapshot.value = null
         snapshotStore.setSnapshotToken(null)

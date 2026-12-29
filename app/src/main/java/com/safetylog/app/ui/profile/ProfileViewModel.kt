@@ -349,17 +349,11 @@ class ProfileViewModel(
                     profileDao.upsertProfile(profile)
                     persistedSnapshot = profile
                     Log.d(TAG, "saveProfile: persisted inspector_profiles id=${profile.id}")
-                    if (authRepository.currentUser.value == null && s.inspectorName.isNotBlank()) {
-                        Log.w(
-                            TAG,
-                            "saveProfile: no active session -> minting NEW auth session from profile form " +
-                                "email=${mask("email", s.contactEmail)} (identity is unverified free-text, not a validated OAuth claim)"
-                        )
-                        authRepository.signInWithEmail(
-                            displayName = s.inspectorName.trim(),
-                            email = s.contactEmail.trim().ifBlank { "inspector@safetylog.app" }
-                        )
-                        Log.d(TAG, "saveProfile: minted session role=${authRepository.currentUser.value?.role}")
+                    // Signed-out saves persist the local inspector profile only. Never mint
+                    // an "authenticated" session from free-text form fields — sign-in must go
+                    // through the explicit auth flow.
+                    if (authRepository.currentUser.value == null) {
+                        Log.d(TAG, "saveProfile: no active session -> local profile saved without creating an auth session")
                     }
                     // The saved values are now the persisted truth, so every field is
                     // clean again. Leaving edits flagged dirty is what previously made

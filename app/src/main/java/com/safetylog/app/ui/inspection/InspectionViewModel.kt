@@ -39,6 +39,12 @@ data class InspectionUiState(
     val showPaywall: Boolean = false,
     val errorMessage: String? = null,
     val isSavedSuccess: Boolean = false,
+    // Async post-save webhook dispatch / cloud backup status (additive; save never blocks on them).
+    val syncDispatchPending: Boolean = false,
+    val syncDispatchError: String? = null,
+    val pendingWebhookDispatches: Int = 0,
+    val backupPending: Boolean = false,
+    val backupError: String? = null,
     val isAdFree: Boolean = false,
     val subscriptionTier: SubscriptionTier = SubscriptionTier.FREE,
     val effectiveTier: SubscriptionTier = SubscriptionTier.FREE,
@@ -323,34 +329,81 @@ class InspectionViewModel(
                     reminderManager?.scheduleReminder(updatedEquipment)
                 }
 
-                // Enterprise Zero-Cost Dispatch: Trigger corporate webhook and cloud drive backup if active and enabled
-                val canDispatch = AuthorizationPolicy.allowsSharingEntitlement(
-                    serverConfigured = ServerAuthorization.isConfigured,
+                // Save result is committed immediately; webhook dispatch and cloud backup run
+                // asynchronously afterwards and never block the UI (failures are queued in the
+                // bounded retry outbox / surfaced via additive state fields).
+                _uiState.update { it.copy(isSaving = false, isSavedSuccess = true) }
+
+                val savedRecord = record.copy(id = insertedId)
+                launchPostSaveSync(
+                    savedRecord = savedRecord,
+                    equipment = currentEq,
                     snapshot = snapshot,
-                    localAllowsSharing = billingRepository.canShareBetweenAccounts.value,
                     sessionRejected = sessionRejected
                 )
-                if (canDispatch) {
-                    val companyConfig = billingRepository.companyOAuthConfig.value
-                    if (companyConfig.webhookAutoDispatch && companyConfig.webhookUrl.isNotBlank()) {
-                        try {
-                            teamSyncEngine?.dispatchInspectionToWebhook(
-                                inspection = record.copy(id = insertedId),
-                                equipment = currentEq,
-                                config = companyConfig
-                            )
-                        } catch (_: Exception) {}
-                    }
-                    if (companyConfig.cloudDriveAutoBackup && companyConfig.cloudDriveFolderUri.isNotBlank()) {
-                        try {
-                            teamSyncEngine?.backupToCloudDriveFolder(companyConfig.cloudDriveFolderUri)
-                        } catch (_: Exception) {}
-                    }
-                }
-
-                _uiState.update { it.copy(isSaving = false, isSavedSuccess = true) }
             } catch (e: Exception) {
                 _uiState.update { it.copy(isSaving = false, errorMessage = "Error saving inspection: ${e.message}") }
+            }
+        }
+    }
+
+    /**
+     * Fire-and-forget post-save sync: retries queued dispatches, sends the new inspection
+     * through the deduped outbox, then backs up to the cloud folder. Runs on its own
+     * coroutine so the inspection save completes without waiting on network I/O.
+     */
+    private fun launchPostSaveSync(
+        savedRecord: InspectionRecord,
+        equipment: EquipmentItem?,
+        snapshot: com.safetylog.app.data.auth.AuthorizationSnapshot?,
+        sessionRejected: Boolean
+    ) {
+        val canDispatch = AuthorizationPolicy.allowsSharingEntitlement(
+            serverConfigured = ServerAuthorization.isConfigured,
+            snapshot = snapshot,
+            localAllowsSharing = billingRepository.canShareBetweenAccounts.value,
+            sessionRejected = sessionRejected
+        )
+        if (!canDispatch) return
+        val engine = teamSyncEngine ?: return
+        val companyConfig = billingRepository.companyOAuthConfig.value
+        viewModelScope.launch {
+            if (companyConfig.webhookAutoDispatch && companyConfig.webhookUrl.isNotBlank()) {
+                try {
+                    // Retry previously queued failures first (bounded; still-failing stay queued).
+                    engine.retryOutboxDispatches(companyConfig)
+                } catch (_: Exception) {}
+                _uiState.update {
+                    it.copy(syncDispatchPending = true, syncDispatchError = null, pendingWebhookDispatches = engine.pendingOutboxCount())
+                }
+                val result = try {
+                    engine.dispatchInspectionWithOutbox(savedRecord, equipment, companyConfig)
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
+                val failedMessage = result.exceptionOrNull()?.localizedMessage
+                    ?: if (result.isFailure) "Webhook dispatch failed; queued for retry." else null
+                _uiState.update {
+                    it.copy(
+                        syncDispatchPending = false,
+                        syncDispatchError = failedMessage,
+                        pendingWebhookDispatches = engine.pendingOutboxCount()
+                    )
+                }
+            }
+            if (companyConfig.cloudDriveAutoBackup && companyConfig.cloudDriveFolderUri.isNotBlank()) {
+                _uiState.update { it.copy(backupPending = true, backupError = null) }
+                val backup = try {
+                    engine.backupToCloudDriveFolder(companyConfig.cloudDriveFolderUri)
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
+                _uiState.update {
+                    it.copy(
+                        backupPending = false,
+                        backupError = backup.exceptionOrNull()?.localizedMessage
+                    )
+                }
             }
         }
     }

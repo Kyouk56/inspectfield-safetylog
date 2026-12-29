@@ -27,8 +27,10 @@ class BootReceiver : BroadcastReceiver() {
                     val allEquipment = db.equipmentDao().getAllEquipment()
                     val reminderManager = InspectionReminderManager(context)
 
+                    // Include overdue assets too: scheduleReminder() schedules daily
+                    // follow-ups (bounded) for them instead of silently dropping the alarm.
                     val activeReminders = allEquipment.filter {
-                        it.reminderEnabled && it.nextReviewTimestamp > System.currentTimeMillis()
+                        it.reminderEnabled && it.nextReviewTimestamp > 0L
                     }
                     reminderManager.rescheduleAll(activeReminders) { isActive }
                 }

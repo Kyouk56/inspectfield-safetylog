@@ -81,6 +81,7 @@ class SecureTokenStorage(private val context: Context) {
         private const val PREF_FORCE_SANDBOX_AUTH = "sec_force_sandbox_auth"
         private const val PREF_AUTH_SNAPSHOT = "sec_authz_snapshot_jwt"
         private const val PREF_AUTH_SESSION_REJECTED = "sec_authz_session_rejected"
+        private const val PREF_SYNC_TOKEN = "sec_enterprise_sync_token"
     }
 
     /** Encrypted cache of the server-signed authorization snapshot. */
@@ -123,6 +124,17 @@ class SecureTokenStorage(private val context: Context) {
 
     fun setSandboxAuthForced(forced: Boolean) {
         securePrefs.edit().putBoolean(PREF_FORCE_SANDBOX_AUTH, forced).apply()
+    }
+
+    /** Dedicated per-integration Enterprise REST sync token (never the user's session token). */
+    fun getSyncToken(): String? = securePrefs.getString(PREF_SYNC_TOKEN, null)
+
+    fun setSyncToken(token: String?) {
+        if (token.isNullOrBlank()) {
+            securePrefs.edit().remove(PREF_SYNC_TOKEN).apply()
+        } else {
+            securePrefs.edit().putString(PREF_SYNC_TOKEN, token.trim()).apply()
+        }
     }
 
     /**

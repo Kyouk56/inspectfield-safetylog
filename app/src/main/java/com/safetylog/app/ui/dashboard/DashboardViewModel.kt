@@ -64,7 +64,9 @@ data class DashboardUiState(
     // Same gate as DashboardViewModel.canMutate(): false when privileged mutations are
     // fail-closed (no fresh signed snapshot, offline, or rejected session). Screens use
     // this to disable/explain billing and decommission actions instead of silently no-oping.
-    val canMutateNow: Boolean = false
+    val canMutateNow: Boolean = false,
+    /** Clock snapshot used for due-status calculations; refreshed by a minute ticker. */
+    val nowMillis: Long = System.currentTimeMillis()
 ) {
     val canPreviewLowerRoles: Boolean = authoritativeRole != UserRole.USER
 
@@ -74,7 +76,7 @@ data class DashboardUiState(
     val passedCount: Int = equipmentList.count { it.lastInspectionStatus.equals("PASSED", ignoreCase = true) }
     val deficientCount: Int = equipmentList.count { it.lastInspectionStatus.equals("DEFICIENT", ignoreCase = true) }
     val dueCount: Int = equipmentList.count { item ->
-        item.lastInspectionDate == null || (item.equipment.nextReviewTimestamp in 1..System.currentTimeMillis())
+        item.lastInspectionDate == null || (item.equipment.nextReviewTimestamp in 1..nowMillis)
     }
 
     val isSubscriptionDelinquentOrCancelled: Boolean =
@@ -83,7 +85,7 @@ data class DashboardUiState(
                 !paymentStatus.isGoodStanding
 
     val filteredList: List<EquipmentWithLatestInspection> = run {
-        val now = System.currentTimeMillis()
+        val now = nowMillis
         equipmentList.filter { item ->
             val matchesSearch = searchQuery.isBlank() ||
                 item.equipment.tagId.contains(searchQuery, ignoreCase = true) ||
@@ -155,7 +157,8 @@ class DashboardViewModel(
     private val authorizationRepository: com.safetylog.app.data.auth.AuthorizationRepository,
     private val teamSyncEngine: TeamSyncEngine? = null,
     private val reminderManager: InspectionReminderManager? = null,
-    private val networkMonitor: com.safetylog.app.util.NetworkMonitor? = null
+    private val networkMonitor: com.safetylog.app.util.NetworkMonitor? = null,
+    private val mediaCleanup: com.safetylog.app.data.InspectionMediaCleanup? = null
 ) : ViewModel() {
 
     private val _searchQuery = MutableStateFlow("")
@@ -213,12 +216,22 @@ class DashboardViewModel(
         SnapshotState(signed, sessionRejected, nowEpochSeconds)
     }
 
+    // Minute ticker so OVERDUE/due counts update live while the dashboard is open even when
+    // no equipment or inspection rows change. Tied to the stateIn WhileSubscribed lifecycle.
+    private val clockFlow: Flow<Long> = flow {
+        while (true) {
+            emit(System.currentTimeMillis())
+            kotlinx.coroutines.delay(60_000L)
+        }
+    }
+
     val uiState: StateFlow<DashboardUiState> = combine(
         equipmentCoreFlow,
         entitlementFlow,
         authStateFlow,
-        snapshotStateFlow
-    ) { core, entitlement, auth, snapshotState ->
+        snapshotStateFlow,
+        clockFlow
+    ) { core, entitlement, auth, snapshotState, nowMillis ->
         val signed = snapshotState.signed
         val sessionRejectedRaw = snapshotState.sessionRejected
         val nowEpochSeconds = snapshotState.nowEpochSeconds
@@ -347,7 +360,8 @@ class DashboardViewModel(
                 snapshotExpired = signed?.isExpired ?: true,
                 online = auth.online,
                 localFallbackAllowed = authorizationRepository.allowsLocalFallback
-            )
+            ),
+            nowMillis = nowMillis
         )
     }.stateIn(
         scope = viewModelScope,
@@ -426,8 +440,21 @@ class DashboardViewModel(
     fun deleteEquipment(equipment: EquipmentItem): Boolean {
         if (!canMutate() || !uiState.value.userRole.canDeleteAssets) return false
         viewModelScope.launch {
+            // Collect media paths before the cascade delete removes the inspection rows.
+            val records = try {
+                inspectionDao.getInspectionsInRange(0L, Long.MAX_VALUE)
+                    .filter { it.equipmentId == equipment.id }
+            } catch (_: Exception) {
+                emptyList()
+            }
             equipmentDao.deleteEquipment(equipment)
             reminderManager?.cancelReminder(equipment.id)
+            // Delete signature/photo files only after the DB delete succeeded.
+            try {
+                mediaCleanup?.deleteForRecords(records)
+            } catch (_: Exception) {
+                // Orphaned media must not fail the user-visible delete.
+            }
         }
         return true
     }
@@ -439,7 +466,7 @@ class DashboardViewModel(
     fun rescheduleAllReminders() {
         viewModelScope.launch {
             val all = equipmentDao.getAllEquipment()
-            reminderManager?.rescheduleAll(all.filter { it.reminderEnabled && it.nextReviewTimestamp > System.currentTimeMillis() })
+            reminderManager?.rescheduleAll(all.filter { it.reminderEnabled && it.nextReviewTimestamp > 0L })
         }
     }
 
@@ -793,7 +820,8 @@ class DashboardViewModel(
         private val authorizationRepository: com.safetylog.app.data.auth.AuthorizationRepository,
         private val teamSyncEngine: TeamSyncEngine? = null,
         private val reminderManager: InspectionReminderManager? = null,
-        private val networkMonitor: com.safetylog.app.util.NetworkMonitor? = null
+        private val networkMonitor: com.safetylog.app.util.NetworkMonitor? = null,
+        private val mediaCleanup: com.safetylog.app.data.InspectionMediaCleanup? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -806,7 +834,8 @@ class DashboardViewModel(
                 authorizationRepository,
                 teamSyncEngine,
                 reminderManager,
-                networkMonitor
+                networkMonitor,
+                mediaCleanup
             ) as T
         }
     }

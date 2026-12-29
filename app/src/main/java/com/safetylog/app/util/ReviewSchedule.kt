@@ -19,6 +19,8 @@ object ReviewSchedule {
     const val DATE_PATTERN = "MMM dd, yyyy"
     const val TIME_PATTERN = "hh:mm a"
 
+    // Deprecated fixed-day mapping kept for callers that display nominal lengths.
+    // [nextReview] uses calendar months/years so due dates do not drift.
     fun frequencyDays(frequency: String): Int = when (frequency) {
         "Daily" -> 1
         "Weekly" -> 7
@@ -30,7 +32,11 @@ object ReviewSchedule {
         else -> 30
     }
 
-    /** Formatted due date and epoch millis for "now + frequency" evaluated in [timeZone]. */
+    /**
+     * Calendar-based schedule: month/year frequencies advance by calendar months/years
+     * (Calendar clamps day-of-month, e.g. Jan 31 + 1 month -> Feb 28/29) instead of fixed
+     * 30/365-day steps that drift the due date around the year.
+     */
     fun nextReview(
         frequency: String,
         nowMillis: Long = System.currentTimeMillis(),
@@ -38,7 +44,13 @@ object ReviewSchedule {
     ): Pair<String, Long> {
         val cal = Calendar.getInstance(timeZone).apply {
             timeInMillis = nowMillis
-            add(Calendar.DAY_OF_YEAR, frequencyDays(frequency))
+            when (frequency) {
+                "Monthly" -> add(Calendar.MONTH, 1)
+                "Quarterly" -> add(Calendar.MONTH, 3)
+                "Semi-Annually" -> add(Calendar.MONTH, 6)
+                "Annually" -> add(Calendar.YEAR, 1)
+                else -> add(Calendar.DAY_OF_YEAR, frequencyDays(frequency))
+            }
         }
         val format = SimpleDateFormat(DATE_PATTERN, Locale.US).apply { this.timeZone = timeZone }
         return Pair(format.format(Date(cal.timeInMillis)), cal.timeInMillis)

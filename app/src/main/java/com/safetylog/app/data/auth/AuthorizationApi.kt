@@ -19,6 +19,25 @@ sealed class ApiResult<out T> {
 
 data class TransportResponse(val code: Int, val body: String?)
 
+/** Distinct outcomes for self-service server account deletion (DELETE /v1/account). */
+sealed class AccountDeletionOutcome {
+    /** Server deleted the account (idempotent counts; booleans/counts only, no PII). */
+    data class Deleted(
+        val credential: Boolean,
+        val role: Boolean,
+        val entitlement: Boolean,
+        val rosterMember: Boolean,
+        val bindings: Int
+    ) : AccountDeletionOutcome()
+
+    /** 401 account_deleted: the account was already deleted (tombstone active). */
+    data object AlreadyDeleted : AccountDeletionOutcome()
+
+    data class HttpError(val code: Int, val message: String, val errorCode: String? = null) : AccountDeletionOutcome()
+    data class NetworkError(val cause: Throwable) : AccountDeletionOutcome()
+    data class InvalidResponse(val message: String) : AccountDeletionOutcome()
+}
+
 /** Injectable transport — keeps the API client unit-testable without a real server. */
 interface AuthorizationTransport {
     suspend fun request(method: String, path: String, body: String?, bearer: String?): TransportResponse
@@ -137,6 +156,21 @@ class AuthorizationApi(private val transport: AuthorizationTransport) {
         return safeRequest("POST", "/v1/purchases/verify", body, snapshot)
     }
 
+    /**
+     * Self-service account deletion: DELETE /v1/account with the signed snapshot bearer.
+     * Never sends an email parameter; the server deletes only the snapshot's verified account.
+     */
+    suspend fun deleteAccount(snapshot: String): AccountDeletionOutcome {
+        val response = try {
+            transport.request("DELETE", "/v1/account", null, snapshot)
+        } catch (e: IOException) {
+            return AccountDeletionOutcome.NetworkError(e)
+        } catch (e: IllegalArgumentException) {
+            return AccountDeletionOutcome.InvalidResponse(e.message ?: "Invalid authorization transport configuration")
+        }
+        return parseAccountDeletionResponse(response.code, response.body)
+    }
+
     private suspend fun safeRequest(method: String, path: String, body: String?, bearer: String?): ApiResult<String> {
         val response = try {
             transport.request(method, path, body, bearer)
@@ -162,5 +196,32 @@ class AuthorizationApi(private val transport: AuthorizationTransport) {
         val raw = response.body ?: return ApiResult.InvalidResponse("Empty response")
         return runCatching { JSONObject(raw).getString("snapshot") }
             .fold(onSuccess = { ApiResult.Success(it) }, onFailure = { ApiResult.InvalidResponse("Missing snapshot") })
+    }
+
+    companion object {
+        /** Pure response parser for DELETE /v1/account (testable without HTTP). */
+        internal fun parseAccountDeletionResponse(code: Int, body: String?): AccountDeletionOutcome {
+            val json = body?.takeIf { it.isNotBlank() }?.let { runCatching { JSONObject(it) }.getOrNull() }
+            if (code in 200..299) {
+                if (json == null) return AccountDeletionOutcome.InvalidResponse("Empty or invalid account-deletion response")
+                val ok = json.optBoolean("ok", false)
+                val deleted = json.optJSONObject("deleted")
+                if (!ok && deleted == null) return AccountDeletionOutcome.InvalidResponse("Account deletion was not confirmed")
+                return AccountDeletionOutcome.Deleted(
+                    credential = deleted?.optBoolean("credential", false) ?: false,
+                    role = deleted?.optBoolean("role", false) ?: false,
+                    entitlement = deleted?.optBoolean("entitlement", false) ?: false,
+                    rosterMember = deleted?.optBoolean("rosterMember", false) ?: false,
+                    bindings = deleted?.optInt("bindings", 0) ?: 0
+                )
+            }
+            val errorText = json?.optString("error").orEmpty()
+            val errorCode = json?.optString("code")?.trim()?.takeIf { it.isNotBlank() }
+            if (code == 401 && (errorText == "account_deleted" || errorCode == "account_deleted")) {
+                return AccountDeletionOutcome.AlreadyDeleted
+            }
+            val message = json?.optString("message").orEmpty().ifBlank { errorText }.ifBlank { "HTTP $code" }
+            return AccountDeletionOutcome.HttpError(code, message, errorCode ?: errorText.takeIf { it.isNotBlank() })
+        }
     }
 }

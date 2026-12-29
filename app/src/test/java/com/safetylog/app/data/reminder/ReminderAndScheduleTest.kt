@@ -3,8 +3,11 @@ package com.safetylog.app.data.reminder
 import com.safetylog.app.data.model.EquipmentItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Calendar
+import java.util.TimeZone
 
 class ReminderAndScheduleTest {
 
@@ -78,4 +81,89 @@ class ReminderAndScheduleTest {
         assertEquals("extra_equipment_id", InspectionReminderManager.EXTRA_EQUIPMENT_ID)
         assertEquals("extra_tag_id", InspectionReminderManager.EXTRA_TAG_ID)
     }
+
+    @Test
+    fun leadTriggerIsCalendarDayBasedAndDstSafe() {
+        // America/New_York springs forward on 2027-03-14. A 1-day lead must stay at the same
+        // local wall-clock time (not shift to 08:00 as fixed 24h millis does across the jump).
+        val ny = TimeZone.getTimeZone("America/New_York")
+        val due = Calendar.getInstance(ny).apply {
+            clear()
+            set(2027, Calendar.MARCH, 14, 9, 0, 0)
+        }.timeInMillis
+        val lead = InspectionReminderManager.leadTriggerMillis(due, 1, ny)
+        val leadCal = Calendar.getInstance(ny).apply { timeInMillis = lead }
+        assertEquals(13, leadCal.get(Calendar.DAY_OF_MONTH))
+        assertEquals(9, leadCal.get(Calendar.HOUR_OF_DAY))
+        assertEquals(0, leadCal.get(Calendar.MINUTE))
+
+        // Sanity: fixed 24h before due would have been 08:00 local across the DST jump.
+        val naive = Calendar.getInstance(ny).apply { timeInMillis = due - 24L * 60L * 60L * 1000L }
+        assertEquals(8, naive.get(Calendar.HOUR_OF_DAY))
+    }
+
+    @Test
+    fun futureLeadReminderFiresAtLeadTriggerAndDoesNotRepeatSameDay() {
+        val utc = TimeZone.getTimeZone("UTC")
+        val now = utcMillis(utc, 2027, Calendar.JANUARY, 10, 12)
+        val due = utcMillis(utc, 2027, Calendar.JANUARY, 15, 9)
+
+        // Lead trigger is 1 day before due at 09:00 (future) -> scheduled exactly then.
+        val first = InspectionReminderManager.nextTriggerMillis(due, 1, now, null, null, utc)
+        assertEquals(utcMillis(utc, 2027, Calendar.JANUARY, 14, 9), first)
+
+        // Inside the lead window (lead trigger already passed), not yet fired today -> prompt soon.
+        val inWindowNow = utcMillis(utc, 2027, Calendar.JANUARY, 14, 12)
+        val prompt = InspectionReminderManager.nextTriggerMillis(due, 1, inWindowNow, null, null, utc)
+        assertEquals(inWindowNow + InspectionReminderManager.PROMPT_DELAY_MS, prompt)
+
+        // Same cycle already fired today -> save/reschedule schedules tomorrow, not 60s later.
+        val todayKey = InspectionReminderManager.localDayKey(inWindowNow, utc)
+        val next = InspectionReminderManager.nextTriggerMillis(due, 1, inWindowNow, due, todayKey, utc)
+        assertEquals(utcMillis(utc, 2027, Calendar.JANUARY, 15, 9), next)
+
+        // An edited due date (different cycle) clears the fired-day suppression.
+        val newDue = utcMillis(utc, 2027, Calendar.FEBRUARY, 20, 9)
+        val newCycle = InspectionReminderManager.nextTriggerMillis(newDue, 1, inWindowNow, due, todayKey, utc)
+        assertEquals(utcMillis(utc, 2027, Calendar.FEBRUARY, 19, 9), newCycle)
+    }
+
+    @Test
+    fun overdueRemindersFollowUpDailyUntilCapped() {
+        val utc = TimeZone.getTimeZone("UTC")
+        val due = utcMillis(utc, 2027, Calendar.JANUARY, 10, 9)
+        val now = utcMillis(utc, 2027, Calendar.JANUARY, 12, 15)
+
+        // Overdue and not yet notified today -> fire promptly.
+        val prompt = InspectionReminderManager.nextTriggerMillis(due, 1, now, due, "2027-01-11", utc)
+        assertEquals(now + InspectionReminderManager.PROMPT_DELAY_MS, prompt)
+
+        // Overdue and already notified today -> next local day at the due time-of-day.
+        val todayKey = InspectionReminderManager.localDayKey(now, utc)
+        val followUp = InspectionReminderManager.nextTriggerMillis(due, 1, now, due, todayKey, utc)
+        assertEquals(utcMillis(utc, 2027, Calendar.JANUARY, 13, 9), followUp)
+
+        // Past the follow-up cap -> no further reminders.
+        val wayOverdue = utcMillis(utc, 2027, Calendar.MARCH, 1, 9)
+        assertNull(InspectionReminderManager.nextTriggerMillis(due, 1, wayOverdue, due, "2027-02-28", utc))
+        // Disabled/blank due dates never schedule.
+        assertNull(InspectionReminderManager.nextTriggerMillis(0L, 1, now, null, null, utc))
+    }
+
+    @Test
+    fun localDayKeyAndDaysBetweenHandleDstDays() {
+        val ny = TimeZone.getTimeZone("America/New_York")
+        val before = Calendar.getInstance(ny).apply { clear(); set(2027, Calendar.MARCH, 13, 23, 0, 0) }.timeInMillis
+        val after = Calendar.getInstance(ny).apply { clear(); set(2027, Calendar.MARCH, 15, 1, 0, 0) }.timeInMillis
+        assertEquals("2027-03-13", InspectionReminderManager.localDayKey(before, ny))
+        assertEquals("2027-03-15", InspectionReminderManager.localDayKey(after, ny))
+        // Calendar days, not elapsed-hours/24 (the 14th is a 23-hour DST day).
+        assertEquals(2L, InspectionReminderManager.localDaysBetween(before, after, ny))
+    }
+
+    private fun utcMillis(tz: TimeZone, year: Int, month: Int, day: Int, hour: Int): Long =
+        Calendar.getInstance(tz).apply {
+            clear()
+            set(year, month, day, hour, 0, 0)
+        }.timeInMillis
 }

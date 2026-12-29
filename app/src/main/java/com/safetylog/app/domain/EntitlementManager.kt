@@ -6,26 +6,44 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flow
-import java.util.Calendar
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.TimeZone
 
-class EntitlementManager(private val inspectionDao: InspectionDao) {
+class EntitlementManager(
+    private val inspectionDao: InspectionDao,
+    private val quotaStore: FreeQuotaStore? = null,
+    private val nowMillis: () -> Long = { System.currentTimeMillis() },
+    private val timeZone: TimeZone = TimeZone.getDefault()
+) {
 
     val FREE_MONTHLY_LIMIT = 5
 
-    private fun getStartOfMonthTimestamp(): Long {
-        val calendar = Calendar.getInstance().apply {
-            set(Calendar.DAY_OF_MONTH, 1)
-            set(Calendar.HOUR_OF_DAY, 0)
-            set(Calendar.MINUTE, 0)
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
+    private val quotaMutex = Mutex()
+
+    private fun getStartOfMonthTimestamp(): Long =
+        FreeQuotaPolicy.startOfMonthMillis(nowMillis(), timeZone)
+
+    private fun currentMonthKey(): String =
+        FreeQuotaPolicy.monthKey(nowMillis(), timeZone)
+
+    /**
+     * Reads the effective monthly usage and persists the monotonic counter (bootstraps from
+     * the live DB count when the stored key is absent or stale; deletion never lowers it).
+     */
+    private suspend fun effectiveCountLocked(): Int {
+        val monthKey = currentMonthKey()
+        val dbCount = inspectionDao.countInspectionsSince(getStartOfMonthTimestamp())
+        val store = quotaStore ?: return dbCount
+        val stored = store.read()
+        val effective = FreeQuotaPolicy.effectiveCount(stored.monthKey, stored.count, monthKey, dbCount)
+        if (stored.monthKey != monthKey || stored.count != effective) {
+            store.write(monthKey, effective)
         }
-        return calendar.timeInMillis
+        return effective
     }
 
-    suspend fun countInspectionsThisMonth(): Int {
-        return inspectionDao.countInspectionsSince(getStartOfMonthTimestamp())
-    }
+    suspend fun countInspectionsThisMonth(): Int = quotaMutex.withLock { effectiveCountLocked() }
 
     /**
      * D-11: recompute the month boundary on every emission and once a minute, so a
@@ -40,26 +58,54 @@ class EntitlementManager(private val inspectionDao: InspectionDao) {
         }
         return combine(inspectionDao.getAllInspections(), minuteTick) { inspections, _ ->
             val start = getStartOfMonthTimestamp()
-            inspections.count { it.timestamp >= start }
+            val dbCount = inspections.count { it.timestamp >= start }
+            val store = quotaStore ?: return@combine dbCount
+            val stored = store.read()
+            FreeQuotaPolicy.effectiveCount(
+                stored.monthKey,
+                stored.count,
+                FreeQuotaPolicy.monthKey(nowMillis(), timeZone),
+                dbCount
+            )
         }
     }
 
-    /** D-11: check-and-insert in one serialized operation so concurrent saves cannot
-     * both slip past the free-tier quota. Returns null when the quota is exhausted. */
-    suspend fun tryCreateInspection(record: InspectionRecord, isProUser: Boolean): Long? {
-        if (isProUser) return inspectionDao.insertInspection(record)
-        return inspectionDao.insertInspectionIfUnderQuota(record, getStartOfMonthTimestamp(), FREE_MONTHLY_LIMIT)
+    /**
+     * D-11: check-and-insert serialized so concurrent saves cannot both slip past the free
+     * quota. The persistent monthly counter also covers rows a cascade delete removed, so
+     * deleting equipment cannot reset the allowance. Pro bypass is unchanged.
+     * Returns null when the quota is exhausted.
+     */
+    suspend fun tryCreateInspection(record: InspectionRecord, isProUser: Boolean): Long? =
+        quotaMutex.withLock {
+            if (isProUser) return@withLock inspectionDao.insertInspection(record)
+            val effective = effectiveCountLocked()
+            if (effective >= FREE_MONTHLY_LIMIT) return@withLock null
+            val id = inspectionDao.insertInspection(record)
+            quotaStore?.write(currentMonthKey(), effective + 1)
+            id
+        }
+
+    /**
+     * Counts inspection records created outside [tryCreateInspection] (e.g. package import)
+     * against the free monthly counter so importing records cannot bypass or reset quota.
+     */
+    suspend fun recordInspectionCreations(count: Int) {
+        if (count <= 0) return
+        quotaMutex.withLock {
+            val monthKey = currentMonthKey()
+            val effective = effectiveCountLocked()
+            quotaStore?.write(monthKey, effective + count)
+        }
     }
 
     suspend fun canCreateInspection(isProUser: Boolean): Boolean {
         if (isProUser) return true
-        val countThisMonth = countInspectionsThisMonth()
-        return countThisMonth < FREE_MONTHLY_LIMIT
+        return countInspectionsThisMonth() < FREE_MONTHLY_LIMIT
     }
 
     suspend fun getRemainingFreeInspections(isProUser: Boolean): Int {
         if (isProUser) return Int.MAX_VALUE
-        val countThisMonth = countInspectionsThisMonth()
-        return (FREE_MONTHLY_LIMIT - countThisMonth).coerceAtLeast(0)
+        return (FREE_MONTHLY_LIMIT - countInspectionsThisMonth()).coerceAtLeast(0)
     }
 }

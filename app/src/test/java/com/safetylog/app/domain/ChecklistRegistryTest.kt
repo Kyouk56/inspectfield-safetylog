@@ -45,6 +45,25 @@ class ChecklistRegistryTest {
     }
 
     @Test
+    fun emergencyShowerGeneratorAndWorkLightsClassifyCorrectly() {
+        val eyewash = "Emergency Eyewash & Shower"
+        val general = "Commercial Safety Equipment"
+        val lighting = "Emergency & Exit Lighting"
+        // Emergency shower is an eyewash/shower station, never lighting.
+        assertEquals(eyewash, ChecklistRegistry.getChecklistForType("Emergency Shower").categoryName)
+        assertEquals(eyewash, ChecklistRegistry.getChecklistForType("Safety Shower Station").categoryName)
+        // Emergency generator is not lighting.
+        assertEquals(general, ChecklistRegistry.getChecklistForType("Emergency Generator").categoryName)
+        // Portable flood/work lights are general equipment, not exit/emergency lighting.
+        assertEquals(general, ChecklistRegistry.getChecklistForType("Flood Light").categoryName)
+        assertEquals(general, ChecklistRegistry.getChecklistForType("Work Light").categoryName)
+        // Real emergency/exit lighting still classifies.
+        assertEquals(lighting, ChecklistRegistry.getChecklistForType("Emergency Light Unit").categoryName)
+        assertEquals(lighting, ChecklistRegistry.getChecklistForType("Emergency Lighting").categoryName)
+        assertEquals(lighting, ChecklistRegistry.getChecklistForType("Exit Sign").categoryName)
+    }
+
+    @Test
     fun testTypeMatchingForEyeWash() {
         val checklist = ChecklistRegistry.getChecklistForType("Chemical Shower and Eye Wash Bay")
         assertEquals("Emergency Eyewash & Shower", checklist.categoryName)

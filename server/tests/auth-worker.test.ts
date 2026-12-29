@@ -14,6 +14,14 @@ function fakeKv(): KVNamespace {
     get: async (key: string) => store.get(key) ?? null,
     put: async (key: string, value: string) => { store.set(key, value); },
     delete: async (key: string) => { store.delete(key); },
+    list: async (options?: { prefix?: string | null; limit?: number }) => {
+      const prefix = options?.prefix ?? "";
+      const keys = [...store.keys()]
+        .filter((key) => key.startsWith(prefix))
+        .sort()
+        .map((name) => ({ name }));
+      return { list_complete: true, keys, cacheStatus: null };
+    },
   } as unknown as KVNamespace;
 }
 
@@ -583,4 +591,53 @@ test("boundTeamForSnapshot truncates an oversized stored roster deterministicall
   // Deterministic prefix: a second build produces the same truncated roster.
   assert.deepEqual(boundTeamForSnapshot(huge), claims.team);
   assert.equal(claims.team[0]?.id, huge[0]?.id);
+});
+
+test("registry deletion helpers remove only the target account and preserve OWNER roster rows", async () => {
+  const kv = fakeKv();
+  const registry = new Registry(kv, ["owner@example.com"]);
+  await registry.setRole("buyer@example.com", "MANAGER", "owner@example.com");
+  await registry.setRole("other@example.com", "ACCOUNT_ADMIN", "owner@example.com");
+  await registry.setEntitlement("buyer@example.com", {
+    tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 3, hasAdFree: true,
+  }, "play_store");
+  await registry.setEntitlement("other@example.com", { tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 5 }, "owner");
+  await registry.setTeam([
+    { id: "b", email: "buyer@example.com", name: "Buyer", role: "MANAGER", isActive: true },
+    { id: "o", email: "other@example.com", name: "Other", role: "ACCOUNT_ADMIN", isActive: true },
+    { id: "w", email: "owner@example.com", name: "Owner", role: "USER", isActive: true },
+  ]);
+  // Poison an OWNER-role roster row for another account; deletion must leave it alone.
+  await kv.put(`team:${await registry.sha256Hex("owner@example.com")}`, JSON.stringify([
+    { id: "b", email: "buyer@example.com", name: "Buyer", role: "MANAGER", isActive: true },
+    { id: "o", email: "other@example.com", name: "Other", role: "ACCOUNT_ADMIN", isActive: true },
+    { id: "w", email: "owner@example.com", name: "Owner", role: "USER", isActive: true },
+    { id: "poison", email: "root@example.com", name: "Root", role: "OWNER", isActive: true },
+  ]));
+
+  assert.equal(await registry.deleteRoleEntry("buyer@example.com"), true);
+  assert.equal(await registry.deleteRoleEntry("buyer@example.com"), false);
+  assert.equal(await registry.hasRoleEntry("buyer@example.com"), false);
+  assert.equal(await registry.hasRoleEntry("other@example.com"), true);
+
+  assert.equal(await registry.deleteEntitlement("buyer@example.com"), true);
+  assert.equal(await registry.deleteEntitlement("buyer@example.com"), false);
+  assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+    tier: "FREE", paymentStatus: "ACTIVE", seats: 1,
+  });
+  assert.equal((await registry.entitlementFor("other@example.com")).seats, 5);
+
+  assert.equal(await registry.removeFromTeam("buyer@example.com"), true);
+  assert.equal(await registry.removeFromTeam("buyer@example.com"), false);
+  const team = await registry.getTeam();
+  assert.deepEqual(
+    team.map((member) => member.email).sort(),
+    ["other@example.com", "owner@example.com", "root@example.com"]
+  );
+  assert.equal(team.find((member) => member.email === "root@example.com")?.role, "OWNER");
+
+  // Removing the OWNER-allowlisted email removes its non-OWNER roster row only.
+  assert.equal(await registry.removeFromTeam("owner@example.com"), true);
+  const after = await registry.getTeam();
+  assert.deepEqual(after.map((member) => member.email).sort(), ["other@example.com", "root@example.com"]);
 });

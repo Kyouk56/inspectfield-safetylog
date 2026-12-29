@@ -85,6 +85,8 @@ defaults instead of parsing as `0`; set values are then clamped to the listed ra
 | `POST` | `/v1/admin/entitlement` | OWNER / ACCOUNT_ADMIN snapshot | `{email, tier, paymentStatus?, seats?}` — Enterprise seats are provisioned here (not derived from Play) |
 | `PUT` | `/v1/admin/team` | OWNER / ACCOUNT_ADMIN / MANAGER snapshot | `{members: [...]}` — max 100 members and 16 KiB serialized roster (`400 team_too_large`); MANAGER cannot create/edit/disable/remove ACCOUNT_ADMIN rows |
 | `POST` | `/v1/purchases/verify` | snapshot bearer | `{purchaseToken, productId}` → verify with Play, update entitlement |
+| `DELETE` | `/v1/account` | snapshot bearer | self-service account deletion: removes credential, role, entitlement (incl. AD_FREE), roster row, purchase-token bindings, login-failure counter; writes a 90-day `deleted:<emailHash>` tombstone. No email parameter; `POST /v1/account/delete` is an alias. Returns `{ok, deleted:{credential, role, entitlement, rosterMember, bindings}}` |
+| `POST` | `/v1/account/delete` | snapshot bearer | alias of `DELETE /v1/account` |
 
 All authenticated responses are `Cache-Control: no-store`. Every response — wildcard CORS and
 `ALLOWED_ORIGINS` allowlist alike — carries `Access-Control-Expose-Headers: Retry-After` so
@@ -191,6 +193,22 @@ front of the Worker are the primary control** and should be configured on `/v1/a
 `/v1/purchases/verify`. Per-account email login backoff (independent of IP): 5 failures
 lock the account for 30s, 10 for 2m, 15 for 15m (`429 {error: "account_locked"}` +
 `Retry-After`); only failed attempts write KV, and a successful sign-in clears the counter.
+
+### Account deletion
+
+`DELETE /v1/account` (alias `POST /v1/account/delete`) deletes only the data keyed by the
+caller's snapshot email: inspector credential, role KV, entitlement (reporting/including the
+lifetime AD_FREE marker), the caller's team roster row(s) (other rows and `OWNER` rows kept),
+purchase-token bindings owned by the email (JSON and legacy bare-email, bounded to 10 list
+pages × 1000 keys), and the login-failure counter. It then writes `deleted:<emailHash>` (epoch
+seconds, 90-day TTL); `/v1/auth/refresh` rejects snapshots with `authTime` (or legacy `iat`)
+`<=` that epoch with `401 {error:"account_deleted"}`. A fresh Google exchange (or email sign-in
+after an OWNER re-provisions the credential) clears the tombstone and starts a clean
+`USER`/`FREE` account. OWNER-allowlisted accounts lose stored data but stay `OWNER` via
+`OWNER_EMAILS`. The Worker stores no company OAuth/config keys to clear. Response is
+`{ok: true, deleted:{credential, role, entitlement, rosterMember, bindings}}` (booleans and a
+binding count; no PII); repeated calls return false/0. The app's Settings > Account & Data
+action calls this route alongside Clear Local Data.
 
 ### PBKDF2 and Workers limits
 

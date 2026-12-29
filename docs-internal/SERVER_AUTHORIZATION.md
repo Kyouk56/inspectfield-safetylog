@@ -118,6 +118,8 @@ curl -X POST https://<worker>/v1/admin/entitlement \
 | `POST` | `/v1/admin/entitlement` | OWNER/ACCOUNT_ADMIN snapshot | set tier, status, seats (Enterprise seats are provisioned here) |
 | `PUT` | `/v1/admin/team` | OWNER/ACCOUNT_ADMIN/MANAGER snapshot | replace roster (max 100 members, 16 KiB JSON) |
 | `POST` | `/v1/purchases/verify` | snapshot bearer | verify Play token, reissue entitlement snapshot |
+| `DELETE` | `/v1/account` | snapshot bearer | self-service account deletion (no request body; no email parameter) → `200 {ok, deleted:{credential, role, entitlement, rosterMember, bindings}}` |
+| `POST` | `/v1/account/delete` | snapshot bearer | alias of `DELETE /v1/account` for clients that only POST (same body-less contract) |
 
 Snapshot claims (v1): `sub`, `email`, `role`, `tier`, `effectiveTier`, `paymentStatus`,
 `seats`, `team[]`, `iat`, `exp`, `jti`, plus the session claims `authTime` (original
@@ -278,6 +280,45 @@ Server-side hardening on these routes (all fail closed):
 - Inspector password hashing uses PBKDF2-SHA256 with 100,000 iterations (~10-20 ms CPU). Workers
   Free has a 10 ms CPU limit, so run the Worker on a Paid plan (or a raised CPU limit) for
   `/v1/auth/email`; the per-account failure backoff bounds brute-force attempts.
+
+## Account deletion (self-service)
+
+`DELETE /v1/account` (or `POST /v1/account/delete`) implements the Play-required self-service
+account deletion. The Android Settings **Account & Data → Delete Account & Data** action calls
+this route (with **Clear Local Data**); the policy text is maintained separately.
+
+- **Auth:** requires a valid signed snapshot (`requireSnapshot`; missing/invalid → 401). The
+  target is always the snapshot's verified email (trimmed/lowercased) — there is no email
+  parameter and one account can never delete another's data (role does not matter). Rate
+  limited per account (`account_delete_rate`, `AUTH_RATE_LIMIT_*` config, same best-effort KV
+  limiter and `Retry-After`).
+- **Deletes, keyed by the SHA-256 of that email (all per-account keys the Worker stores):**
+  1. inspector credential record (`cred:<hash>`).
+  2. role KV entry (`role:<hash>`) and entitlement record (`entitlement:<hash>` — tier, seats,
+     expiry and the lifetime `hasAdFree` marker).
+  3. the caller's row(s) in the team roster (all team scopes; other members preserved; rows
+     with role `OWNER` are never touched). This Worker stores no company OAuth/config keys —
+     the registry only holds role/entitlement/team/credential/bindings/login-failure keys — so
+     nothing else account-scoped exists to clear here.
+  4. purchase-token bindings (`purchase_token:*`) whose stored email matches — both
+     `{email, productId}` records and legacy bare-email records. Bounded scan: at most 10 KV
+     list pages × 1000 keys.
+  5. the per-account login-failure counter (`login_fail:<hash>`).
+- **Tombstone:** writes `deleted:<emailHash>` = epoch seconds (TTL 90 days). `/v1/auth/refresh`
+  rejects any snapshot whose `authTime` (or legacy `iat`) is `<=` the tombstone epoch with
+  `401 {error: "account_deleted"}`. A fresh explicit sign-in — `POST /v1/auth/exchange` or a
+  re-provisioned `POST /v1/auth/email` — clears the tombstone and starts a clean account
+  (default `USER`/`FREE`, no roster row, no entitlement). After deletion the credential is gone,
+  so email sign-in fails until an OWNER re-provisions it.
+- **OWNER allowlist:** allowlisted accounts can still delete their stored credential /
+  entitlement / roster row / bindings, but the `OWNER` role itself comes from `OWNER_EMAILS`
+  configuration, so a subsequent Google sign-in is `OWNER` again with fresh default state.
+- **Idempotent:** calling it again with a still-valid snapshot returns `200` with `false`/`0`
+  values; the tombstone epoch is refreshed. Response contains booleans/counts only, no PII:
+  `{ ok: true, deleted: { credential, role, entitlement, rosterMember, bindings } }` where
+  `bindings` is the number of removed bindings.
+- Snapshots issued before deletion remain valid until their own `exp` (15 min) for read-only
+  offline use — the same bound as any expiry — but can never be refreshed.
 
 ## Offline behavior
 

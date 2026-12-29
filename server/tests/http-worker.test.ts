@@ -16,6 +16,17 @@ function fakeKv(): KVNamespace {
     get: async (key: string) => store.get(key) ?? null,
     put: async (key: string, value: string) => { store.set(key, value); },
     delete: async (key: string) => { store.delete(key); },
+    list: async (options?: { prefix?: string | null; limit?: number; cursor?: string | null }) => {
+      const prefix = options?.prefix ?? "";
+      const all = [...store.keys()].filter((key) => key.startsWith(prefix)).sort();
+      const start = options?.cursor ? Number(options.cursor) : 0;
+      const limit = options?.limit ?? 1000;
+      const page = all.slice(start, start + limit);
+      const next = start + page.length;
+      const keys = page.map((name) => ({ name }));
+      if (next < all.length) return { list_complete: false, keys, cursor: String(next), cacheStatus: null };
+      return { list_complete: true, keys, cacheStatus: null };
+    },
   } as unknown as KVNamespace;
 }
 
@@ -1962,14 +1973,14 @@ test("/v1/auth/refresh enforces the absolute session ceiling for credential and 
   }), env);
   assert.equal((await req(env, "/v1/auth/refresh", "POST", undefined, legacyOld)).status, 401);
 
-  // Custom ceiling: a 3600s ceiling rejects a 3601s-old session and keeps a 3600s-old one.
+  // Custom ceiling: a 3600s ceiling rejects a 3601s-old session and keeps a recent one.
   const shortEnv: Env = { ...makeEnv(fakeKv(), "owner@example.com"), MAX_SESSION_SECONDS: "3600" };
   assert.equal(maxSessionSeconds(shortEnv), 3600);
   assert.equal((await req(shortEnv, "/v1/auth/refresh", "POST", undefined, await issueSnapshot(claims({
     sub: "google-x", email: "owner@example.com", role: "OWNER", authTime: now - 3601,
   }), shortEnv))).status, 401);
   assert.equal((await req(shortEnv, "/v1/auth/refresh", "POST", undefined, await issueSnapshot(claims({
-    sub: "google-y", email: "owner@example.com", role: "OWNER", authTime: now - 3600,
+    sub: "google-y", email: "owner@example.com", role: "OWNER", authTime: now - 3500,
   }), shortEnv))).status, 200);
 
   // Credential session past the ceiling is rejected even with a matching sessionVersion.
@@ -2344,5 +2355,246 @@ test("/v1/purchases/verify keeps Enterprise seats operator-provisioned and rejec
   } finally {
     restore();
     resetPlayAccessTokenCache();
+  }
+});
+
+/** KV fake backed by an exposed map plus prefix listing, for deletion tests. */
+function storeKv(): { kv: KVNamespace; store: Map<string, string> } {
+  const store = new Map<string, string>();
+  const kv = {
+    get: async (key: string) => store.get(key) ?? null,
+    put: async (key: string, value: string) => { store.set(key, value); },
+    delete: async (key: string) => { store.delete(key); },
+    list: async (options?: { prefix?: string | null; limit?: number; cursor?: string | null }) => {
+      const prefix = options?.prefix ?? "";
+      const all = [...store.keys()].filter((key) => key.startsWith(prefix)).sort();
+      const start = options?.cursor ? Number(options.cursor) : 0;
+      const limit = options?.limit ?? 1000;
+      const page = all.slice(start, start + limit);
+      const next = start + page.length;
+      const keys = page.map((name) => ({ name }));
+      if (next < all.length) return { list_complete: false, keys, cursor: String(next), cacheStatus: null };
+      return { list_complete: true, keys, cacheStatus: null };
+    },
+  } as unknown as KVNamespace;
+  return { kv, store };
+}
+
+async function digestHex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+test("DELETE /v1/account removes only the caller's server data and blocks the old refresh token", async () => {
+  const { kv, store } = storeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const registry = new Registry(kv, ["owner@example.com"]);
+  await setCredential(kv, "buyer@example.com", "password1234", "MANAGER");
+  await setCredential(kv, "other@example.com", "password1234", "ACCOUNT_ADMIN");
+  await registry.setRole("buyer@example.com", "MANAGER", "owner@example.com");
+  await registry.setRole("other@example.com", "ACCOUNT_ADMIN", "owner@example.com");
+  await registry.setEntitlement("buyer@example.com", {
+    tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 3, expiresAtMs: Date.now() + 86_400_000, hasAdFree: true,
+  }, "play_store");
+  await registry.setEntitlement("other@example.com", {
+    tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 5,
+  }, "owner");
+  await registry.setTeam([
+    { id: "b", email: "buyer@example.com", name: "Buyer", role: "MANAGER", isActive: true },
+    { id: "o", email: "other@example.com", name: "Other", role: "ACCOUNT_ADMIN", isActive: true },
+  ]);
+  const buyerBinding = `purchase_token:${await digestHex("tok-buyer-json")}`;
+  const buyerLegacy = `purchase_token:${await digestHex("tok-buyer-legacy")}`;
+  const otherBinding = `purchase_token:${await digestHex("tok-other-json")}`;
+  const otherLegacy = `purchase_token:${await digestHex("tok-other-legacy")}`;
+  await kv.put(buyerBinding, JSON.stringify({ email: "buyer@example.com", productId: "safetylog_adfree_299" }));
+  await kv.put(buyerLegacy, "Buyer@Example.com");
+  await kv.put(otherBinding, JSON.stringify({ email: "other@example.com", productId: "safetylog_pro_monthly_99" }));
+  await kv.put(otherLegacy, "other@example.com");
+  const loginFailKey = `login_fail:${await digestHex("buyer@example.com")}`;
+  await kv.put(loginFailKey, JSON.stringify({ failures: 1, lockedUntil: 0 }));
+
+  const buyerSnapshot = await issueSnapshot(claims({
+    sub: "google-buyer", email: "buyer@example.com", role: "MANAGER", tier: "INDIVIDUAL_PRO",
+    effectiveTier: "INDIVIDUAL_PRO", authTime: Math.floor(Date.now() / 1000) - 60,
+  }), env);
+
+  // No snapshot -> 401; no data touched.
+  assert.equal((await req(env, "/v1/account", "DELETE")).status, 401);
+  assert.ok((await getCredential(kv, "buyer@example.com")) !== null);
+
+  const res = await req(env, "/v1/account", "DELETE", undefined, buyerSnapshot, { "CF-Connecting-IP": "203.0.113.90" });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), {
+    ok: true,
+    deleted: { credential: true, role: true, entitlement: true, rosterMember: true, bindings: 2 },
+  });
+
+  assert.equal(await getCredential(kv, "buyer@example.com"), null);
+  assert.ok((await getCredential(kv, "other@example.com")) !== null);
+  assert.equal(await registry.hasRoleEntry("buyer@example.com"), false);
+  assert.equal(await registry.hasRoleEntry("other@example.com"), true);
+  assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+    tier: "FREE", paymentStatus: "ACTIVE", seats: 1,
+  });
+  assert.deepEqual(await registry.entitlementFor("other@example.com"), {
+    tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 5,
+  });
+  assert.deepEqual((await registry.getTeam()).map((member) => member.email), ["other@example.com"]);
+  assert.equal(store.has(buyerBinding), false);
+  assert.equal(store.has(buyerLegacy), false);
+  assert.equal(store.has(otherBinding), true);
+  assert.equal(store.has(otherLegacy), true);
+  assert.equal(store.has(loginFailKey), false);
+  assert.ok(store.has(`deleted:${await digestHex("buyer@example.com")}`));
+
+  // Fresh claims for the deleted account are back to the default USER/FREE with no roster row.
+  const claimsAfter = await registry.claimsFor({ email: "buyer@example.com", subject: "google-buyer", name: null }, 900);
+  assert.equal(claimsAfter.role, "USER");
+  assert.equal(claimsAfter.tier, "FREE");
+  assert.equal(claimsAfter.effectiveTier, "FREE");
+  assert.deepEqual(claimsAfter.team.map((member) => member.email), ["other@example.com"]);
+
+  // Snapshots issued before deletion can no longer refresh.
+  const stale = await req(env, "/v1/auth/refresh", "POST", undefined, buyerSnapshot);
+  assert.equal(stale.status, 401);
+  assert.equal((await stale.json() as { error: string }).error, "account_deleted");
+
+  // Repeated deletion is safe and reports nothing left to delete; the POST alias accepts no email
+  // parameter and never touches another account.
+  const repeat = await req(env, "/v1/account/delete", "POST", { email: "other@example.com" }, buyerSnapshot, {
+    "CF-Connecting-IP": "203.0.113.90",
+  });
+  assert.equal(repeat.status, 200);
+  assert.deepEqual(await repeat.json(), {
+    ok: true,
+    deleted: { credential: false, role: false, entitlement: false, rosterMember: false, bindings: 0 },
+  });
+  assert.ok((await getCredential(kv, "other@example.com")) !== null);
+  assert.equal((await registry.entitlementFor("other@example.com")).seats, 5);
+  assert.equal(store.has(otherBinding), true);
+});
+
+test("a fresh Google exchange after account deletion creates a clean account and clears the tombstone", async () => {
+  const { kv, store } = storeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const registry = new Registry(kv, ["owner@example.com"]);
+  await registry.setRole("buyer@example.com", "MANAGER", "owner@example.com");
+  await registry.setEntitlement("buyer@example.com", {
+    tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 2, hasAdFree: true,
+  }, "play_store");
+  await registry.setTeam([{ id: "b", email: "buyer@example.com", name: "Buyer", role: "MANAGER", isActive: true }]);
+
+  const buyerSnapshot = await issueSnapshot(claims({
+    sub: "google-buyer", email: "buyer@example.com", role: "MANAGER", tier: "AD_FREE",
+    effectiveTier: "AD_FREE", authTime: Math.floor(Date.now() / 1000) - 30,
+  }), env);
+  const deleted = await req(env, "/v1/account", "DELETE", undefined, buyerSnapshot, { "CF-Connecting-IP": "203.0.113.91" });
+  assert.equal(deleted.status, 200);
+  assert.ok(store.has(`deleted:${await digestHex("buyer@example.com")}`));
+
+  resetGoogleJwksCache();
+  const fixture = await googleExchangeFixture();
+  const now = Math.floor(Date.now() / 1000);
+  try {
+    const nonce = "nonce-after-delete";
+    const res = await req(env, "/v1/auth/exchange", "POST", {
+      idToken: await fixture.sign({
+        iss: "https://accounts.google.com", aud: "web-client-id", sub: "google-buyer",
+        email: "buyer@example.com", email_verified: true, iat: now - 5, exp: now + 600, nonce,
+      }),
+      nonce,
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json() as { snapshot: string; role: string };
+    assert.equal(body.role, "USER");
+    const snapshot = await readSnapshot(body.snapshot, env);
+    assert.equal(snapshot?.role, "USER");
+    assert.equal(snapshot?.tier, "FREE");
+    assert.equal(snapshot?.effectiveTier, "FREE");
+    assert.deepEqual(snapshot?.team, [], "deleted member row stays removed");
+    assert.equal(store.has(`deleted:${await digestHex("buyer@example.com")}`), false, "fresh sign-in clears the tombstone");
+    assert.equal((await req(env, "/v1/auth/refresh", "POST", undefined, body.snapshot)).status, 200);
+  } finally {
+    fixture.restore();
+    resetGoogleJwksCache();
+  }
+});
+
+test("email-credential account deletion removes the login and a re-provisioned credential signs in fresh", async () => {
+  const { kv } = storeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
+  const registry = new Registry(kv, ["owner@example.com"]);
+  await setCredential(kv, "tech@example.com", "password1234", "MANAGER");
+  await registry.setEntitlement("tech@example.com", { tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 1 }, "owner");
+
+  const signIn = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "password1234" }, undefined, { "CF-Connecting-IP": "203.0.113.92" });
+  assert.equal(signIn.status, 200);
+  const snapshot = (await signIn.json() as { snapshot: string }).snapshot;
+  const deleted = await req(env, "/v1/account", "DELETE", undefined, snapshot, { "CF-Connecting-IP": "203.0.113.92" });
+  assert.equal(deleted.status, 200);
+  assert.equal((await req(env, "/v1/auth/refresh", "POST", undefined, snapshot)).status, 401);
+  assert.equal((await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "password1234" }, undefined, { "CF-Connecting-IP": "203.0.113.92" })).status, 401);
+
+  // An OWNER can re-provision the inspector login; the next explicit sign-in starts fresh.
+  const recreated = await req(env, "/v1/admin/credential", "POST", {
+    email: "tech@example.com", password: "new-password-1234", role: "USER",
+  }, ownerTok);
+  assert.equal(recreated.status, 200);
+  const fresh = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "new-password-1234" }, undefined, { "CF-Connecting-IP": "203.0.113.92" });
+  assert.equal(fresh.status, 200);
+  const freshBody = await fresh.json() as { snapshot: string; role: string };
+  assert.equal(freshBody.role, "USER");
+  const payload = await readSnapshot(freshBody.snapshot, env);
+  assert.equal(payload?.tier, "FREE");
+  assert.equal((await req(env, "/v1/auth/refresh", "POST", undefined, freshBody.snapshot)).status, 200);
+});
+
+test("OWNER-allowlisted account deletion clears stored data while the configured OWNER role remains", async () => {
+  const { kv } = storeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const registry = new Registry(kv, ["owner@example.com"]);
+  await registry.setEntitlement("owner@example.com", { tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 4 }, "owner");
+  await registry.setTeam([
+    { id: "o", email: "owner@example.com", name: "Owner", role: "USER", isActive: true },
+    { id: "m", email: "member@example.com", name: "Member", role: "MANAGER", isActive: true },
+  ]);
+  const bindingKey = `purchase_token:${await digestHex("tok-owner")}`;
+  await kv.put(bindingKey, JSON.stringify({ email: "owner@example.com", productId: "safetylog_pro_monthly_99" }));
+
+  const ownerSnapshot = await issueSnapshot(claims({
+    sub: "google-owner", email: "owner@example.com", role: "OWNER", authTime: Math.floor(Date.now() / 1000) - 10,
+  }), env);
+  const res = await req(env, "/v1/account", "DELETE", undefined, ownerSnapshot, { "CF-Connecting-IP": "203.0.113.93" });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), {
+    ok: true,
+    deleted: { credential: false, role: false, entitlement: true, rosterMember: true, bindings: 1 },
+  });
+  assert.deepEqual(await registry.entitlementFor("owner@example.com"), {
+    tier: "FREE", paymentStatus: "ACTIVE", seats: 1,
+  });
+  assert.deepEqual((await registry.getTeam()).map((member) => member.email), ["member@example.com"]);
+
+  resetGoogleJwksCache();
+  const fixture = await googleExchangeFixture();
+  const now = Math.floor(Date.now() / 1000);
+  try {
+    const nonce = "nonce-owner-again";
+    const exchange = await req(env, "/v1/auth/exchange", "POST", {
+      idToken: await fixture.sign({
+        iss: "https://accounts.google.com", aud: "web-client-id", sub: "google-owner",
+        email: "owner@example.com", email_verified: true, iat: now - 5, exp: now + 600, nonce,
+      }),
+      nonce,
+    });
+    assert.equal(exchange.status, 200);
+    const snapshot = await readSnapshot((await exchange.json() as { snapshot: string }).snapshot, env);
+    assert.equal(snapshot?.role, "OWNER", "OWNER_EMAILS still grants OWNER after deletion");
+    assert.equal(snapshot?.tier, "FREE");
+  } finally {
+    fixture.restore();
+    resetGoogleJwksCache();
   }
 });

@@ -28,6 +28,27 @@ export interface SessionClaims {
 }
 
 /**
+ * Lists KV key names under a prefix with bounded pagination, so a huge namespace cannot make a
+ * request scan unbounded keys.
+ */
+export async function listKvKeys(
+  kv: KVNamespace,
+  prefix: string,
+  maxPages = 10,
+  pageSize = 1000
+): Promise<string[]> {
+  const names: string[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < maxPages; page += 1) {
+    const result = await kv.list({ prefix, limit: pageSize, cursor });
+    for (const key of result.keys) names.push(key.name);
+    if (result.list_complete) break;
+    cursor = result.cursor;
+  }
+  return names;
+}
+
+/**
  * The role granted by active team roster membership, or null when the email is not an active
  * member. A poisoned OWNER row is clamped to USER: OWNER comes only from OWNER_EMAILS.
  */
@@ -200,6 +221,53 @@ export class Registry {
     if (session.authTime !== undefined) payload.authTime = session.authTime;
     if (session.sessionVersion !== undefined) payload.sessionVersion = session.sessionVersion;
     return payload;
+  }
+
+  /** Deletes the role KV entry for an account; returns true when one existed. */
+  async deleteRoleEntry(email: string): Promise<boolean> {
+    const key = await this.key("role", email);
+    if ((await this.kv.get(key)) === null) return false;
+    await this.kv.delete(key);
+    return true;
+  }
+
+  /** Deletes the entitlement record (tier, seats, expiry and lifetime AD_FREE marker). */
+  async deleteEntitlement(email: string): Promise<boolean> {
+    const key = await this.key("entitlement", email);
+    if ((await this.kv.get(key)) === null) return false;
+    await this.kv.delete(key);
+    return true;
+  }
+
+  /**
+   * Removes every roster row for the email across team scopes (preserving other members).
+   * Rows whose role is OWNER are never removed: OWNER is configuration-backed.
+   */
+  async removeFromTeam(email: string): Promise<boolean> {
+    const target = email.trim().toLowerCase();
+    let removed = false;
+    for (const key of await listKvKeys(this.kv, "team:", 10)) {
+      const raw = await this.kv.get(key);
+      if (!raw) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(parsed)) continue;
+      const kept = parsed.filter((item) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return true;
+        const entry = item as Record<string, unknown>;
+        if (typeof entry.email !== "string" || entry.email.trim().toLowerCase() !== target) return true;
+        return entry.role === "OWNER";
+      });
+      if (kept.length !== parsed.length) {
+        await this.kv.put(key, JSON.stringify(kept));
+        removed = true;
+      }
+    }
+    return removed;
   }
 
   async setRole(email: string, role: UserRole, assignedBy: string): Promise<void> {

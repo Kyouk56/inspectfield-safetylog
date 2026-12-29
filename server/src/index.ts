@@ -74,6 +74,13 @@ const LOGIN_BACKOFF_TIERS: Array<{ failures: number; lockSeconds: number }> = [
   { failures: 5, lockSeconds: 30 },
 ];
 const LOGIN_FAILURE_TTL_SECONDS = 3600;
+// Account-deletion tombstone outlives any refresh chain (max 30d session ceiling) so an old
+// snapshot can never be refreshed after deletion, while a fresh explicit sign-in clears it.
+const DELETION_TOMBSTONE_PREFIX = "deleted:";
+const DELETION_TOMBSTONE_TTL_SECONDS = 90 * 86400;
+// Purchase-token binding sweep on account deletion: 10 pages x 1000 keys caps KV reads.
+const BINDING_SCAN_MAX_PAGES = 10;
+const BINDING_SCAN_PAGE_SIZE = 1000;
 const DEFAULT_AUTH_RATE_LIMIT_MAX = 20;
 const DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECONDS = 60;
 const DEFAULT_PURCHASE_VERIFY_RATE_LIMIT_MAX = 20;
@@ -213,6 +220,23 @@ async function enforceRateLimit(
     console.warn("rate limiter write failed", error);
   }
   return null;
+}
+
+async function deletionTombstoneKey(email: string): Promise<string> {
+  return `${DELETION_TOMBSTONE_PREFIX}${await sha256Hex(email.trim().toLowerCase())}`;
+}
+
+/** Epoch seconds of a completed account deletion, or null when no tombstone exists. */
+async function readDeletionTombstone(env: Env, email: string): Promise<number | null> {
+  const raw = await env.AUTH_REGISTRY.get(await deletionTombstoneKey(email), { cacheTtl: 0 });
+  if (raw === null) return null;
+  const epochSeconds = Number(raw);
+  return Number.isFinite(epochSeconds) && epochSeconds > 0 ? Math.floor(epochSeconds) : null;
+}
+
+async function clearDeletionTombstone(env: Env, email: string): Promise<void> {
+  const key = await deletionTombstoneKey(email);
+  if ((await env.AUTH_REGISTRY.get(key)) !== null) await env.AUTH_REGISTRY.delete(key);
 }
 
 /** Per-account email login failure state; only failed password attempts write to KV. */
@@ -356,6 +380,8 @@ async function exchange(request: Request, env: Env): Promise<Response> {
   const nonce = stringField(body, "nonce");
 
   const identity = await verifyGoogleIdToken(idToken, env.WEB_CLIENT_ID, nonce);
+  // A fresh explicit sign-in overrides a previous deletion.
+  await clearDeletionTombstone(env, identity.email);
   // Google sessions carry authTime (for the absolute session ceiling) and never a sessionVersion.
   const claims = await registryFor(env).claimsFor(identity, ttlSeconds(env), null, {
     authTime: Math.floor(Date.now() / 1000),
@@ -396,6 +422,8 @@ async function emailSignIn(request: Request, env: Env): Promise<Response> {
       console.warn("login failure counter clear failed", error);
     }
   }
+  // A fresh explicit sign-in overrides a previous deletion.
+  await clearDeletionTombstone(env, email);
   const overrideRole = (registry.isOwner(email) || (await registry.hasRoleEntry(email))) ? null : credential.role;
   const claims = await registry.claimsFor(
     { email, subject: `email:${email}`, name: null },
@@ -442,6 +470,11 @@ async function refresh(request: Request, env: Env): Promise<Response> {
   const authTime = previous.authTime ?? previous.iat;
   if (typeof authTime !== "number" || !Number.isFinite(authTime) || now - authTime > maxSessionSeconds(env)) {
     throw new UnauthorizedError("Session expired");
+  }
+  // Snapshots issued before a completed account deletion can never refresh.
+  const deletedAt = await readDeletionTombstone(env, previous.email);
+  if (deletedAt !== null && authTime <= deletedAt) {
+    return json(env, request, { error: "account_deleted", message: "Account was deleted" }, 401);
   }
   let sessionVersion: number | undefined;
   if (previous.sub.startsWith("email:")) {
@@ -840,6 +873,61 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
   return json(env, request, { ok: true, snapshot: await issueSnapshot(claims, env), tier: claims.tier });
 }
 
+/**
+ * Deletes every purchase-token binding owned by the account (JSON `{email, productId}` and
+ * legacy bare-email bindings alike). Bounded: at most BINDING_SCAN_MAX_PAGES list pages.
+ */
+async function deletePurchaseBindingsForEmail(env: Env, callerEmail: string): Promise<number> {
+  let removed = 0;
+  let cursor: string | undefined;
+  for (let page = 0; page < BINDING_SCAN_MAX_PAGES; page += 1) {
+    const result = await env.AUTH_REGISTRY.list({
+      prefix: "purchase_token:",
+      limit: BINDING_SCAN_PAGE_SIZE,
+      cursor,
+    });
+    for (const key of result.keys) {
+      const binding = parsePurchaseBinding(await env.AUTH_REGISTRY.get(key.name));
+      if (binding && binding.email === callerEmail) {
+        await env.AUTH_REGISTRY.delete(key.name);
+        removed += 1;
+      }
+    }
+    if (result.list_complete) break;
+    cursor = result.cursor;
+  }
+  return removed;
+}
+
+/**
+ * Self-service account deletion (Google Play data-deletion requirement). Deletes only the data
+ * keyed by the caller's verified snapshot email — never another account's — and writes a
+ * tombstone so snapshots issued before the deletion can no longer be refreshed.
+ */
+async function deleteAccount(request: Request, env: Env): Promise<Response> {
+  const caller = await requireSnapshot(request, env);
+  const callerEmail = caller.email.trim().toLowerCase();
+  const limited = await enforceRateLimit(env, request, "account_delete_rate", callerEmail, authRateLimitConfig(env));
+  if (limited) return limited;
+
+  const registry = registryFor(env);
+  const credential = (await getCredential(env.AUTH_REGISTRY, callerEmail)) !== null;
+  await deleteCredential(env.AUTH_REGISTRY, callerEmail);
+  const role = await registry.deleteRoleEntry(callerEmail);
+  const entitlement = await registry.deleteEntitlement(callerEmail);
+  const rosterMember = await registry.removeFromTeam(callerEmail);
+  const bindings = await deletePurchaseBindingsForEmail(env, callerEmail);
+  // Login failure counters are account-scoped KV data too.
+  await env.AUTH_REGISTRY.delete(`login_fail:${await sha256Hex(callerEmail)}`);
+  await env.AUTH_REGISTRY.put(
+    await deletionTombstoneKey(callerEmail),
+    String(Math.floor(Date.now() / 1000)),
+    { expirationTtl: DELETION_TOMBSTONE_TTL_SECONDS }
+  );
+
+  return json(env, request, { ok: true, deleted: { credential, role, entitlement, rosterMember, bindings } });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: responseHeaders(env, request) });
@@ -867,6 +955,9 @@ export default {
       if (path === "/v1/admin/entitlement" && request.method === "POST") return await setEntitlement(request, env);
       if (path === "/v1/admin/team" && request.method === "PUT") return await setTeam(request, env);
       if (path === "/v1/purchases/verify" && request.method === "POST") return await verifyPurchase(request, env);
+      // Self-service account deletion: DELETE /v1/account (POST /v1/account/delete alias for clients).
+      if (path === "/v1/account" && request.method === "DELETE") return await deleteAccount(request, env);
+      if (path === "/v1/account/delete" && request.method === "POST") return await deleteAccount(request, env);
       return json(env, request, { error: "not_found" }, 404);
     } catch (error) {
       if (error instanceof UnauthorizedError) return json(env, request, { error: "unauthorized", message: error.message }, 401);

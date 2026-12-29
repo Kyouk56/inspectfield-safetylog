@@ -62,10 +62,9 @@ Perform up to 5 inspections per calendar month free, or upgrade to SafetyLog Pro
 
 ---
 
-## 4. Release Notes / What's New (v1.0.23 - Build 26)
+## 4. Release Notes / What's New (v1.0.24 - Build 27)
 
-- Billing and subscription state fixes for Play verification and acknowledgements
-- Faster, safer app startup with recovery if setup is interrupted
-- More consistent offline access, role and ad-free display
-- Reliability fixes for inspection checks, reminders and reports
-- Bug fixes and stability improvements
+- Major reliability and security update: fixed missing buttons and locked actions across plans and roles
+- Safer billing restore, account sign-out cleanup, and in-app data clearing or account deletion
+- Reminders repeat when inspections become overdue; improved sync, export and offline behavior
+- More accurate PDF signatures, faster startup, and clearer privacy disclosures

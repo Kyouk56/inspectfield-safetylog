@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { bytesToBase64Url, encodeJsonSegment, utf8 } from "../src/base64";
-import { UnauthorizedError, resetGoogleJwksCache, verifyGoogleIdToken } from "../src/google";
+import { UnauthorizedError, UnavailableError, resetGoogleJwksCache, verifyGoogleIdToken } from "../src/google";
 
 /** Shared state for the mocked Google JWKS endpoint (globalThis.fetch is the injection point). */
 interface JwksMock {
@@ -148,6 +148,63 @@ test("malformed tokens and non-object payloads throw UnauthorizedError (never a 
     await assert.rejects(() => verifyGoogleIdToken(numericEmail, "web-client-id"), (e: unknown) => e instanceof UnauthorizedError);
   } finally {
     mock.restore();
+    resetGoogleJwksCache();
+  }
+});
+
+test("an array aud claim requires azp to equal the client id", async () => {
+  resetGoogleJwksCache();
+  const key = await makeKey("kid-a");
+  const mock = mockGoogleJwks();
+  mock.serving.keys = [key.jwk];
+  try {
+    const withAzp = await signToken(key.privateKey, RS256("kid-a"), googleClaims({
+      aud: ["web-client-id", "other-client"], azp: "web-client-id",
+    }));
+    assert.equal((await verifyGoogleIdToken(withAzp, "web-client-id")).email, "inspector@example.com");
+
+    const wrongAzp = await signToken(key.privateKey, RS256("kid-a"), googleClaims({
+      aud: ["web-client-id", "other-client"], azp: "other-client",
+    }));
+    await assert.rejects(
+      () => verifyGoogleIdToken(wrongAzp, "web-client-id"),
+      (e: unknown) => e instanceof UnauthorizedError && /authorized party/i.test((e as Error).message)
+    );
+
+    const missingAzp = await signToken(key.privateKey, RS256("kid-a"), googleClaims({
+      aud: ["web-client-id", "other-client"],
+    }));
+    await assert.rejects(
+      () => verifyGoogleIdToken(missingAzp, "web-client-id"),
+      (e: unknown) => e instanceof UnauthorizedError && /authorized party/i.test((e as Error).message)
+    );
+  } finally {
+    mock.restore();
+    resetGoogleJwksCache();
+  }
+});
+
+test("JWKS fetch failures surface as UnavailableError instead of a token rejection", async () => {
+  resetGoogleJwksCache();
+  const key = await makeKey("kid-a");
+  const original = globalThis.fetch;
+  const token = await signToken(key.privateKey, RS256("kid-a"), googleClaims());
+  try {
+    globalThis.fetch = (async () => { throw new TypeError("fetch failed"); }) as typeof fetch;
+    await assert.rejects(() => verifyGoogleIdToken(token, "web-client-id"), (e: unknown) => e instanceof UnavailableError);
+
+    resetGoogleJwksCache();
+    globalThis.fetch = (async () => new Response("{}", { status: 503 })) as typeof fetch;
+    await assert.rejects(
+      () => verifyGoogleIdToken(token, "web-client-id"),
+      (e: unknown) => e instanceof UnavailableError && /503/.test((e as Error).message)
+    );
+
+    resetGoogleJwksCache();
+    globalThis.fetch = (async () => new Response(JSON.stringify({ keys: [] }), { status: 200 })) as typeof fetch;
+    await assert.rejects(() => verifyGoogleIdToken(token, "web-client-id"), (e: unknown) => e instanceof UnavailableError);
+  } finally {
+    globalThis.fetch = original;
     resetGoogleJwksCache();
   }
 });

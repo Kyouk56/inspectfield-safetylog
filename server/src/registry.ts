@@ -5,18 +5,40 @@ import {
   MAX_TEAM_MEMBER_ID_LENGTH,
   MAX_TEAM_MEMBER_NAME_LENGTH,
   MAX_TEAM_MEMBERS,
+  MAX_TEAM_SNAPSHOT_BYTES,
   PAYMENT_STATUSES,
   SnapshotPayload,
   SUBSCRIPTION_TIERS,
   TeamMemberClaim,
   USER_ROLES,
   UserRole,
+  boundTeamForSnapshot,
   hasUnsafeTextChars,
   isRecurringTier,
   realizedEntitlement,
+  utf8ByteLength,
 } from "./types";
 
 const MAX_ENTITLEMENT_EXPIRY_MS = Date.UTC(2100, 0, 1);
+
+/** Session facts carried unchanged across snapshot refreshes. */
+export interface SessionClaims {
+  authTime?: number;
+  sessionVersion?: number;
+}
+
+/**
+ * The role granted by active team roster membership, or null when the email is not an active
+ * member. A poisoned OWNER row is clamped to USER: OWNER comes only from OWNER_EMAILS.
+ */
+function rosterRoleFor(team: TeamMemberClaim[], email: string): UserRole | null {
+  for (const member of team) {
+    if (!member.isActive) continue;
+    if (member.email.trim().toLowerCase() !== email) continue;
+    return member.role === "OWNER" ? "USER" : member.role;
+  }
+  return null;
+}
 
 /** Accept only finite positive epoch-ms values and clamp them into a sane range. */
 function sanitizeExpiryMs(value: unknown): number | undefined {
@@ -143,16 +165,24 @@ export class Registry {
   async claimsFor(
     identity: { email: string; subject: string; name: string | null },
     ttlSeconds: number,
-    roleOverride: UserRole | null = null
+    roleOverride: UserRole | null = null,
+    session: SessionClaims = {}
   ): Promise<SnapshotPayload> {
     const email = identity.email.trim().toLowerCase();
-    const requestedRole = roleOverride ?? await this.roleFor(email);
-    const role = requestedRole === "OWNER" && !this.isOwner(email) ? "USER" : requestedRole;
-    const entitlement = await this.entitlementFor(email);
     const team = await this.getTeam();
+    // Effective role precedence: OWNER_EMAILS, then active roster membership, then the caller's
+    // role override (an inspector credential role), then the role KV.
+    let role: UserRole;
+    if (this.isOwner(email)) {
+      role = "OWNER";
+    } else {
+      const requestedRole = rosterRoleFor(team, email) ?? roleOverride ?? await this.roleFor(email);
+      role = requestedRole === "OWNER" ? "USER" : requestedRole;
+    }
+    const entitlement = await this.entitlementFor(email);
     const now = Math.floor(Date.now() / 1000);
     const realized = realizedEntitlement(entitlement);
-    return {
+    const payload: SnapshotPayload = {
       v: 1,
       sub: identity.subject,
       email,
@@ -162,11 +192,14 @@ export class Registry {
       effectiveTier: realized.effectiveTier,
       paymentStatus: realized.paymentStatus,
       seats: entitlement.seats,
-      team,
+      team: boundTeamForSnapshot(team),
       iat: now,
       exp: now + ttlSeconds,
       jti: crypto.randomUUID(),
     };
+    if (session.authTime !== undefined) payload.authTime = session.authTime;
+    if (session.sessionVersion !== undefined) payload.sessionVersion = session.sessionVersion;
+    return payload;
   }
 
   async setRole(email: string, role: UserRole, assignedBy: string): Promise<void> {
@@ -234,6 +267,9 @@ export class Registry {
 
     // OWNER role is never assignable through team roster.
     if (normalized.some((m) => m.role === "OWNER")) throw new Error("owner_role_unassignable");
+    // The whole roster is baked into every signed snapshot (and bearer header), so cap its
+    // serialized size instead of letting long fields blow the header budget.
+    if (utf8ByteLength(JSON.stringify(normalized)) > MAX_TEAM_SNAPSHOT_BYTES) throw new Error("team_too_large");
 
     await this.kv.put(await this.teamScopeKey(ownerEmail), JSON.stringify(normalized));
   }

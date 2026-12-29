@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import worker, { Env, authRateLimitConfig, purchaseVerifyRateLimitConfig, refreshGraceSeconds, ttlSeconds } from "../src/index";
-import { deleteCredential, setCredential } from "../src/credentials";
+import worker, { Env, authRateLimitConfig, maxSessionSeconds, purchaseVerifyRateLimitConfig, refreshGraceSeconds, ttlSeconds } from "../src/index";
+import { deleteCredential, getCredential, setCredential } from "../src/credentials";
 import { issueSnapshot, readSnapshot } from "../src/snapshot";
 import { EntitlementClaim, SnapshotPayload } from "../src/types";
 import { Registry } from "../src/registry";
@@ -641,7 +641,7 @@ test("/v1/admin/team bounds addedEpochMs to 13 digits", async () => {
   assert.equal((await put(undefined)).status, 200);
 });
 
-test("request body cap is 1 MiB of UTF-8 and fits a full roster", async () => {
+test("request body cap is 1 MiB of UTF-8 and the team roster is capped far smaller", async () => {
   const kv = fakeKv();
   const env = makeEnv(kv, "owner@example.com");
   const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
@@ -659,71 +659,13 @@ test("request body cap is 1 MiB of UTF-8 and fits a full roster", async () => {
   const underCap = await req(env, "/v1/auth/email", "POST", JSON.stringify({ email: "a@b.com", password: "password1234", extra: "x".repeat(1_000_000) }));
   assert.equal(underCap.status, 401);
 
-  // A 500-member roster with maximum-length ASCII member fields fits under the cap.
-  const members = Array.from({ length: 500 }, (_, i) => ({
-    id: `i${i}`.padEnd(128, "d"),
-    email: `${`m${i}`.padEnd(309, "e")}@x.example`,
-    name: "n".repeat(200),
-    role: "USER",
-    isActive: true,
+  // A roster over MAX_TEAM_MEMBERS (100) is rejected even though the body fits 1 MiB.
+  const tooManyMembers = Array.from({ length: 101 }, (_, i) => ({
+    id: `m${i}`, email: `m${i}@example.com`, name: "M", role: "USER", isActive: true,
   }));
-  const roster = await req(env, "/v1/admin/team", "PUT", { members }, ownerTok);
-  assert.equal(roster.status, 200);
-  const body = await roster.json() as { count: number; snapshot: string };
-  assert.equal(body.count, 500);
-  assert.equal((await readSnapshot(body.snapshot, env))?.team.length, 500);
-
-  // The same roster with 3-byte CJK characters in every field (the tested roster, ~976 KiB) fits.
-  const cjkMembers = Array.from({ length: 500 }, (_, i) => ({
-    id: `名${i}`.padEnd(128, "名"),
-    email: "件".repeat(320),
-    name: "単".repeat(200),
-    role: "USER",
-    isActive: true,
-  }));
-  const cjkBody = JSON.stringify({ members: cjkMembers });
-  const cjkBytes = new TextEncoder().encode(cjkBody).length;
-  assert.ok(cjkBytes > 512 * 1024, `CJK roster (${cjkBytes} bytes) exceeded the old 512 KiB cap`);
-  assert.ok(cjkBytes <= 1024 * 1024, `CJK roster (${cjkBytes} bytes) must fit 1 MiB`);
-  const cjkRoster = await worker.fetch(
-    new Request("https://auth.example.com/v1/admin/team", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerTok}` },
-      body: cjkBody,
-    }),
-    env
-  );
-  assert.equal(cjkRoster.status, 200);
-  const cjkResult = await cjkRoster.json() as { count: number; snapshot: string };
-  assert.equal(cjkResult.count, 500);
-  assert.equal((await readSnapshot(cjkResult.snapshot, env))?.team.length, 500);
-
-  // Worst case with every bounded field at its cap (longest role, 13-digit addedEpochMs): ~998 KiB.
-  const worstMembers = Array.from({ length: 500 }, () => ({
-    id: "名".repeat(128),
-    email: "件".repeat(320),
-    name: "単".repeat(200),
-    role: "ACCOUNT_ADMIN",
-    isActive: false,
-    addedEpochMs: 9_999_999_999_999,
-  }));
-  const worstBody = JSON.stringify({ members: worstMembers });
-  const worstBytes = new TextEncoder().encode(worstBody).length;
-  assert.ok(worstBytes <= 1024 * 1024, `worst-case roster (${worstBytes} bytes) must fit 1 MiB`);
-  const worstRoster = await worker.fetch(
-    new Request("https://auth.example.com/v1/admin/team", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerTok}` },
-      body: worstBody,
-    }),
-    env
-  );
-  assert.equal(worstRoster.status, 200);
-  const worstResult = await worstRoster.json() as { count: number; snapshot: string };
-  assert.equal(worstResult.count, 500);
-  const worstSnapshot = await readSnapshot(worstResult.snapshot, env);
-  assert.equal(worstSnapshot?.team.length, 500);
-  assert.equal(worstSnapshot?.team[0]?.addedEpochMs, 9_999_999_999_999);
+  const tooManyRoster = await req(env, "/v1/admin/team", "PUT", { members: tooManyMembers }, ownerTok);
+  assert.equal(tooManyRoster.status, 400);
+  assert.deepEqual(await tooManyRoster.json(), { error: "invalid_members" });
 });
 
 /** Builds a POST whose body arrives as a stream, so no honest Content-Length rides along. */
@@ -1904,6 +1846,500 @@ test("/v1/purchases/verify keeps the stored seat count instead of the snapshot's
     assert.equal((await verify("tok-pro-seats", "safetylog_pro_monthly_99")).status, 402);
     assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
       tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 3, hasAdFree: true,
+    });
+  } finally {
+    restore();
+    resetPlayAccessTokenCache();
+  }
+});
+
+test("/v1/auth/email issues authTime and sessionVersion, refresh carries them, and password rotation revokes old chains", async () => {
+  const kv = fakeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
+  const created = await req(env, "/v1/admin/credential", "POST", {
+    email: "tech@example.com", password: "password1234", role: "MANAGER",
+  }, ownerTok);
+  assert.equal(created.status, 200);
+
+  const signIn = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "password1234" });
+  assert.equal(signIn.status, 200);
+  const snapshot1 = (await signIn.json() as { snapshot: string }).snapshot;
+  const first = await readSnapshot(snapshot1, env);
+  assert.ok(typeof first?.authTime === "number" && Math.abs(first.authTime - Math.floor(Date.now() / 1000)) <= 2);
+  assert.equal(first?.sessionVersion, 1);
+  assert.equal(first?.role, "MANAGER");
+
+  const refreshedRes = await req(env, "/v1/auth/refresh", "POST", undefined, snapshot1);
+  assert.equal(refreshedRes.status, 200);
+  const snapshot2 = (await refreshedRes.json() as { snapshot: string }).snapshot;
+  const refreshed = await readSnapshot(snapshot2, env);
+  assert.equal(refreshed?.authTime, first?.authTime, "authTime is carried unchanged across refresh");
+  assert.equal(refreshed?.sessionVersion, 1);
+
+  // Rotating the password bumps the credential version and kills the old refresh chain.
+  const rotate = await req(env, "/v1/admin/credential", "POST", {
+    email: "tech@example.com", password: "new-password-1234", role: "MANAGER",
+  }, ownerTok);
+  assert.equal(rotate.status, 200);
+  const stale = await req(env, "/v1/auth/refresh", "POST", undefined, snapshot2);
+  assert.equal(stale.status, 401);
+  assert.match((await stale.json() as { message: string }).message, /Session revoked/);
+  assert.equal((await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "password1234" })).status, 401);
+  const reSignIn = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "new-password-1234" });
+  assert.equal(reSignIn.status, 200);
+  const snapshot3 = (await reSignIn.json() as { snapshot: string }).snapshot;
+  const fresh = await readSnapshot(snapshot3, env);
+  assert.equal(fresh?.sessionVersion, 2);
+  const freshRefresh = await req(env, "/v1/auth/refresh", "POST", undefined, snapshot3);
+  assert.equal(freshRefresh.status, 200);
+
+  // A role change preserves sessionVersion, so the current chain keeps working.
+  await req(env, "/v1/admin/role", "POST", { email: "tech@example.com", role: "USER" }, ownerTok);
+  const afterRole = await req(env, "/v1/auth/refresh", "POST", undefined, snapshot3);
+  assert.equal(afterRole.status, 200);
+  assert.equal((await readSnapshot((await afterRole.json() as { snapshot: string }).snapshot, env))?.role, "USER");
+});
+
+test("/v1/auth/refresh keeps legacy credential records and legacy snapshots working", async () => {
+  const kv = fakeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  // Legacy snapshot for an inspector credential: no authTime, no sessionVersion.
+  const legacySnapshot = await issueSnapshot(
+    claims({ sub: "email:legacy@example.com", email: "legacy@example.com", role: "USER", authTime: undefined, sessionVersion: undefined }),
+    env
+  );
+  // No credential yet: rejected.
+  assert.equal((await req(env, "/v1/auth/refresh", "POST", undefined, legacySnapshot)).status, 401);
+
+  // Legacy credential record written without sessionVersion reads as version 0.
+  const digest = Array.from(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("legacy@example.com")))
+  ).map((b) => b.toString(16).padStart(2, "0")).join("");
+  const created = await setCredential(kv, "legacy@example.com", "password1234", "USER");
+  await kv.put(`cred:${digest}`, JSON.stringify({ salt: created.salt, hash: created.hash, role: "USER" }));
+  assert.equal((await getCredential(kv, "legacy@example.com"))?.sessionVersion, 0);
+
+  const before = Math.floor(Date.now() / 1000);
+  const refreshedRes = await req(env, "/v1/auth/refresh", "POST", undefined, legacySnapshot);
+  assert.equal(refreshedRes.status, 200);
+  const payload = await readSnapshot((await refreshedRes.json() as { snapshot: string }).snapshot, env);
+  assert.equal(payload?.sessionVersion, 0);
+  // The legacy snapshot had no authTime, so the refresh chain falls back to its iat.
+  assert.deepEqual(payload?.authTime, legacySnapshot ? (await readSnapshot(legacySnapshot, env, { expiredGraceSeconds: 1 }))?.iat : undefined);
+  assert.ok(payload && payload.authTime !== undefined && payload.authTime <= before);
+
+  // Rotating the password fails the legacy chain (version 0 -> 1).
+  await setCredential(kv, "legacy@example.com", "password5678", "USER");
+  assert.equal((await req(env, "/v1/auth/refresh", "POST", undefined, legacySnapshot)).status, 401);
+});
+
+test("/v1/auth/refresh enforces the absolute session ceiling for credential and Google sessions", async () => {
+  const kv = fakeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const now = Math.floor(Date.now() / 1000);
+  await setCredential(kv, "tech@example.com", "password1234", "MANAGER");
+
+  // Google session past the default 30-day ceiling.
+  const oldGoogle = await issueSnapshot(claims({
+    sub: "google-old", email: "owner@example.com", role: "OWNER", authTime: now - 31 * 86400,
+  }), env);
+  const oldGoogleRes = await req(env, "/v1/auth/refresh", "POST", undefined, oldGoogle);
+  assert.equal(oldGoogleRes.status, 401);
+  assert.match((await oldGoogleRes.json() as { message: string }).message, /Session expired/);
+
+  const recentGoogle = await issueSnapshot(claims({
+    sub: "google-recent", email: "owner@example.com", role: "OWNER", authTime: now - 29 * 86400,
+  }), env);
+  const recentRes = await req(env, "/v1/auth/refresh", "POST", undefined, recentGoogle);
+  assert.equal(recentRes.status, 200);
+  const recent = await readSnapshot((await recentRes.json() as { snapshot: string }).snapshot, env);
+  assert.equal(recent?.authTime, now - 29 * 86400, "ceiling check never resets authTime");
+
+  // Legacy snapshots without authTime fall back to iat.
+  const legacyOld = await issueSnapshot(claims({
+    sub: "google-legacy", email: "owner@example.com", role: "OWNER", iat: now - 31 * 86400, exp: now + 900,
+  }), env);
+  assert.equal((await req(env, "/v1/auth/refresh", "POST", undefined, legacyOld)).status, 401);
+
+  // Custom ceiling: a 3600s ceiling rejects a 3601s-old session and keeps a 3600s-old one.
+  const shortEnv: Env = { ...makeEnv(fakeKv(), "owner@example.com"), MAX_SESSION_SECONDS: "3600" };
+  assert.equal(maxSessionSeconds(shortEnv), 3600);
+  assert.equal((await req(shortEnv, "/v1/auth/refresh", "POST", undefined, await issueSnapshot(claims({
+    sub: "google-x", email: "owner@example.com", role: "OWNER", authTime: now - 3601,
+  }), shortEnv))).status, 401);
+  assert.equal((await req(shortEnv, "/v1/auth/refresh", "POST", undefined, await issueSnapshot(claims({
+    sub: "google-y", email: "owner@example.com", role: "OWNER", authTime: now - 3600,
+  }), shortEnv))).status, 200);
+
+  // Credential session past the ceiling is rejected even with a matching sessionVersion.
+  const credential = await import("../src/credentials");
+  const record = await credential.getCredential(kv, "tech@example.com");
+  const oldEmail = await issueSnapshot(claims({
+    sub: "email:tech@example.com", email: "tech@example.com", role: "MANAGER",
+    authTime: now - 31 * 86400, sessionVersion: record?.sessionVersion,
+  }), env);
+  assert.equal((await req(env, "/v1/auth/refresh", "POST", undefined, oldEmail)).status, 401);
+
+  // Numeric env parsing/clamping.
+  assert.equal(maxSessionSeconds(makeEnv()), 30 * 86400);
+  assert.equal(maxSessionSeconds({ ...makeEnv(), MAX_SESSION_SECONDS: "" }), 30 * 86400);
+  assert.equal(maxSessionSeconds({ ...makeEnv(), MAX_SESSION_SECONDS: "soon" }), 30 * 86400);
+  assert.equal(maxSessionSeconds({ ...makeEnv(), MAX_SESSION_SECONDS: "1" }), 60);
+  assert.equal(maxSessionSeconds({ ...makeEnv(), MAX_SESSION_SECONDS: "999999999" }), 31536000);
+});
+
+test("/v1/auth/exchange issues authTime without sessionVersion and returns 503 when Google JWKS is unavailable", async () => {
+  const env = makeEnv(fakeKv(), "owner@example.com");
+  resetGoogleJwksCache();
+  const fixture = await googleExchangeFixture();
+  const now = Math.floor(Date.now() / 1000);
+  const nonce = "nonce-ceiling";
+  const idTokenClaims = {
+    iss: "https://accounts.google.com",
+    aud: "web-client-id",
+    sub: "google-sub-ceil",
+    email: "owner@example.com",
+    email_verified: true,
+    iat: now - 5,
+    exp: now + 600,
+    nonce,
+  };
+  try {
+    const res = await req(env, "/v1/auth/exchange", "POST", { idToken: await fixture.sign(idTokenClaims), nonce });
+    assert.equal(res.status, 200);
+    const snapshot = await readSnapshot((await res.json() as { snapshot: string }).snapshot, env);
+    assert.ok(typeof snapshot?.authTime === "number" && Math.abs(snapshot.authTime - now) <= 2);
+    assert.equal(snapshot?.sessionVersion, undefined, "Google sessions never carry a credential sessionVersion");
+
+    const refreshed = await req(env, "/v1/auth/refresh", "POST", undefined, (await (await req(env, "/v1/auth/exchange", "POST", { idToken: await fixture.sign(idTokenClaims), nonce })).json() as { snapshot: string }).snapshot);
+    assert.equal(refreshed.status, 200);
+  } finally {
+    fixture.restore();
+    resetGoogleJwksCache();
+  }
+
+  // JWKS fetch failure is a retryable 503, not a 500 or a 401.
+  const originalFetch = globalThis.fetch;
+  const shapedToken = `${encodeJsonSegment({ alg: "RS256", kid: "kid-unavailable" })}.${encodeJsonSegment(idTokenClaims)}.AAAA`;
+  try {
+    for (const mode of ["throw", "503"] as const) {
+      resetGoogleJwksCache();
+      globalThis.fetch = (async () => {
+        if (mode === "throw") throw new TypeError("fetch failed");
+        return new Response("{}", { status: 503 });
+      }) as typeof fetch;
+      const res = await req(env, "/v1/auth/exchange", "POST", { idToken: shapedToken, nonce });
+      assert.equal(res.status, 503, mode);
+      assert.equal((await res.json() as { error: string }).error, "verification_unavailable");
+    }
+    // A malformed token is still a 401 without touching JWKS.
+    assert.equal((await req(env, "/v1/auth/exchange", "POST", { idToken: "not-a-jwt", nonce })).status, 401);
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetGoogleJwksCache();
+  }
+});
+
+test("/v1/admin/team roster roles drive the next snapshot and MANAGER cannot create, edit or remove ACCOUNT_ADMIN rows", async () => {
+  const kv = fakeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
+  const managerTok = await issueSnapshot(claims({ email: "manager@example.com", role: "MANAGER" }), env);
+
+  const setTeam = (token: string, members: unknown[]) =>
+    req(env, "/v1/admin/team", "PUT", { members }, token);
+
+  const admin = { id: "a1", email: "admin@example.com", name: "Admin", role: "ACCOUNT_ADMIN", isActive: true };
+  const member = { id: "m1", email: "member@example.com", name: "Member", role: "USER", isActive: true };
+  assert.equal((await setTeam(ownerTok, [member, admin])).status, 200);
+
+  // Roster promotion is reflected in the next snapshot via a real Google exchange.
+  resetGoogleJwksCache();
+  const fixture = await googleExchangeFixture();
+  const now = Math.floor(Date.now() / 1000);
+  const exchangeRole = async (email: string): Promise<string | undefined> => {
+    const nonce = `nonce-${email}`;
+    const res = await req(env, "/v1/auth/exchange", "POST", {
+      idToken: await fixture.sign({
+        iss: "https://accounts.google.com", aud: "web-client-id", sub: `sub-${email}`, email,
+        email_verified: true, iat: now - 5, exp: now + 600, nonce,
+      }),
+      nonce,
+    });
+    assert.equal(res.status, 200);
+    return (await readSnapshot((await res.json() as { snapshot: string }).snapshot, env))?.role;
+  };
+  try {
+    await setTeam(ownerTok, [{ ...member, role: "MANAGER" }, admin]);
+    assert.equal(await exchangeRole("member@example.com"), "MANAGER");
+
+    await setTeam(ownerTok, [{ ...member, role: "USER" }, admin]);
+    assert.equal(await exchangeRole("member@example.com"), "USER");
+
+    // Inactive members lose the roster role.
+    await setTeam(ownerTok, [{ ...member, role: "MANAGER", isActive: false }, admin]);
+    assert.equal(await exchangeRole("member@example.com"), "USER");
+
+    // The owner stays OWNER even with a USER roster row.
+    await setTeam(ownerTok, [{ ...member, id: "o1", email: "owner@example.com", name: "Owner", role: "USER" }, admin]);
+    assert.equal(await exchangeRole("owner@example.com"), "OWNER");
+  } finally {
+    fixture.restore();
+    resetGoogleJwksCache();
+  }
+
+  // MANAGER cannot promote to ACCOUNT_ADMIN, remove an existing admin, disable one or demote one.
+  assert.equal((await setTeam(managerTok, [member, admin, { ...member, id: "m2", email: "new@example.com", role: "ACCOUNT_ADMIN" }])).status, 403);
+  const removed = await setTeam(managerTok, [member]);
+  assert.equal(removed.status, 403);
+  assert.deepEqual(await removed.json(), { error: "admin_role_forbidden" });
+  assert.equal((await setTeam(managerTok, [member, { ...admin, role: "MANAGER" }])).status, 403);
+  assert.equal((await setTeam(managerTok, [member, { ...admin, isActive: false }])).status, 403);
+  assert.equal((await setTeam(managerTok, [member])).status, 403);
+  // A manager edit that keeps the admin row intact is allowed.
+  assert.equal((await setTeam(managerTok, [{ ...member, name: "Renamed" }, admin])).status, 200);
+  // An OWNER (or ACCOUNT_ADMIN) may remove the admin row.
+  assert.equal((await setTeam(ownerTok, [{ ...member, name: "Renamed" }])).status, 200);
+});
+
+test("/v1/admin/team keeps the issued token under 24 KiB and rejects oversized rosters with team_too_large", async () => {
+  const kv = fakeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
+  const put = (members: unknown[]) => req(env, "/v1/admin/team", "PUT", { members }, ownerTok);
+
+  const bigMember = (i: number) => ({
+    id: `m${i}`.padEnd(128, "d"),
+    email: `${`m${i}`.padEnd(306, "e")}@x.com`,
+    name: "n".repeat(200),
+    role: "USER",
+    isActive: true,
+  });
+  const nearCap = Array.from({ length: 20 }, (_, i) => bigMember(i));
+  const accepted = await put(nearCap);
+  assert.equal(accepted.status, 200);
+  const body = await accepted.json() as { snapshot: string; count: number };
+  assert.equal(body.count, 20);
+  const tokenBytes = new TextEncoder().encode(body.snapshot).length;
+  assert.ok(tokenBytes < 24 * 1024, `snapshot JWT is ${tokenBytes} bytes, must stay under 24 KiB`);
+  assert.equal((await readSnapshot(body.snapshot, env))?.team.length, 20);
+
+  // 100 members with 200-char names serializes far past the 16 KiB budget.
+  const tooLarge = Array.from({ length: 100 }, (_, i) => bigMember(i));
+  const rejected = await put(tooLarge);
+  assert.equal(rejected.status, 400);
+  assert.deepEqual(await rejected.json(), { error: "team_too_large" });
+  assert.equal((await new Registry(kv, ["owner@example.com"]).getTeam()).length, 20, "rejected roster leaves the stored roster intact");
+
+  // Normal roster of 50 short members still fits.
+  const normal = Array.from({ length: 50 }, (_, i) => ({
+    id: `m${i}`, email: `m${i}@example.com`, name: "Member", role: "USER", isActive: true,
+  }));
+  assert.equal((await put(normal)).status, 200);
+
+  // A poisoned oversized roster already in KV is truncated in the issued snapshot.
+  const huge = Array.from({ length: 500 }, (_, i) => bigMember(i));
+  const registry = new Registry(kv, ["owner@example.com"]);
+  await kv.put(`team:${await registry.sha256Hex("owner@example.com")}`, JSON.stringify(huge));
+  await setCredential(kv, "tech@example.com", "password1234", "USER");
+  const signIn = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "password1234" });
+  assert.equal(signIn.status, 200);
+  const poisoned = await signIn.json() as { snapshot: string };
+  assert.ok(new TextEncoder().encode(poisoned.snapshot).length < 24 * 1024);
+  const truncated = await readSnapshot(poisoned.snapshot, env);
+  assert.ok(truncated && truncated.team.length > 0 && truncated.team.length < 500);
+});
+
+test("email login failures back off per account with 429 and Retry-After after 5 failures", async () => {
+  const kv = fakeKv();
+  const env: Env = {
+    ...makeEnv(kv, "owner@example.com"),
+    AUTH_RATE_LIMIT_MAX: "1000",
+    AUTH_RATE_LIMIT_WINDOW_SECONDS: "3600",
+  };
+  await setCredential(kv, "known@example.com", "password1234", "USER");
+  const attempt = (email: string, password: string, ip = "203.0.113.60") =>
+    req(env, "/v1/auth/email", "POST", { email, password }, undefined, { "CF-Connecting-IP": ip });
+
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal((await attempt("known@example.com", "wrong-password")).status, 401);
+  }
+  // The 5th failure arms the 30s lockout.
+  assert.equal((await attempt("known@example.com", "wrong-password")).status, 401);
+  const locked = await attempt("known@example.com", "password1234");
+  assert.equal(locked.status, 429);
+  assert.deepEqual(await locked.json(), { error: "account_locked" });
+  const retryAfter = Number(locked.headers.get("Retry-After"));
+  assert.ok(Number.isFinite(retryAfter) && retryAfter >= 1 && retryAfter <= 30);
+  assert.equal(locked.headers.get("Access-Control-Expose-Headers"), "Retry-After");
+
+  // Unknown emails get the same lockout shape (no enumeration signal).
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal((await attempt("nobody@example.com", "password1234", "203.0.113.61")).status, 401);
+  }
+  const unknownLocked = await attempt("nobody@example.com", "password1234", "203.0.113.61");
+  assert.equal(unknownLocked.status, 429);
+  assert.deepEqual(await unknownLocked.json(), { error: "account_locked" });
+
+  // A success under the threshold clears the counter (separate account, not the locked one).
+  await setCredential(kv, "reset@example.com", "password1234", "USER");
+  for (let i = 0; i < 2; i += 1) {
+    assert.equal((await attempt("reset@example.com", "wrong-password")).status, 401);
+  }
+  assert.equal((await attempt("reset@example.com", "password1234")).status, 200);
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal((await attempt("reset@example.com", "wrong-password")).status, 401);
+  }
+  assert.equal((await attempt("reset@example.com", "password1234")).status, 200, "counter reset after a successful login");
+});
+
+test("rate limiter reads bypass the KV cache and failed counter writes fail open", async () => {
+  const store = new Map<string, string>();
+  const getOptions: Array<{ key: string; options: unknown }> = [];
+  let failWrites = false;
+  const kv = {
+    get: async (key: string, options?: unknown) => {
+      getOptions.push({ key, options });
+      return store.get(key) ?? null;
+    },
+    put: async (key: string, value: string) => {
+      if (failWrites && (key.startsWith("auth_rate:") || key.startsWith("login_fail:"))) throw new Error("kv write quota exceeded");
+      store.set(key, value);
+    },
+    delete: async (key: string) => { store.delete(key); },
+  } as unknown as KVNamespace;
+  const env = makeEnv(kv, "owner@example.com");
+  await setCredential(kv, "tech@example.com", "password1234", "USER");
+
+  const ok = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "password1234" }, undefined, { "CF-Connecting-IP": "203.0.113.70" });
+  assert.equal(ok.status, 200);
+  const limiterReads = getOptions.filter((entry) => entry.key.startsWith("auth_rate:") || entry.key.startsWith("login_fail:"));
+  assert.ok(limiterReads.length > 0);
+  for (const read of limiterReads) assert.deepEqual(read.options, { cacheTtl: 0 }, read.key);
+
+  // KV write quota exhausted: auth still succeeds (fail open) instead of 500.
+  failWrites = true;
+  const stillOk = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "password1234" }, undefined, { "CF-Connecting-IP": "203.0.113.71" });
+  assert.equal(stillOk.status, 200);
+  const stillWrong = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "wrong-password" }, undefined, { "CF-Connecting-IP": "203.0.113.71" });
+  assert.equal(stillWrong.status, 401);
+});
+
+test("/v1/purchases/verify binds {email, productId} and never clears AD_FREE from a mismatched or legacy binding", async () => {
+  const store = new Map<string, string>();
+  const kv = {
+    get: async (key: string) => store.get(key) ?? null,
+    put: async (key: string, value: string) => { store.set(key, value); },
+    delete: async (key: string) => { store.delete(key); },
+  } as unknown as KVNamespace;
+  const env: Env = { ...makeEnv(kv, "owner@example.com"), GOOGLE_SERVICE_ACCOUNT_JSON: serviceAccountJson() };
+  const registry = new Registry(kv, ["owner@example.com"]);
+  const userToken = await issueSnapshot(claims({
+    sub: "google-sub-19", email: "buyer@example.com", role: "USER", tier: "FREE", effectiveTier: "FREE",
+  }), env);
+
+  let play: { status: number; body?: Record<string, unknown> } = { status: 200, body: { purchaseState: 0 } };
+  const restore = mockPlayFetch(() => play);
+  resetPlayAccessTokenCache();
+  const bindingKeyFor = async (token: string) => {
+    const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token))))
+      .map((b) => b.toString(16).padStart(2, "0")).join("");
+    return `purchase_token:${digest}`;
+  };
+  try {
+    const verify = (token: string, productId: string) =>
+      req(env, "/v1/purchases/verify", "POST", { purchaseToken: token, productId }, userToken);
+
+    assert.equal((await verify("tok-adfree", "safetylog_adfree_299")).status, 200);
+    assert.deepEqual(JSON.parse(store.get(await bindingKeyFor("tok-adfree")) ?? "null"), {
+      email: "buyer@example.com", productId: "safetylog_adfree_299",
+    });
+
+    // Bind a Pro token, then re-send it with the AD_FREE productId (the old 404-clears-hasAdFree bug).
+    play = {
+      status: 200,
+      body: {
+        subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+        lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2030-01-01T00:00:00.000Z" }],
+      },
+    };
+    assert.equal((await verify("tok-pro", "safetylog_pro_monthly_99")).status, 200);
+    await registry.setEntitlement("buyer@example.com", {
+      tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 2, expiresAtMs: Date.now() - 1000, hasAdFree: true,
+    }, "play_store");
+    const lapsedPro = await registry.entitlementFor("buyer@example.com");
+    play = { status: 404, body: {} };
+    const mismatch = await verify("tok-pro", "safetylog_adfree_299");
+    assert.equal(mismatch.status, 402);
+    const mismatchBody = await mismatch.json() as { code: string; error: string };
+    assert.equal(mismatchBody.error, "purchase_not_entitled");
+    assert.equal(mismatchBody.code, "product_mismatch");
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), lapsedPro, "mismatched productId no longer revokes AD_FREE");
+
+    // Legacy bare-email binding (unknown product): AD_FREE is never revoked from it.
+    await kv.put(await bindingKeyFor("tok-legacy"), "buyer@example.com");
+    await registry.setEntitlement("buyer@example.com", {
+      tier: "AD_FREE", paymentStatus: "ACTIVE", seats: 1, hasAdFree: true,
+    }, "play_store");
+    const legacyBefore = await registry.entitlementFor("buyer@example.com");
+    play = { status: 404, body: {} };
+    const legacy = await verify("tok-legacy", "safetylog_adfree_299");
+    assert.equal(legacy.status, 402);
+    assert.equal((await legacy.json() as { code: string }).code, "product_mismatch");
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), legacyBefore, "legacy binding keeps AD_FREE");
+
+    // A legacy binding still blocks other accounts and malformed bindings fail closed.
+    await kv.put(await bindingKeyFor("tok-other"), "someone-else@example.com");
+    assert.equal((await verify("tok-other", "safetylog_adfree_299")).status, 403);
+    await kv.put(await bindingKeyFor("tok-corrupt"), "{not json");
+    assert.equal((await verify("tok-corrupt", "safetylog_adfree_299")).status, 403);
+  } finally {
+    restore();
+    resetPlayAccessTokenCache();
+  }
+});
+
+test("/v1/purchases/verify keeps Enterprise seats operator-provisioned and rejects a malformed Android package as 503", async () => {
+  const kv = fakeKv();
+  const env: Env = { ...makeEnv(kv, "owner@example.com"), GOOGLE_SERVICE_ACCOUNT_JSON: serviceAccountJson() };
+  const registry = new Registry(kv, ["owner@example.com"]);
+  const userToken = await issueSnapshot(claims({
+    sub: "google-sub-20", email: "buyer@example.com", role: "USER", tier: "FREE", effectiveTier: "FREE",
+  }), env);
+
+  let play: { status: number; body?: Record<string, unknown> } = {
+    status: 200,
+    body: {
+      subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+      lineItems: [{
+        productId: "safetylog_enterprise_monthly_seat", expiryTime: "2030-01-01T00:00:00.000Z", quantity: 5,
+      }],
+    },
+  };
+  const restore = mockPlayFetch(() => play);
+  resetPlayAccessTokenCache();
+  try {
+    const verify = (target: Env = env) =>
+      req(target, "/v1/purchases/verify", "POST", {
+        purchaseToken: "tok-ent", productId: "safetylog_enterprise_monthly_seat",
+      }, userToken);
+
+    // Enterprise seats are provisioned by an admin; Play's line item is not treated as a seat count.
+    await registry.setEntitlement("buyer@example.com", { tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 7 }, "owner");
+    const res = await verify();
+    assert.equal(res.status, 200);
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+      tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 7, expiresAtMs: Date.parse("2030-01-01T00:00:00.000Z"),
+    });
+
+    // A malformed ANDROID_PACKAGE is our misconfiguration: 503, never a verdict.
+    const badPackage: Env = { ...env, ANDROID_PACKAGE: "not a package!" };
+    const unavailable = await verify(badPackage);
+    assert.equal(unavailable.status, 503);
+    assert.deepEqual(await unavailable.json(), { error: "verification_unavailable", reason: "Invalid Android package configuration" });
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+      tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 7, expiresAtMs: Date.parse("2030-01-01T00:00:00.000Z"),
     });
   } finally {
     restore();

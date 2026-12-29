@@ -22,6 +22,9 @@ SNAPSHOT_TTL_SECONDS = "900"
 # Seconds an already-expired snapshot can still be exchanged at /v1/auth/refresh.
 # Default 86400 (24h), clamped 60..604800.
 # REFRESH_GRACE_SECONDS = "86400"
+# Absolute session lifetime in seconds since the original sign-in, enforced on /v1/auth/refresh
+# for both Google and email sessions (default 2592000 = 30 days, clamped 60..31536000).
+# MAX_SESSION_SECONDS = "2592000"
 # Best-effort per-route per-IP fixed-window limiter for /v1/auth/email and /v1/auth/exchange
 # (each route has its own 20-request bucket). Default 20 requests per 60s; max clamped
 # 1..10000, window clamped 10..3600s.

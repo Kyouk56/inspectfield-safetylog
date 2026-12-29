@@ -60,6 +60,7 @@ Worker `[vars]` (see `wrangler.example.toml`):
 | `OWNER_EMAILS` | — | Comma-separated verified emails allowed to hold OWNER |
 | `SNAPSHOT_TTL_SECONDS` | `900` | Snapshot lifetime (clamped 60..86400) |
 | `REFRESH_GRACE_SECONDS` | `86400` (24h) | How long an expired snapshot may still be refreshed (clamped 60..604800) |
+| `MAX_SESSION_SECONDS` | `2592000` (30 days) | Absolute session lifetime since the original sign-in (Google or email), enforced on `/v1/auth/refresh` across the whole refresh chain (clamped 60..31536000) |
 | `AUTH_RATE_LIMIT_MAX` | `20` | Best-effort per-route per-IP request cap — `/v1/auth/email` and `/v1/auth/exchange` each get their own 20-request bucket per client IP per window (clamped 1..10000) |
 | `AUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds (clamped 10..3600) |
 | `PURCHASE_VERIFY_RATE_LIMIT_MAX` | `20` | Best-effort per-account request cap on `/v1/purchases/verify` (keyed by email hash, checked after request validation and before Play is called; clamped 1..10000) |
@@ -76,13 +77,13 @@ defaults instead of parsing as `0`; set values are then clamped to the listed ra
 | `GET` | `/health` | none | Liveness |
 | `POST` | `/v1/auth/exchange` | Google ID token in body `{idToken, nonce}` (nonce required; raw value or its SHA-256 hex) | Verify identity, return signed snapshot |
 | `POST` | `/v1/auth/email` | `{email, password}` | Verify PBKDF2 inspector credential, return signed snapshot |
-| `POST` | `/v1/auth/refresh` | snapshot bearer | Re-check registry, return fresh snapshot (revoked inspector credentials are rejected) |
+| `POST` | `/v1/auth/refresh` | snapshot bearer | Re-check registry, return fresh snapshot; rejects revoked/rotated inspector credentials (`sessionVersion` mismatch) and sessions older than `MAX_SESSION_SECONDS` |
 | `GET` | `/v1/me` | snapshot bearer | Return decoded authoritative claims |
-| `POST` | `/v1/admin/credential` | OWNER snapshot | `{email, password, role}` — create/update an inspector login (min 12 chars, never OWNER) |
+| `POST` | `/v1/admin/credential` | OWNER snapshot | `{email, password, role}` — create/replace an inspector login (min 12 chars, never OWNER); a replacement bumps its `sessionVersion`, revoking existing refresh chains |
 | `DELETE` | `/v1/admin/credential` | OWNER snapshot | `{email}` — revoke an inspector login |
 | `POST` | `/v1/admin/role` | OWNER snapshot | `{email, role}` — OWNER cannot be assigned here |
-| `POST` | `/v1/admin/entitlement` | OWNER / ACCOUNT_ADMIN snapshot | `{email, tier, paymentStatus?, seats?}` |
-| `PUT` | `/v1/admin/team` | OWNER / ACCOUNT_ADMIN / MANAGER snapshot | `{members: [...]}` |
+| `POST` | `/v1/admin/entitlement` | OWNER / ACCOUNT_ADMIN snapshot | `{email, tier, paymentStatus?, seats?}` — Enterprise seats are provisioned here (not derived from Play) |
+| `PUT` | `/v1/admin/team` | OWNER / ACCOUNT_ADMIN / MANAGER snapshot | `{members: [...]}` — max 100 members and 16 KiB serialized roster (`400 team_too_large`); MANAGER cannot create/edit/disable/remove ACCOUNT_ADMIN rows |
 | `POST` | `/v1/purchases/verify` | snapshot bearer | `{purchaseToken, productId}` → verify with Play, update entitlement |
 
 All authenticated responses are `Cache-Control: no-store`. Every response — wildcard CORS and
@@ -99,18 +100,27 @@ request body is validated (malformed `400`s do not burn quota) and before any Pl
 `PURCHASE_VERIFY_RATE_LIMIT_MAX` default 20, clamp 1..10000 / `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS`
 default 60, clamp 10..3600). `POST /v1/auth/exchange`
 rejects a missing or blank `nonce` with `400`, and accepts a token whose `nonce` claim equals
-the raw nonce or `sha256Hex(nonce)`. Request bodies are capped at 1 MiB of UTF-8 bytes
-(sized so a 500-member roster at the field caps fits even with 3-byte CJK characters in every
-field: the tested roster is ≈976 KiB, and the worst case with every bounded field at its cap —
-longest role, 13-digit `addedEpochMs` — is ≈998 KiB, under 1 MiB); the byte count is taken
-while the body streams in, so a missing or understated `Content-Length` cannot smuggle a larger
-one, and a body past the cap gets `400 bad_request` (`Request body too large`). Team member
+the raw nonce or `sha256Hex(nonce)`. Request bodies are capped at 1 MiB of UTF-8 bytes; the byte
+count is taken while the body streams in, so a missing or understated `Content-Length` cannot
+smuggle a larger one, and a body past the cap gets `400 bad_request` (`Request body too large`).
+The team roster is capped much lower: `PUT /v1/admin/team` accepts at most 100 members
+(`400 invalid_members` beyond that) and at most 16 KiB of serialized roster JSON
+(`400 team_too_large`), so the roster baked into every signed snapshot JWT keeps the bearer
+token under ~24 KiB (Cloudflare's header limit is ~32 KiB). The snapshot builder also truncates
+an oversized legacy roster prefix deterministically to the same 16 KiB budget. Team member
 `id`/`name`/`email` values containing C0 control characters (`\u0000-\u001F`, `\u007F`) or lone
 UTF-16 surrogates are rejected (`400 invalid_members`), so JSON escaping (`\uXXXX`, 6 bytes per
-unit) can never expand a max-length roster past that cap. `addedEpochMs`, when supplied, must be
+unit) can never expand a roster past the budget. `addedEpochMs`, when supplied, must be
 a finite number in `0..9_999_999_999_999` (13 digits; anything else is `400 invalid_members`); an
 absent/null value — or an out-of-range value written straight to the registry — falls back to
 the current time.
+
+Effective role precedence in issued snapshots: `OWNER_EMAILS` always yields `OWNER`; otherwise
+an ACTIVE team roster row for the email yields its role (promoting/demoting/removing/deactivating
+a roster member changes the next snapshot); otherwise an inspector credential role; otherwise the
+role KV. A poisoned roster `OWNER` row is clamped to `USER`. `PUT /v1/admin/team` by a MANAGER
+returns `403 admin_role_forbidden` when the payload adds an `ACCOUNT_ADMIN` row or drops,
+demotes or disables an existing one.
 
 `POST /v1/purchases/verify` response contract:
 
@@ -121,20 +131,73 @@ the current time.
   expiry unchanged. A `402` here would make the client roll its grant back.
 - `402` `{error: "purchase_not_entitled", code, reason}` — Play gave a definitive verdict about
   this purchase. `code` is `not_entitled` (subscription/product not active, expired, on hold,
-  paused or pending), `not_found` (Play 404/410), `product_mismatch` or `account_mismatch`.
-  Only `not_entitled` / `not_found` on a token already bound to the caller can modify the
-  stored entitlement, and a genuine change still returns `402`: a recurring tier that is no
-  longer in force downgrades, and a bound `AD_FREE` token revokes lifetime ownership — an
-  in-force recurring tier survives but the marker is removed (see below).
+  paused or pending), `not_found` (Play 404/410), `product_mismatch` (Play line items or the
+  token binding name a different product) or `account_mismatch`.
+  Purchase token bindings store `{email, productId}` (legacy bindings stored a bare email; their
+  product is treated as unknown). A bound token re-sent with a different `productId` is
+  rejected `402 product_mismatch` without touching the entitlement; legacy bindings never take
+  the `AD_FREE` revocation path, so a subscription token cannot clear lifetime ownership by
+  being replayed with `productId: safetylog_adfree_299`. Malformed binding records fail closed
+  (`403 purchase_token_replay`).
+  Only `not_entitled` / `not_found` on a token already bound to the caller (same account and
+  matching product) can modify the stored entitlement, and a genuine change still returns `402`:
+  a recurring tier that is no longer in force downgrades, and a bound `AD_FREE` token revokes
+  lifetime ownership — an in-force recurring tier survives but the marker is removed (see below).
 - `503` `{error: "verification_unavailable", reason}` — no verdict could be reached about the
   purchase. Either our configuration is unavailable/broken (`Play verification is not
-  configured`, `Unknown product id`, malformed or invalid service account), or verification
+  configured`, `Unknown product id`, malformed or invalid service account, blank/malformed
+  `ANDROID_PACKAGE`), or verification
   threw (`reason: "Play verification unavailable"`: unusable private key, Google OAuth token
   failure, Play 401/403/5xx after the single token retry, network error). Never modifies the
   stored entitlement and never binds the token.
 - `403` `{error: "purchase_token_replay"}` — the token is bound to another account.
 - `429` `{error: "rate_limited"}` + `Retry-After` — the caller account exceeded
   `PURCHASE_VERIFY_RATE_LIMIT_MAX` verifications in the current window; Play is not called.
+
+### Session model
+
+- Snapshots carry `authTime` (epoch seconds of the original sign-in) and — for
+  inspector/email sessions only — `sessionVersion`. Both are carried
+  unchanged across `/v1/auth/refresh`; Google sessions carry `authTime` only.
+- `/v1/auth/refresh` rejects (`401`) a session whose `now - authTime > MAX_SESSION_SECONDS`
+  (default 30 days, `Session expired`) even inside the grace window, so a captured snapshot
+  cannot be refreshed forever.
+- Inspector credentials carry `sessionVersion` (legacy records without it read as `0`).
+  `POST /v1/admin/credential` that replaces an existing credential bumps the version, so a
+  password rotation revokes every existing refresh chain for that account; `/v1/admin/role`
+  preserves it. A snapshot whose `sessionVersion` differs from the stored credential is
+  rejected (`401 Session revoked`).
+
+### Team roster limits and role precedence
+
+- `PUT /v1/admin/team` accepts at most `MAX_TEAM_MEMBERS` (100) members and rejects a roster
+  whose serialized JSON exceeds 16 KiB with `400 {error: "team_too_large"}` — the whole roster
+  is baked into every signed snapshot, and the snapshot JWT is sent as a bearer header, so it
+  must stay well under Cloudflare's ~32 KiB header limit (worst-case token stays under ~24 KiB).
+- The snapshot builder also deterministically truncates an oversized roster prefix (legacy
+  stored rosters) to the same 16 KiB budget.
+- Effective role precedence for snapshots: `OWNER_EMAILS` always yields `OWNER`; otherwise an
+  active team roster row for the email yields its role (inactive rows do not); otherwise an
+  inspector credential role (email sign-in without a role KV entry); otherwise the role KV.
+  A roster row with role `OWNER` is clamped to `USER` (OWNER is unassignable through the roster).
+
+### Rate limiting
+
+The KV limiter in the Worker is best-effort only: Workers KV is eventually consistent,
+per-colo and write-priced (free tier 1k writes/day). Limiter reads bypass the KV cache
+(`cacheTtl: 0`); `429` responses do not write; a failed counter write fails open so a KV
+write quota/outage cannot lock every sign-in out. **Cloudflare WAF rate-limiting rules in
+front of the Worker are the primary control** and should be configured on `/v1/auth/*` and
+`/v1/purchases/verify`. Per-account email login backoff (independent of IP): 5 failures
+lock the account for 30s, 10 for 2m, 15 for 15m (`429 {error: "account_locked"}` +
+`Retry-After`); only failed attempts write KV, and a successful sign-in clears the counter.
+
+### PBKDF2 and Workers limits
+
+Password hashing uses PBKDF2-SHA256 with 100,000 iterations, which costs roughly 10-20 ms of
+CPU. On the Workers Free plan (10 ms CPU limit) a single password verification can exceed
+the budget; use a Paid plan (or a raised CPU limit) for inspector email sign-in. The
+per-account failure backoff above bounds brute-force attempts.
 
 ## Security notes
 
@@ -206,4 +269,7 @@ the current time.
   `tier: FREE` (which clears the stored expiry) and then the target tier, or use a tier change.
 - Purchase grants and lapse downgrades write the **stored** seat count, not `seats` from the
   caller's snapshot: a snapshot can be a full TTL (default 15 min) old and the registry is the
-  authority.
+  authority. Enterprise seats are **operator-provisioned** via `POST /v1/admin/entitlement`
+  (`{email, tier: "ENTERPRISE", seats}`); Play subscriptionsv2 line items do not expose a
+  reliable seat quantity, so Play verification never derives or raises seats (a stock Play
+  purchase grants ENTERPRISE with the stored seats, default 1).

@@ -87,12 +87,41 @@ export function hasUnsafeTextChars(value: string): boolean {
 }
 
 /** Input caps enforced on the team roster endpoint and registry. */
-export const MAX_TEAM_MEMBERS = 500;
+export const MAX_TEAM_MEMBERS = 100;
 export const MAX_TEAM_MEMBER_ID_LENGTH = 128;
 export const MAX_TEAM_MEMBER_EMAIL_LENGTH = 320;
 export const MAX_TEAM_MEMBER_NAME_LENGTH = 200;
-/** Largest accepted team addedEpochMs (13 digits): keeps the field bounded in the 1 MiB roster. */
+/** Largest accepted team addedEpochMs (13 digits): keeps the field bounded in the roster JSON. */
 export const MAX_ADDED_EPOCH_MS = 9_999_999_999_999;
+/**
+ * Byte ceiling for the roster JSON carried inside the signed snapshot. The snapshot JWT is
+ * base64url-expanded (~4/3) and sent as a bearer header, so a roster baked into every token must
+ * stay far below Cloudflare's ~32 KiB header limit; 16 KiB keeps the worst-case token under
+ * ~24 KiB while leaving room for the fixed claims.
+ */
+export const MAX_TEAM_SNAPSHOT_BYTES = 16 * 1024;
+
+const textEncoder = new TextEncoder();
+
+export function utf8ByteLength(value: string): number {
+  return textEncoder.encode(value).length;
+}
+
+/**
+ * Deterministically keeps a roster prefix whose serialized JSON stays within `maxBytes`, so an
+ * oversized legacy roster can never produce a token above the header budget.
+ */
+export function boundTeamForSnapshot(team: TeamMemberClaim[], maxBytes: number = MAX_TEAM_SNAPSHOT_BYTES): TeamMemberClaim[] {
+  const bounded: TeamMemberClaim[] = [];
+  let bytes = 2; // "[" + "]"
+  for (const member of team) {
+    const entry = utf8ByteLength(JSON.stringify(member)) + (bounded.length > 0 ? 1 : 0); // comma separator
+    if (bytes + entry > maxBytes) break;
+    bounded.push(member);
+    bytes += entry;
+  }
+  return bounded;
+}
 
 /** Claims carried inside the signed RS256 snapshot JWT. */
 export interface SnapshotPayload {
@@ -109,6 +138,10 @@ export interface SnapshotPayload {
   iat: number;
   exp: number;
   jti: string;
+  /** Epoch seconds of the original authentication; carried unchanged across refresh. */
+  authTime?: number;
+  /** Credential session version at sign-in; present only for email/credential subjects. */
+  sessionVersion?: number;
 }
 
 export function canManageBilling(role: UserRole): boolean {

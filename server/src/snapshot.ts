@@ -28,6 +28,10 @@ export async function readSnapshot(
   const payload = await verifyJwt<SnapshotPayload>(token, publicKey);
   if (!payload || payload.v !== 1 || !payload.email || !payload.sub) return null;
   if (!USER_ROLES.includes(payload.role) || !SUBSCRIPTION_TIERS.includes(payload.tier)) return null;
+  if (payload.authTime !== undefined &&
+      (typeof payload.authTime !== "number" || !Number.isFinite(payload.authTime) || payload.authTime <= 0)) return null;
+  if (payload.sessionVersion !== undefined &&
+      (typeof payload.sessionVersion !== "number" || !Number.isInteger(payload.sessionVersion) || payload.sessionVersion < 0)) return null;
 
   const now = Math.floor(Date.now() / 1000);
   const grace = options.expiredGraceSeconds ?? 0;

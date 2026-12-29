@@ -5,8 +5,8 @@ import { bytesToBase64Url, base64UrlToBytes, encodeJsonSegment, decodeJsonSegmen
 import { signJwt, verifyJwt, parseJwt } from "../src/crypto";
 import { issueSnapshot, readSnapshot } from "../src/snapshot";
 import { Registry } from "../src/registry";
-import { burnPasswordVerification, getCredential, setCredential, verifyPassword, deleteCredential } from "../src/credentials";
-import { MAX_TEAM_MEMBERS, SnapshotPayload } from "../src/types";
+import { burnPasswordVerification, getCredential, setCredential, verifyPassword, deleteCredential, updateCredentialRole } from "../src/credentials";
+import { MAX_TEAM_MEMBERS, MAX_TEAM_SNAPSHOT_BYTES, SnapshotPayload, boundTeamForSnapshot } from "../src/types";
 
 function fakeKv(): KVNamespace {
   const store = new Map<string, string>();
@@ -459,4 +459,128 @@ test("burnPasswordVerification performs the same work for unknown emails without
   const kv = fakeKv();
   const record = await setCredential(kv, "known@example.com", "correct horse battery", "USER");
   assert.equal(await verifyPassword(record, "wrong password"), false);
+});
+
+test("credential sessionVersion starts at 1, bumps on replacement, survives role updates and defaults to 0 for legacy records", async () => {
+  const kv = fakeKv();
+  const first = await setCredential(kv, "rotate@example.com", "first long password", "USER");
+  assert.equal(first.sessionVersion, 1);
+  assert.equal((await getCredential(kv, "rotate@example.com"))?.sessionVersion, 1);
+
+  assert.equal(await updateCredentialRole(kv, "rotate@example.com", "MANAGER"), true);
+  assert.equal((await getCredential(kv, "rotate@example.com"))?.sessionVersion, 1, "role change keeps the session");
+
+  const rotated = await setCredential(kv, "rotate@example.com", "second long password", "USER");
+  assert.equal(rotated.sessionVersion, 2);
+  assert.equal((await getCredential(kv, "rotate@example.com"))?.sessionVersion, 2);
+
+  // A legacy record written before sessionVersion existed reads as version 0.
+  await kv.put(`cred:${await emailDigest("legacy@example.com")}`, JSON.stringify({
+    salt: first.salt, hash: first.hash, role: "USER",
+  }));
+  assert.equal((await getCredential(kv, "legacy@example.com"))?.sessionVersion, 0);
+  const bumped = await setCredential(kv, "legacy@example.com", "third long password", "USER");
+  assert.equal(bumped.sessionVersion, 1);
+});
+
+test("readSnapshot rejects malformed authTime and sessionVersion claims", async () => {
+  const pair = generateKeyPairSync("rsa", {
+    modulusLength: 2048, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  const strip = (pem: string) => pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
+  const env = { SIGNING_KEY_PKCS8_BASE64: strip(pair.privateKey), SIGNING_KEY_SPKI_BASE64: strip(pair.publicKey) };
+  for (const bad of [
+    { authTime: "soon" as unknown as number },
+    { authTime: 0 },
+    { authTime: -5 },
+    { authTime: Number.NaN },
+    { sessionVersion: "1" as unknown as number },
+    { sessionVersion: -1 },
+    { sessionVersion: 1.5 },
+  ]) {
+    const token = await issueSnapshot(sampleClaims(bad), env);
+    assert.equal(await readSnapshot(token, env), null, JSON.stringify(bad));
+  }
+  const good = await issueSnapshot(sampleClaims({ authTime: 1700000000, sessionVersion: 3 }), env);
+  const payload = await readSnapshot(good, env);
+  assert.equal(payload?.authTime, 1700000000);
+  assert.equal(payload?.sessionVersion, 3);
+});
+
+test("claimsFor derives effective role from active roster membership, falling back to role KV", async () => {
+  const kv = fakeKv();
+  const registry = new Registry(kv, ["owner@example.com"]);
+  const identity = (email: string) => ({ email, subject: `google-${email}`, name: null });
+  const base = { id: "1", email: "member@example.com", name: "Member", isActive: true };
+
+  // Roster promotion with no role KV entry: the roster is authoritative.
+  await registry.setTeam([{ ...base, role: "MANAGER" }]);
+  assert.equal((await registry.claimsFor(identity("member@example.com"), 900)).role, "MANAGER");
+
+  // Roster promotion to ACCOUNT_ADMIN.
+  await registry.setTeam([{ ...base, role: "ACCOUNT_ADMIN" }]);
+  assert.equal((await registry.claimsFor(identity("member@example.com"), 900)).role, "ACCOUNT_ADMIN");
+
+  // Roster demotion overrides a stale KV role.
+  await registry.setRole("member@example.com", "MANAGER", "owner@example.com");
+  await registry.setTeam([{ ...base, role: "USER" }]);
+  assert.equal((await registry.claimsFor(identity("member@example.com"), 900)).role, "USER");
+
+  // Deactivating the member drops the roster role and falls back to role KV.
+  await registry.setRole("member@example.com", "MANAGER", "owner@example.com");
+  await registry.setTeam([{ ...base, role: "ACCOUNT_ADMIN", isActive: false }]);
+  assert.equal((await registry.claimsFor(identity("member@example.com"), 900)).role, "MANAGER");
+
+  // OWNER_EMAILS always wins, even with a USER roster row.
+  await registry.setTeam([{ id: "2", email: "owner@example.com", name: "Owner", role: "USER", isActive: true }]);
+  assert.equal((await registry.claimsFor(identity("owner@example.com"), 900)).role, "OWNER");
+
+  // A poisoned roster OWNER row for a non-owner is clamped, never granted.
+  await kv.put(`team:${await registry.sha256Hex("owner@example.com")}`, JSON.stringify([
+    { id: "3", email: "sneaky@example.com", name: "S", role: "OWNER", isActive: true, addedEpochMs: 1 },
+  ]));
+  assert.equal((await registry.claimsFor(identity("sneaky@example.com"), 900)).role, "USER");
+});
+
+test("setTeam rejects rosters whose serialized JSON exceeds the snapshot budget", async () => {
+  const kv = fakeKv();
+  const registry = new Registry(kv, []);
+  const member = (index: number, nameLength = 10) => ({
+    id: `m-${index}`, email: `m${index}@example.com`, name: "n".repeat(nameLength), role: "USER", isActive: true,
+  });
+  // A normal roster fits.
+  await registry.setTeam(Array.from({ length: 10 }, (_, i) => member(i)));
+  assert.equal((await registry.getTeam()).length, 10);
+
+  // 100 members with 200-char names is ~30 KiB of JSON: rejected and the stored roster untouched.
+  await assert.rejects(
+    () => registry.setTeam(Array.from({ length: MAX_TEAM_MEMBERS }, (_, i) => member(i, 200))),
+    /team_too_large/
+  );
+  assert.equal((await registry.getTeam()).length, 10);
+});
+
+test("boundTeamForSnapshot truncates an oversized stored roster deterministically and keeps role derivation on the full roster", async () => {
+  const kv = fakeKv();
+  const registry = new Registry(kv, ["owner@example.com"]);
+  const huge: SnapshotPayload["team"] = Array.from({ length: 500 }, (_, i) => ({
+    id: `m${i}`.padEnd(128, "d"),
+    email: `${`m${i}`.padEnd(309, "e")}@x.example`,
+    name: "n".repeat(200),
+    role: "USER",
+    isActive: true,
+    addedEpochMs: 1700000000000 + i,
+  }));
+  // The member beyond the snapshot cutoff is a roster MANAGER: role still derives from the full roster.
+  huge.push({ id: "last", email: "manager@example.com", name: "Mgr", role: "MANAGER", isActive: true, addedEpochMs: 1 });
+  await kv.put(`team:${await registry.sha256Hex("owner@example.com")}`, JSON.stringify(huge));
+
+  const claims = await registry.claimsFor({ email: "manager@example.com", subject: "google-mgr", name: null }, 900);
+  assert.equal(claims.role, "MANAGER");
+  assert.ok(claims.team.length > 0 && claims.team.length < huge.length);
+  const serialized = JSON.stringify(claims.team);
+  assert.ok(new TextEncoder().encode(serialized).length <= MAX_TEAM_SNAPSHOT_BYTES);
+  // Deterministic prefix: a second build produces the same truncated roster.
+  assert.deepEqual(boundTeamForSnapshot(huge), claims.team);
+  assert.equal(claims.team[0]?.id, huge[0]?.id);
 });

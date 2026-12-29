@@ -1,4 +1,4 @@
-import { UnauthorizedError, verifyGoogleIdToken } from "./google";
+import { UnauthorizedError, UnavailableError, verifyGoogleIdToken } from "./google";
 import { burnPasswordVerification, deleteCredential, getCredential, setCredential, updateCredentialRole, verifyPassword } from "./credentials";
 import { Registry } from "./registry";
 import { readSnapshot, issueSnapshot } from "./snapshot";
@@ -36,6 +36,8 @@ export interface Env {
   ALLOWED_ORIGINS?: string;
   /** Seconds an expired snapshot can still be exchanged for a fresh one (default 86400, clamp 60..604800). */
   REFRESH_GRACE_SECONDS?: string;
+  /** Absolute session lifetime in seconds from original sign-in, across refreshes (default 30 days, clamp 60..31536000). */
+  MAX_SESSION_SECONDS?: string;
   /** Max auth requests per client IP per route per window (default 20). */
   AUTH_RATE_LIMIT_MAX?: string;
   /** Fixed rate-limit window in seconds (default 60, clamp 10..3600). */
@@ -49,9 +51,8 @@ export interface Env {
 const utf8Decoder = new TextDecoder();
 const CORS_METHODS = "GET, POST, PUT, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS = "Authorization, Content-Type";
-// Sized so a max roster (500 members at the field caps below) fits even when every field holds
-// 3-byte UTF-8 characters: the tested CJK roster is ~976 KiB and the worst case with every bounded
-// field (longest role, 13-digit addedEpochMs) is ~998 KiB, so 1 MiB still leaves headroom.
+// General request body ceiling; the team roster itself is capped far lower (16 KiB serialized,
+// MAX_TEAM_SNAPSHOT_BYTES) so a roster never blows the snapshot JWT/bearer header budget.
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_FIELD_LENGTHS: Record<string, number> = {
   email: 320,
@@ -65,6 +66,14 @@ const MAX_FIELD_LENGTHS: Record<string, number> = {
   paymentStatus: 32,
 };
 const DEFAULT_REFRESH_GRACE_SECONDS = 86400;
+const DEFAULT_MAX_SESSION_SECONDS = 30 * 86400;
+// Per-account email login failure lockout tiers (mirrors the app's backoff ladder).
+const LOGIN_BACKOFF_TIERS: Array<{ failures: number; lockSeconds: number }> = [
+  { failures: 15, lockSeconds: 900 },
+  { failures: 10, lockSeconds: 120 },
+  { failures: 5, lockSeconds: 30 },
+];
+const LOGIN_FAILURE_TTL_SECONDS = 3600;
 const DEFAULT_AUTH_RATE_LIMIT_MAX = 20;
 const DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECONDS = 60;
 const DEFAULT_PURCHASE_VERIFY_RATE_LIMIT_MAX = 20;
@@ -75,6 +84,7 @@ const NON_DOWNGRADING_REASONS = new Set([
   "Play verification is not configured",
   "Malformed service account configuration",
   "Invalid service account configuration",
+  "Invalid Android package configuration",
 ]);
 // Verdicts that mean the bound purchase itself lapsed, so a stored entitlement may be revoked.
 const DOWNGRADING_CODES = new Set<PurchaseVerdictCode>(["not_entitled", "not_found"]);
@@ -88,6 +98,7 @@ const TEAM_VALIDATION_ERRORS = new Set([
   "invalid_team_member_email",
   "invalid_team_member_role",
   "owner_role_unassignable",
+  "team_too_large",
 ]);
 
 /** A client-input error that maps to a 400 response with a message. */
@@ -138,6 +149,10 @@ export function refreshGraceSeconds(env: Env): number {
   return envInt(env.REFRESH_GRACE_SECONDS, DEFAULT_REFRESH_GRACE_SECONDS, 60, 604800);
 }
 
+export function maxSessionSeconds(env: Env): number {
+  return envInt(env.MAX_SESSION_SECONDS, DEFAULT_MAX_SESSION_SECONDS, 60, 31536000);
+}
+
 export interface AuthRateLimitConfig {
   max: number;
   windowSeconds: number;
@@ -163,10 +178,13 @@ export function purchaseVerifyRateLimitConfig(env: Env): AuthRateLimitConfig {
 }
 
 /**
- * Best-effort fixed-window limiter. Workers KV is eventually consistent and per-colo, so for the
- * unauthenticated auth routes this only slows brute force; a Cloudflare WAF rate-limit rule in
- * front of the Worker is the real control. The purchase-verify scope keys on the caller's email
- * hash so a signed-in account cannot hammer Play from rotating IPs.
+ * Best-effort fixed-window limiter. Workers KV is eventually consistent, per-colo and write-priced
+ * (free tier: 1k writes/day), so for the unauthenticated auth routes this only slows brute force;
+ * a Cloudflare WAF rate-limit rule in front of the Worker is the primary control. Reads bypass the
+ * KV cache (`cacheTtl: 0`) so a stale count cannot let an attacker through, 429 responses never
+ * write, and a failed counter write fails open (the request proceeds) instead of turning every
+ * sign-in into a 500. The purchase-verify scope keys on the caller's email hash so a signed-in
+ * account cannot hammer Play from rotating IPs.
  */
 async function enforceRateLimit(
   env: Env,
@@ -179,7 +197,7 @@ async function enforceRateLimit(
   const nowSeconds = Math.floor(Date.now() / 1000);
   const bucket = Math.floor(nowSeconds / windowSeconds);
   const key = `${scope}:${await sha256Hex(identity)}:${bucket}`;
-  const raw = await env.AUTH_REGISTRY.get(key);
+  const raw = await env.AUTH_REGISTRY.get(key, { cacheTtl: 0 });
   const current = Number(raw ?? "0");
   const count = Number.isFinite(current) && current > 0 ? Math.floor(current) : 0;
   if (count >= max) {
@@ -188,8 +206,52 @@ async function enforceRateLimit(
     limited.headers.set("Retry-After", String(retryAfter));
     return limited;
   }
-  await env.AUTH_REGISTRY.put(key, String(count + 1), { expirationTtl: Math.max(60, windowSeconds) });
+  try {
+    await env.AUTH_REGISTRY.put(key, String(count + 1), { expirationTtl: Math.max(60, windowSeconds) });
+  } catch (error) {
+    // Fail open: a KV write quota/outage must not lock every user out of signing in.
+    console.warn("rate limiter write failed", error);
+  }
   return null;
+}
+
+/** Per-account email login failure state; only failed password attempts write to KV. */
+async function readLoginFailures(env: Env, key: string): Promise<{ failures: number; lockedUntil: number }> {
+  const raw = await env.AUTH_REGISTRY.get(key, { cacheTtl: 0 });
+  if (!raw) return { failures: 0, lockedUntil: 0 };
+  try {
+    const parsed = JSON.parse(raw) as { failures?: unknown; lockedUntil?: unknown };
+    const failures = typeof parsed.failures === "number" && Number.isFinite(parsed.failures) && parsed.failures > 0
+      ? Math.min(100000, Math.floor(parsed.failures))
+      : 0;
+    const lockedUntil = typeof parsed.lockedUntil === "number" && Number.isFinite(parsed.lockedUntil) && parsed.lockedUntil > 0
+      ? Math.floor(parsed.lockedUntil)
+      : 0;
+    return { failures, lockedUntil };
+  } catch {
+    return { failures: 0, lockedUntil: 0 };
+  }
+}
+
+function lockSecondsForFailures(failures: number): number {
+  for (const tier of LOGIN_BACKOFF_TIERS) {
+    if (failures >= tier.failures) return tier.lockSeconds;
+  }
+  return 0;
+}
+
+async function recordLoginFailure(env: Env, key: string, failures: number, nowSeconds: number): Promise<void> {
+  const nextFailures = Math.min(100000, failures + 1);
+  const lockSeconds = lockSecondsForFailures(nextFailures);
+  const record = { failures: nextFailures, lockedUntil: lockSeconds > 0 ? nowSeconds + lockSeconds : 0 };
+  try {
+    await env.AUTH_REGISTRY.put(key, JSON.stringify(record), {
+      expirationTtl: Math.max(LOGIN_FAILURE_TTL_SECONDS, lockSeconds + 60),
+    });
+  } catch (error) {
+    // A failed counter write must not turn a wrong password into a 500.
+    console.warn("login failure counter write failed", error);
+  }
 }
 
 function enforceAuthRateLimit(env: Env, request: Request, route: string): Promise<Response | null> {
@@ -294,7 +356,10 @@ async function exchange(request: Request, env: Env): Promise<Response> {
   const nonce = stringField(body, "nonce");
 
   const identity = await verifyGoogleIdToken(idToken, env.WEB_CLIENT_ID, nonce);
-  const claims = await registryFor(env).claimsFor(identity, ttlSeconds(env));
+  // Google sessions carry authTime (for the absolute session ceiling) and never a sessionVersion.
+  const claims = await registryFor(env).claimsFor(identity, ttlSeconds(env), null, {
+    authTime: Math.floor(Date.now() / 1000),
+  });
   const snapshot = await issueSnapshot(claims, env);
   return json(env, request, { snapshot, expiresAt: claims.exp, email: claims.email, role: claims.role });
 }
@@ -303,21 +368,40 @@ async function emailSignIn(request: Request, env: Env): Promise<Response> {
   const body = await readBody(request);
   const email = stringField(body, "email").toLowerCase();
   const password = stringField(body, "password");
+  const now = Math.floor(Date.now() / 1000);
+  const failureKey = `login_fail:${await sha256Hex(email)}`;
+  const failureState = await readLoginFailures(env, failureKey);
+  if (failureState.lockedUntil > now) {
+    const locked = json(env, request, { error: "account_locked" }, 429);
+    locked.headers.set("Retry-After", String(Math.max(1, failureState.lockedUntil - now)));
+    return locked;
+  }
   const registry = registryFor(env);
   const credential = await getCredential(env.AUTH_REGISTRY, email);
   if (!credential) {
     // Same PBKDF2 cost as a wrong password so unknown emails are not distinguishable.
     await burnPasswordVerification(password);
+    await recordLoginFailure(env, failureKey, failureState.failures, now);
     throw new UnauthorizedError("Invalid inspector credentials");
   }
   if (!(await verifyPassword(credential, password))) {
+    await recordLoginFailure(env, failureKey, failureState.failures, now);
     throw new UnauthorizedError("Invalid inspector credentials");
+  }
+  if (failureState.failures > 0 || failureState.lockedUntil > 0) {
+    // Clear the backoff only for accounts that had failures, so the happy path never writes KV.
+    try {
+      await env.AUTH_REGISTRY.delete(failureKey);
+    } catch (error) {
+      console.warn("login failure counter clear failed", error);
+    }
   }
   const overrideRole = (registry.isOwner(email) || (await registry.hasRoleEntry(email))) ? null : credential.role;
   const claims = await registry.claimsFor(
     { email, subject: `email:${email}`, name: null },
     ttlSeconds(env),
-    overrideRole
+    overrideRole,
+    { authTime: now, sessionVersion: credential.sessionVersion }
   );
   return json(env, request, { snapshot: await issueSnapshot(claims, env), expiresAt: claims.exp, email: claims.email, role: claims.role });
 }
@@ -352,14 +436,25 @@ async function refresh(request: Request, env: Env): Promise<Response> {
   // authoritative registry on every call. A short grace window lets an app that
   // was briefly offline recover without forcing the user to sign in again.
   const previous = await requireSnapshot(request, env, refreshGraceSeconds(env));
+  const now = Math.floor(Date.now() / 1000);
+  // The original authentication time bounds the whole refresh chain (legacy snapshots without
+  // authTime fall back to iat).
+  const authTime = previous.authTime ?? previous.iat;
+  if (typeof authTime !== "number" || !Number.isFinite(authTime) || now - authTime > maxSessionSeconds(env)) {
+    throw new UnauthorizedError("Session expired");
+  }
+  let sessionVersion: number | undefined;
   if (previous.sub.startsWith("email:")) {
-    // Inspector credentials can be revoked; a deleted login must not refresh.
+    // Inspector credentials can be revoked, and a password rotation invalidates older chains.
     const email = previous.sub.slice("email:".length).trim().toLowerCase();
     const credential = email ? await getCredential(env.AUTH_REGISTRY, email) : null;
     if (!credential) throw new UnauthorizedError("Credential revoked");
+    // Legacy snapshots without a sessionVersion were issued under credential version 0.
+    if ((previous.sessionVersion ?? 0) !== credential.sessionVersion) throw new UnauthorizedError("Session revoked");
+    sessionVersion = credential.sessionVersion;
   }
   const identity = { email: previous.email, subject: previous.sub, name: previous.name };
-  const claims = await registryFor(env).claimsFor(identity, ttlSeconds(env));
+  const claims = await registryFor(env).claimsFor(identity, ttlSeconds(env), null, { authTime, sessionVersion });
   const snapshot = await issueSnapshot(claims, env);
   return json(env, request, { snapshot, expiresAt: claims.exp, role: claims.role, tier: claims.tier });
 }
@@ -476,25 +571,49 @@ async function setTeam(request: Request, env: Env): Promise<Response> {
     }
   }
   if (members.some((member) => member.role === "OWNER")) return json(env, request, { error: "owner_role_unassignable" }, 400);
-  if (members.some((member) => member.role === "ACCOUNT_ADMIN") && !canManageBilling(caller.role)) {
-    return json(env, request, { error: "admin_role_forbidden" }, 403);
+  const registry = registryFor(env);
+  if (!canManageBilling(caller.role)) {
+    // MANAGER cannot create, edit, disable or remove ACCOUNT_ADMIN rows: the roster is replaced
+    // wholesale, so every existing ACCOUNT_ADMIN must survive unchanged and no new one may appear.
+    const existingAdmins = new Map(
+      (await registry.getTeam())
+        .filter((member) => member.role === "ACCOUNT_ADMIN")
+        .map((member) => [member.email.trim().toLowerCase(), member.isActive !== false] as const)
+    );
+    for (const member of members) {
+      if (member.role !== "ACCOUNT_ADMIN") continue;
+      const wasActive = existingAdmins.get(member.email.trim().toLowerCase());
+      if (wasActive === undefined || wasActive !== (member.isActive !== false)) {
+        return json(env, request, { error: "admin_role_forbidden" }, 403);
+      }
+    }
+    for (const [adminEmail, wasActive] of existingAdmins) {
+      const kept = members.find(
+        (member) => member.email.trim().toLowerCase() === adminEmail && member.role === "ACCOUNT_ADMIN"
+      );
+      if (!kept || (wasActive && kept.isActive === false)) {
+        return json(env, request, { error: "admin_role_forbidden" }, 403);
+      }
+    }
   }
 
-  const registry = registryFor(env);
   try {
     await registry.setTeam(members);
   } catch (error) {
     // Only registry validation errors are client errors; KV/storage failures must surface as 500.
     const message = error instanceof Error ? error.message : "";
     if (TEAM_VALIDATION_ERRORS.has(message)) {
-      return json(env, request, { error: message === "owner_role_unassignable" ? message : "invalid_members" }, 400);
+      const passthrough = message === "owner_role_unassignable" || message === "team_too_large";
+      return json(env, request, { error: passthrough ? message : "invalid_members" }, 400);
     }
     throw error;
   }
 
   const claims = await registry.claimsFor(
     { email: caller.email, subject: caller.sub, name: caller.name },
-    ttlSeconds(env)
+    ttlSeconds(env),
+    null,
+    { authTime: caller.authTime, sessionVersion: caller.sessionVersion }
   );
   return json(env, request, { ok: true, count: members.length, snapshot: await issueSnapshot(claims, env) });
 }
@@ -518,6 +637,65 @@ async function sha256Hex(value: string): Promise<string> {
   return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+interface PurchaseTokenBinding {
+  email: string;
+  /** Null for legacy bare-email bindings written before productId was recorded. */
+  productId: string | null;
+}
+
+/** Parses a stored token binding; malformed JSON fails closed as an unowned binding. */
+function parsePurchaseBinding(raw: string | null): PurchaseTokenBinding | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as { email?: unknown; productId?: unknown };
+      const email = typeof parsed.email === "string" ? parsed.email.trim().toLowerCase() : "";
+      const productId = typeof parsed.productId === "string" && parsed.productId.trim() ? parsed.productId.trim() : null;
+      return { email, productId };
+    } catch {
+      // Treat an unreadable record as bound to someone else instead of releasing it.
+      return { email: "", productId: null };
+    }
+  }
+  // Legacy bindings stored the bare email string; the bound product is unknown.
+  return { email: trimmed.toLowerCase(), productId: null };
+}
+
+function serializePurchaseBinding(email: string, productId: string): string {
+  return JSON.stringify({ email, productId });
+}
+
+/** Rejects a token bound to another account (403 replay). */
+function replayRejection(env: Env, request: Request, raw: string | null, callerEmail: string): Response | null {
+  const binding = parsePurchaseBinding(raw);
+  if (!binding) return null;
+  if (binding.email !== callerEmail) {
+    return json(env, request, { error: "purchase_token_replay", message: "Purchase token already bound to another account" }, 403);
+  }
+  return null;
+}
+
+/**
+ * Rejects a token bound to a different product (402 product_mismatch) so a subscription token can
+ * never be replayed as the AD_FREE product (Play 404s on the wrong product and used to clear
+ * lifetime ownership). A legacy bare-email binding has an unknown product and passes this check.
+ */
+function productBindingRejection(
+  env: Env,
+  request: Request,
+  binding: PurchaseTokenBinding | null,
+  productId: string
+): Response | null {
+  if (!binding || binding.productId === null || binding.productId === productId) return null;
+  return json(env, request, {
+    error: "purchase_not_entitled",
+    code: "product_mismatch",
+    reason: "Purchase token is bound to a different product",
+  }, 402);
+}
+
 async function verifyPurchase(request: Request, env: Env): Promise<Response> {
   const caller = await requireSnapshot(request, env);
   const callerEmail = caller.email.trim().toLowerCase();
@@ -537,10 +715,8 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
 
   const tokenHash = await sha256Hex(purchaseToken);
   const bindingKey = `purchase_token:${tokenHash}`;
-  const existingBinding = await env.AUTH_REGISTRY.get(bindingKey);
-  if (existingBinding && existingBinding.trim().toLowerCase() !== callerEmail) {
-    return json(env, request, { error: "purchase_token_replay", message: "Purchase token already bound to another account" }, 403);
-  }
+  const preBindingReject = replayRejection(env, request, await env.AUTH_REGISTRY.get(bindingKey), callerEmail);
+  if (preBindingReject) return preBindingReject;
 
   // Android sets Play's obfuscatedAccountId to sha256Hex(lowercased email).
   const accountId = await sha256Hex(callerEmail);
@@ -556,10 +732,10 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
   }
 
   // KV is eventually consistent: another account may have bound this token while Play was queried.
-  const bindingAfterVerify = await env.AUTH_REGISTRY.get(bindingKey);
-  if (bindingAfterVerify && bindingAfterVerify.trim().toLowerCase() !== callerEmail) {
-    return json(env, request, { error: "purchase_token_replay", message: "Purchase token already bound to another account" }, 403);
-  }
+  const rawBindingAfterVerify = await env.AUTH_REGISTRY.get(bindingKey);
+  const postReplayReject = replayRejection(env, request, rawBindingAfterVerify, callerEmail);
+  if (postReplayReject) return postReplayReject;
+  const bindingAfterVerify = parsePurchaseBinding(rawBindingAfterVerify);
 
   const registry = registryFor(env);
   if (!result.entitled || !result.tier) {
@@ -567,7 +743,9 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
     if (!result.code || NON_DOWNGRADING_REASONS.has(result.reason ?? "")) {
       return json(env, request, { error: "verification_unavailable", reason: result.reason }, 503);
     }
-    const boundToCaller = (bindingAfterVerify ?? "").trim().toLowerCase() === callerEmail;
+    const productReject = productBindingRejection(env, request, bindingAfterVerify, productId);
+    if (productReject) return productReject;
+    const boundToCaller = bindingAfterVerify?.email === callerEmail;
     let keptInForce = false;
     if (boundToCaller && DOWNGRADING_CODES.has(result.code)) {
       // Re-verifying a lapsed/cancelled purchase revokes paid access instead of leaving stale Pro,
@@ -576,6 +754,16 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
       // left for the expiry check to settle.
       const existing = await registry.entitlementFor(callerEmail);
       const inForce = recurringInForce(existing);
+      if (productId === AD_FREE_PRODUCT_ID && bindingAfterVerify?.productId !== AD_FREE_PRODUCT_ID) {
+        // Legacy binding recorded no product: never revoke lifetime ownership from a verdict that
+        // cannot prove the token belongs to the AD_FREE product (a subscription token sent with
+        // the AD_FREE productId 404s and used to clear hasAdFree).
+        return json(env, request, {
+          error: "purchase_not_entitled",
+          code: "product_mismatch",
+          reason: "Purchase token binding does not identify the AD_FREE product",
+        }, 402);
+      }
       if (productId === AD_FREE_PRODUCT_ID && ownsAdFree(existing)) {
         // A refunded/revoked lifetime AD_FREE purchase removes lifetime ownership so ad-free is
         // revocable. A recurring tier still in force survives with only the marker removed;
@@ -604,16 +792,20 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
       }
     }
     if (keptInForce) {
-      await env.AUTH_REGISTRY.put(bindingKey, callerEmail);
+      await env.AUTH_REGISTRY.put(bindingKey, serializePurchaseBinding(callerEmail, productId));
       const claims = await registry.claimsFor(
         { email: caller.email, subject: caller.sub, name: caller.name },
-        ttlSeconds(env)
+        ttlSeconds(env),
+        null,
+        { authTime: caller.authTime, sessionVersion: caller.sessionVersion }
       );
       return json(env, request, { ok: true, kept: true, snapshot: await issueSnapshot(claims, env), tier: claims.tier });
     }
     return json(env, request, { error: "purchase_not_entitled", code: result.code, reason: result.reason }, 402);
   }
 
+  const entitledProductReject = productBindingRejection(env, request, bindingAfterVerify, productId);
+  if (entitledProductReject) return entitledProductReject;
   const existingEntitlement = await registry.entitlementFor(callerEmail);
   const blocksOverwrite = result.tier === "AD_FREE" && recurringInForce(existingEntitlement);
 
@@ -637,11 +829,13 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
       "play_store"
     );
   }
-  await env.AUTH_REGISTRY.put(bindingKey, callerEmail);
+  await env.AUTH_REGISTRY.put(bindingKey, serializePurchaseBinding(callerEmail, productId));
 
   const claims = await registry.claimsFor(
     { email: caller.email, subject: caller.sub, name: caller.name },
-    ttlSeconds(env)
+    ttlSeconds(env),
+    null,
+    { authTime: caller.authTime, sessionVersion: caller.sessionVersion }
   );
   return json(env, request, { ok: true, snapshot: await issueSnapshot(claims, env), tier: claims.tier });
 }
@@ -676,6 +870,9 @@ export default {
       return json(env, request, { error: "not_found" }, 404);
     } catch (error) {
       if (error instanceof UnauthorizedError) return json(env, request, { error: "unauthorized", message: error.message }, 401);
+      if (error instanceof UnavailableError) {
+        return json(env, request, { error: "verification_unavailable", reason: "Google identity verification unavailable" }, 503);
+      }
       if (error instanceof BadRequestError) return json(env, request, { error: "bad_request", message: error.message }, 400);
       if (error instanceof Error && error.message.startsWith("Missing or invalid") === true) {
         return json(env, request, { error: "bad_request", message: error.message }, 400);

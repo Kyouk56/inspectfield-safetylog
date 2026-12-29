@@ -63,6 +63,7 @@ Optional Worker `[vars]` tuning (all omitted by default; see `server/wrangler.ex
 |---|---|---|
 | `SNAPSHOT_TTL_SECONDS` | `900` (15 min) | Snapshot lifetime in seconds (clamped 60..86400) |
 | `REFRESH_GRACE_SECONDS` | `86400` (24h) | Seconds an expired snapshot can still be exchanged at `/v1/auth/refresh` (clamped 60..604800) |
+| `MAX_SESSION_SECONDS` | `2592000` (30 days) | Absolute session lifetime since the original sign-in; `/v1/auth/refresh` rejects older sessions for both Google and email sign-ins (clamped 60..31536000) |
 | `AUTH_RATE_LIMIT_MAX` | `20` | Max requests per route per client IP per window — `/v1/auth/email` and `/v1/auth/exchange` each get their own bucket (clamped 1..10000) |
 | `AUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds (clamped 10..3600) |
 | `PURCHASE_VERIFY_RATE_LIMIT_MAX` | `20` | Max `/v1/purchases/verify` requests per account (email hash) per window — a separate limiter per account, not shared with the auth routes — checked after request validation and before Play is called (clamped 1..10000) |
@@ -106,31 +107,71 @@ curl -X POST https://<worker>/v1/admin/entitlement \
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `GET` | `/health` | none | liveness |
-| `POST` | `/v1/auth/exchange` | `{idToken, nonce}` (nonce required; raw value or its SHA-256 hex) | verify identity, return signed snapshot |
-| `POST` | `/v1/auth/refresh` | snapshot bearer | re-read registry, issue fresh snapshot |
+| `POST` | `/v1/auth/exchange` | `{idToken, nonce}` (nonce required; raw value or its SHA-256 hex) | verify identity, return signed snapshot (`authTime` set, no `sessionVersion`) |
+| `POST` | `/v1/auth/email` | `{email, password}` | verify PBKDF2 inspector credential, return signed snapshot (`authTime` + `sessionVersion`) |
+| `POST` | `/v1/auth/refresh` | snapshot bearer | re-read registry, issue fresh snapshot; carries `authTime`/`sessionVersion` unchanged |
 | `GET` | `/v1/me` | snapshot bearer | decoded authoritative claims |
-| `POST` | `/v1/admin/role` | OWNER snapshot | assign a non-owner role |
-| `POST` | `/v1/admin/entitlement` | OWNER/ACCOUNT_ADMIN snapshot | set tier, status, seats |
-| `PUT` | `/v1/admin/team` | OWNER/ACCOUNT_ADMIN/MANAGER snapshot | replace roster |
+| `POST` | `/v1/admin/credential` | OWNER snapshot | `{email, password, role}` — create/replace an inspector login (min 12 chars, never OWNER); replacing bumps `sessionVersion`, revoking old refresh chains |
+| `DELETE` | `/v1/admin/credential` | OWNER snapshot | `{email}` — revoke an inspector login (existing snapshots stop refreshing with `401 Credential revoked`) |
+| `DELETE` | `/v1/admin/credential` | OWNER snapshot | `{email}` — revoke an inspector login |
+| `POST` | `/v1/admin/role` | OWNER snapshot | assign a non-owner role (preserves credential `sessionVersion`) |
+| `POST` | `/v1/admin/entitlement` | OWNER/ACCOUNT_ADMIN snapshot | set tier, status, seats (Enterprise seats are provisioned here) |
+| `PUT` | `/v1/admin/team` | OWNER/ACCOUNT_ADMIN/MANAGER snapshot | replace roster (max 100 members, 16 KiB JSON) |
 | `POST` | `/v1/purchases/verify` | snapshot bearer | verify Play token, reissue entitlement snapshot |
 
 Snapshot claims (v1): `sub`, `email`, `role`, `tier`, `effectiveTier`, `paymentStatus`,
-`seats`, `team[]`, `iat`, `exp`, `jti`. Keep this in sync with
-`AuthorizationSnapshot.kt` and `server/src/types.ts`.
+`seats`, `team[]`, `iat`, `exp`, `jti`, plus the session claims `authTime` (original
+authentication epoch seconds) and `sessionVersion` (email/credential sessions only). The
+client parser ignores the extra claims; existing fields keep their names/types. Keep this in
+sync with `AuthorizationSnapshot.kt` and `server/src/types.ts`.
+
+Session model:
+
+- `authTime` is set at sign-in and carried unchanged across every refresh; `/v1/auth/refresh`
+  rejects (`401 Session expired`) when `now - authTime > MAX_SESSION_SECONDS` (default 30
+  days), so a captured snapshot cannot be refreshed forever. Applies to both Google and email
+  sessions. Legacy snapshots without `authTime` fall back to `iat`.
+- Inspector credentials store `sessionVersion` (legacy records without it read as `0`).
+  `POST /v1/admin/credential` replacing an existing credential increments it; `/v1/admin/role`
+  keeps it. `/v1/auth/refresh` for `email:<address>` subjects requires the credential to exist
+  AND `snapshot.sessionVersion === credential.sessionVersion` (`401 Session revoked` otherwise),
+  so a password rotation invalidates all existing refresh chains.
 
 Server-side hardening on these routes (all fail closed):
 
 - `/v1/auth/exchange` rejects a missing/blank `nonce` (400) and accepts the token's nonce
   claim when it equals the raw nonce or `sha256Hex(nonce)`.
 - `/v1/auth/refresh` rejects a snapshot whose `sub` is `email:<address>` once that inspector
-  credential has been deleted (401 `Credential revoked`), and accepts expired snapshots only
-  within `REFRESH_GRACE_SECONDS` (default 86400 = 24h).
+  credential has been deleted (401 `Credential revoked`) or rotated (`sessionVersion`
+  mismatch, 401 `Session revoked`), accepts expired snapshots only within
+  `REFRESH_GRACE_SECONDS` (default 86400 = 24h), and enforces the absolute `MAX_SESSION_SECONDS`
+  ceiling (default 30 days) for both Google and email sessions.
 - `/v1/auth/email` and `/v1/auth/exchange` are rate limited per client IP with per-route
   buckets — 20 requests per route per window (`/v1/auth/email` and `/v1/auth/exchange` each
   get their own bucket; `AUTH_RATE_LIMIT_MAX` default 20, clamped 1..10000 /
   `AUTH_RATE_LIMIT_WINDOW_SECONDS` default 60, clamped 10..3600, 429 + `Retry-After`). Every
   response — wildcard CORS and an `ALLOWED_ORIGINS` allowlist alike — carries
   `Access-Control-Expose-Headers: Retry-After` so browser clients can read the retry hint.
+  Limiter reads bypass the KV cache (`cacheTtl: 0`), `429`s never write, and a failed counter
+  write fails open (the request proceeds) rather than turning sign-in into a 500. This KV
+  limiter is best-effort (Workers KV is eventually consistent, per-colo and write-priced —
+  free tier 1k writes/day); **Cloudflare WAF rate-limiting rules in front of the Worker are
+  the primary control** and should target `/v1/auth/*` and `/v1/purchases/verify`.
+- `/v1/auth/email` also applies per-account login-failure backoff independent of IP: 5 failures
+  lock the account for 30s, 10 for 2m, 15 for 15m (`429 {error: "account_locked"}` +
+  `Retry-After`; applies equally to unknown emails so the response does not enumerate
+  accounts). Only failed attempts write the counter; a successful sign-in clears it.
+- `/v1/auth/exchange` returns `503 {error: "verification_unavailable"}` when Google's JWKS
+  cannot be fetched/parsed (network error, non-2xx, no usable keys) — never a 500; malformed,
+  badly signed, expired, wrong-audience/nonce tokens stay `401`. When Google returns an array
+  `aud` claim, `azp` must equal `WEB_CLIENT_ID`.
+- Team roster authorization: effective snapshot role precedence is `OWNER_EMAILS` (always
+  `OWNER`) → ACTIVE roster row role (promotion/demotion/deactivation in `PUT /v1/admin/team`
+  changes the next snapshot; an inactive member contributes no role) → inspector credential
+  role (email sign-in with no role KV entry) → role KV. A roster `OWNER` row is rejected by
+  the registry and clamped to `USER` if poisoned into KV. `PUT /v1/admin/team` by a MANAGER
+  returns `403 admin_role_forbidden` if the payload adds an `ACCOUNT_ADMIN` row or drops,
+  demotes or disables an existing one.
 - `/v1/purchases/verify` has its own limiter, separate from the auth routes, rate limited per
   account after snapshot auth and request-body validation (so malformed `400`s do not burn
   quota), and before any Play call: the fixed-window bucket is keyed by the SHA-256 of the
@@ -144,6 +185,13 @@ Server-side hardening on these routes (all fail closed):
   `expiryTime` and `GRACE_PERIOD` state; cancel-at-period-end (`SUBSCRIPTION_STATE_CANCELED`
   with a future expiry) stays entitled (`ACTIVE`) until Play's expiry, and paid access is
   dropped once that expiry passes.
+- `/v1/purchases/verify` token bindings store `{email, productId}` (legacy bare-email bindings
+  have unknown product). A bound token re-sent with a different `productId` is rejected
+  `402 product_mismatch` without touching the entitlement; legacy bindings never take the
+  `AD_FREE` revocation path, so a subscription token cannot clear `hasAdFree` by being replayed
+  with `productId: safetylog_adfree_299`. Malformed binding records fail closed as
+  `403 purchase_token_replay`. A blank or malformed `ANDROID_PACKAGE` is our misconfiguration
+  and returns `503 verification_unavailable` (never a Play 404 `not_found` verdict).
 - `/v1/purchases/verify` response contract: `200 {ok: true, kept: true, snapshot, tier}` when
   Play reported `not_entitled` / `not_found` for a token bound to the caller but the stored
   recurring tier is still in force (status `ACTIVE`/`GRACE_PERIOD` with no expiry or a future
@@ -205,25 +253,38 @@ Server-side hardening on these routes (all fail closed):
   even though the write succeeded. To give a lapsed timed subscription a fresh grant, write
   `tier: FREE` (which clears the stored expiry) and then the target tier, or use a tier change.
   Purchase grants and lapse downgrades use the stored seat count, not the caller snapshot's.
-- Request bodies are capped at 1 MiB of UTF-8 bytes (fits a 500-member roster at the field
-  caps: the tested roster with 3-byte CJK characters in every field is ≈976 KiB, and the worst
-  case with every bounded field at its cap — longest role, 13-digit `addedEpochMs` — is
-  ≈998 KiB, still under 1 MiB); the count is taken while the body streams, so a missing or
-  understated `Content-Length` cannot smuggle a larger body, and a body past the cap gets
-  `400 bad_request`. Team member `id`/`name`/`email` values with C0 control characters
+- Request bodies are capped at 1 MiB of UTF-8 bytes; the count is taken while the body streams,
+  so a missing or understated `Content-Length` cannot smuggle a larger body, and a body past the
+  cap gets `400 bad_request`. The team roster is capped far lower because it is baked into every
+  signed snapshot (and sent as a bearer header): `PUT /v1/admin/team` accepts at most 100
+  members (`MAX_TEAM_MEMBERS`; `400 invalid_members` beyond that) and at most 16 KiB of
+  serialized roster JSON (`MAX_TEAM_SNAPSHOT_BYTES`; `400 team_too_large`), keeping the worst
+  issued JWT under ~24 KiB (Cloudflare's header limit is ~32 KiB and the 1 MiB body cap does not
+  bound a JWT bearer header). The snapshot builder also deterministically truncates an oversized
+  legacy stored roster prefix to the same 16 KiB budget; role derivation still uses the full
+  stored roster. Team member `id`/`name`/`email` values with C0 control characters
   (`\u0000-\u001F`, `\u007F`) or lone UTF-16 surrogates are rejected (`400 invalid_members`), so
-  JSON escaping (`\uXXXX`, 6 bytes per unit) can never expand a max-length roster past the cap;
+  JSON escaping (`\uXXXX`, 6 bytes per unit) can never expand a roster past the budget;
   `addedEpochMs`, when supplied, must be a finite number in `0..9_999_999_999_999` (13 digits,
   else `400 invalid_members`), and an absent/null value or an out-of-range value written
   straight to the registry falls back to the current time. Numeric env vars that are blank or
-  non-numeric fall back to their defaults; rate-limit maxima clamp to 1..10000 and windows to
-  10..3600.
+  non-numeric fall back to their defaults; rate-limit maxima clamp to 1..10000, windows to
+  10..3600, `MAX_SESSION_SECONDS` to 60..31536000.
+- Enterprise seats are **operator-provisioned** via `POST /v1/admin/entitlement` (`seats`).
+  Play subscriptionsv2 line items do not expose a reliable seat quantity, so Play verification
+  keeps the stored seats and never derives them from a purchase (a Play
+  `safetylog_enterprise_monthly_seat` purchase grants ENTERPRISE with the stored seats, default
+  1). App copy saying seats come from Play should be adjusted separately.
+- Inspector password hashing uses PBKDF2-SHA256 with 100,000 iterations (~10-20 ms CPU). Workers
+  Free has a 10 ms CPU limit, so run the Worker on a Paid plan (or a raised CPU limit) for
+  `/v1/auth/email`; the per-account failure backoff bounds brute-force attempts.
 
 ## Offline behavior
 
 - **Snapshot TTL** is 15 minutes (`SNAPSHOT_TTL_SECONDS` default 900, clamped 60..86400). `REFRESH_GRACE_SECONDS`
   (default 86400 = 24h) is the server-side grace: an expired snapshot can still be exchanged
-  at `/v1/auth/refresh` for a fresh one within 24h of its `exp`.
+  at `/v1/auth/refresh` for a fresh one within 24h of its `exp`, but no refresh chain outlives
+  `MAX_SESSION_SECONDS` (default 30 days from the original sign-in) or a password rotation.
 - **Read-only UI** uses the cached signed snapshot offline while it is unexpired, and — as a
   bounded client-side offline grace — for up to **24h after `exp`** (`now <= exp + 86400s`).
   After that offline grace the cached snapshot no longer grants entitlements or ad-free; the

@@ -16,6 +16,8 @@ export interface CredentialRecord {
   salt: string;
   hash: string;
   role: UserRole;
+  /** Bumped on every password rotation; snapshots carry the version they were issued under. */
+  sessionVersion: number;
 }
 
 async function emailKey(email: string): Promise<string> {
@@ -38,9 +40,13 @@ export async function getCredential(kv: KVNamespace, email: string): Promise<Cre
   const raw = await kv.get(await emailKey(email));
   if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw) as CredentialRecord;
-    if (!parsed.salt || !parsed.hash || !USER_ROLES.includes(parsed.role)) return null;
-    return parsed;
+    const parsed = JSON.parse(raw) as Partial<CredentialRecord>;
+    if (!parsed.salt || !parsed.hash || !USER_ROLES.includes(parsed.role as UserRole)) return null;
+    // Records written before sessionVersion existed behave as version 0.
+    const version = typeof parsed.sessionVersion === "number" && Number.isInteger(parsed.sessionVersion) && parsed.sessionVersion >= 0
+      ? parsed.sessionVersion
+      : 0;
+    return { salt: parsed.salt, hash: parsed.hash, role: parsed.role as UserRole, sessionVersion: version };
   } catch {
     return null;
   }
@@ -83,11 +89,14 @@ export async function setCredential(
   password: string,
   role: UserRole
 ): Promise<CredentialRecord> {
+  const existing = await getCredential(kv, email);
   const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
   const record: CredentialRecord = {
     salt: bytesToBase64Url(salt),
     hash: await deriveHash(password, salt),
     role: role === "OWNER" ? "USER" : role,
+    // A replaced credential rotates the version so earlier refresh chains stop working.
+    sessionVersion: (existing?.sessionVersion ?? 0) + 1,
   };
   await kv.put(await emailKey(email), JSON.stringify(record));
   return record;
@@ -101,6 +110,7 @@ export async function updateCredentialRole(kv: KVNamespace, email: string, role:
   const record = await getCredential(kv, email);
   if (!record) return false;
   record.role = role === "OWNER" ? "USER" : role;
+  // sessionVersion is preserved so a role change does not invalidate the user's session.
   await kv.put(await emailKey(email), JSON.stringify(record));
   return true;
 }

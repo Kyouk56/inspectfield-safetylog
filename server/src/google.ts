@@ -33,6 +33,8 @@ export interface VerifiedIdentity {
 }
 
 export class UnauthorizedError extends Error {}
+/** Google's JWKS could not be fetched or parsed: retryable, never a token rejection. */
+export class UnavailableError extends Error {}
 
 type Jwk = JsonWebKey & { kid?: string; alg?: string; use?: string };
 
@@ -77,15 +79,20 @@ async function googleKeys(force = false): Promise<Map<string, Jwk>> {
   }
   // Recorded before the request so a failing refresh also consumes the throttle window.
   lastFetchAt = now;
-  const response = await fetch(GOOGLE_JWKS_URL, init as RequestInit);
-  if (!response.ok) throw new Error(`Unable to fetch Google JWKS (${response.status})`);
+  let response: Response;
+  try {
+    response = await fetch(GOOGLE_JWKS_URL, init as RequestInit);
+  } catch (error) {
+    throw new UnavailableError(`Unable to fetch Google JWKS: ${error instanceof Error ? error.message : "network error"}`);
+  }
+  if (!response.ok) throw new UnavailableError(`Unable to fetch Google JWKS (${response.status})`);
 
   const document = (await response.json().catch(() => null)) as { keys?: Jwk[] } | null;
   const keys = new Map<string, Jwk>();
   for (const key of Array.isArray(document?.keys) ? document.keys : []) {
     if (key && typeof key === "object" && typeof key.kid === "string" && key.kid) keys.set(key.kid, key);
   }
-  if (keys.size === 0) throw new Error("Google JWKS contained no usable keys");
+  if (keys.size === 0) throw new UnavailableError("Google JWKS contained no usable keys");
 
   const jwksTtl = jwksTtlSeconds(response);
   jwksEdgeCacheTtlSeconds = jwksTtl;
@@ -160,6 +167,8 @@ export async function verifyGoogleIdToken(
 
   const audiences = Array.isArray(claims.aud) ? claims.aud : claims.aud ? [claims.aud] : [];
   if (!audiences.includes(audience)) throw new UnauthorizedError("Token audience mismatch");
+  // Google rule: a multi-audience (array) aud claim must name our client as azp.
+  if (Array.isArray(claims.aud) && claims.azp !== audience) throw new UnauthorizedError("Token authorized party mismatch");
 
   if (typeof claims.exp !== "number" || !claims.exp || claims.exp + CLOCK_SKEW_SECONDS <= now) throw new UnauthorizedError("Token expired");
   if (typeof claims.iat === "number" && claims.iat - CLOCK_SKEW_SECONDS > now) throw new UnauthorizedError("Token issued in the future");

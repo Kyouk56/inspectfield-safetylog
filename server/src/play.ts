@@ -18,6 +18,9 @@ export const AD_FREE_PRODUCT_ID = "safetylog_adfree_299";
 const PRODUCT_SKUS: Record<string, SubscriptionTier> = {
   [AD_FREE_PRODUCT_ID]: "AD_FREE",
 };
+// Play package name shape; a blank or malformed ANDROID_PACKAGE is our misconfiguration, not a
+// missing purchase, so it must never make Play's 404 look like a not_found verdict.
+const ANDROID_PACKAGE_PATTERN = /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/;
 
 export type PlayPaymentStatus = "ACTIVE" | "GRACE_PERIOD";
 
@@ -157,6 +160,9 @@ export async function verifyPlayPurchase(
   expectedAccountId?: string
 ): Promise<PurchaseVerification> {
   if (!serviceAccountJson) return { entitled: false, tier: null, reason: "Play verification is not configured" };
+  if (typeof androidPackage !== "string" || !ANDROID_PACKAGE_PATTERN.test(androidPackage.trim())) {
+    return { entitled: false, tier: null, reason: "Invalid Android package configuration" };
+  }
 
   const subscriptionTier = SUBSCRIPTION_SKUS[productId];
   const productTier = PRODUCT_SKUS[productId];

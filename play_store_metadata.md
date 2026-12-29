@@ -62,10 +62,10 @@ Inspect up to 5 safety assets free every calendar month, or upgrade to SafetyLog
 
 ---
 
-## 4. Release Notes / What's New (v1.0.22 - Build 25)
+## 4. Release Notes / What's New (v1.0.23 - Build 26)
 
-- Security and reliability hardening across billing, sign-in, sync and data storage
-- More accurate inspection checklists and per-asset review schedule handling
-- Clearer subscription, ad-free and privacy disclosures
-- Improved accessibility, startup reliability and offline behavior
+- Billing and subscription state fixes for Play verification and acknowledgements
+- Faster, safer app startup with recovery if setup is interrupted
+- More consistent offline access, role and ad-free display
+- Reliability fixes for inspection checks, reminders and reports
 - Bug fixes and stability improvements

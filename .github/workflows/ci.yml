@@ -54,17 +54,18 @@ jobs:
         run: ./gradlew :app:compileDebugKotlin :app:testDebugUnitTest :app:assembleDebug --no-daemon
 
   android-release:
-    name: Android (release validation + signed R8 release)
+    name: Android (release validation + signed R8 APK + AAB)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       SAFETYLOG_KEYSTORE_PASSWORD: "ci-pass-123456"
       SAFETYLOG_KEY_ALIAS: "ci_release"
       SAFETYLOG_KEY_PASSWORD: "ci-pass-123456"
-      AUTH_API_BASE_URL: "https://ci.invalid"
-      AUTH_PUBLIC_KEY_SPKI_BASE64: "CI_PLACEHOLDER_RELEASE_VALIDATION_ONLY"
-      SAFETYLOG_ADMOB_APP_ID: "ca-app-pub-0000000000000000~0000000001"
-      SAFETYLOG_ADMOB_BANNER_ID: "ca-app-pub-0000000000000000/0000000001"
+      # Structurally valid CI-only values (never production): validateReleaseConfig enforces the
+      # same https URL / RSA SPKI key / AdMob ID shape checks a real release must pass.
+      AUTH_API_BASE_URL: "https://auth.example.com"
+      SAFETYLOG_ADMOB_APP_ID: "ca-app-pub-1234567890123456~1234567890"
+      SAFETYLOG_ADMOB_BANNER_ID: "ca-app-pub-1234567890123456/1234567890"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -92,5 +93,15 @@ jobs:
             -dname "CN=CI,O=SafetyLog,C=US" \
             -storetype PKCS12
           echo "SAFETYLOG_KEYSTORE_FILE=$RUNNER_TEMP/ci-release.jks" >> "$GITHUB_ENV"
-      - name: Validate release config and assemble signed release
-        run: ./gradlew :app:validateReleaseConfig :app:assembleRelease --no-daemon
+      - name: Generate ephemeral CI auth public key
+        run: |
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$RUNNER_TEMP/ci-auth-key.pem"
+          PUB_B64=$(openssl pkey -in "$RUNNER_TEMP/ci-auth-key.pem" -pubout -outform DER | base64 -w0)
+          echo "AUTH_PUBLIC_KEY_SPKI_BASE64=$PUB_B64" >> "$GITHUB_ENV"
+      - name: Validate release config, assemble signed APK and bundle AAB
+        run: ./gradlew :app:validateReleaseConfig :app:assembleRelease :app:bundleRelease --no-daemon
+      - name: Verify release APK and AAB artifacts
+        run: |
+          test -f app/build/outputs/apk/release/app-release.apk
+          ls app/build/outputs/bundle/release/*.aab
+          test -n "$(ls app/build/outputs/bundle/release/*.aab 2>/dev/null)"

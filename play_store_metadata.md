@@ -22,7 +22,7 @@ SafetyLog is a standalone, local-first commercial compliance utility built speci
 KEY FEATURES:
 
 ✔ LOCAL-FIRST & OFFLINE-READY
-Perform inspections in basements, mechanical rooms, remote job sites, and industrial warehouses without a cellular or Wi-Fi connection. All records and signatures remain securely stored on your device.
+Perform inspections in basements, mechanical rooms, remote job sites, and industrial warehouses without a cellular or Wi-Fi connection. All records and signatures remain stored locally in the app's private storage on your device (optional sign-in enables team roles and Play subscription entitlement checks).
 
 ✔ NFPA 10 COMPLIANCE CHECKLIST
 Standard 5-point life safety verification:
@@ -42,7 +42,7 @@ Generate professional US Letter compliance reports on-device using Android's nat
 Easily register commercial fire extinguishers (ABC Dry Chemical, CO2, Class K, Clean Agent), AED stations, and safety kits with Tag IDs, location descriptions, and serial numbers. View historical inspection logs per asset.
 
 ✔ FREEMIUM SIMPLICITY
-Inspect up to 5 safety assets free every calendar month, or upgrade to SafetyLog Pro for unlimited inspections and commercial reporting.
+Perform up to 5 inspections per calendar month free, or upgrade to SafetyLog Pro for unlimited inspections and commercial reporting.
 ```
 
 ---

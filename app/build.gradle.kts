@@ -1,3 +1,8 @@
+import java.net.URI
+import java.security.KeyFactory
+import java.security.interfaces.RSAPublicKey
+import java.security.spec.X509EncodedKeySpec
+import java.util.Base64
 import java.util.Properties
 
 plugins {
@@ -132,10 +137,65 @@ ksp {
 }
 
 // Release builds must ship real production configuration: a missing or unreadable signing
-// keystore, blank signing credentials, a missing/authless server URL or Google's AdMob test
-// IDs would silently produce a non-functional, unsigned or policy-violating release. All
-// problems are collected and reported together. Debug builds keep the fallbacks above so
-// local development still works.
+// keystore, blank signing credentials, an invalid server URL / RSA public key, or invalid or
+// test AdMob IDs would silently produce a non-functional, unsigned or policy-violating
+// release. All problems are collected and reported together. Debug builds keep the fallbacks
+// above so local development still works.
+
+// Returns a description of the problem, or null when the value is a usable https base URL.
+fun releaseBaseUrlProblem(raw: String): String? {
+    val uri = try {
+        URI(raw)
+    } catch (e: Exception) {
+        return "AUTH_API_BASE_URL is not a valid URL: ${e.message}"
+    }
+    return when {
+        !uri.scheme.equals("https", ignoreCase = true) -> "AUTH_API_BASE_URL must be an https:// URL."
+        uri.host.isNullOrBlank() -> "AUTH_API_BASE_URL must include a valid host."
+        uri.userInfo != null -> "AUTH_API_BASE_URL must not include user information."
+        uri.fragment != null -> "AUTH_API_BASE_URL must not include a fragment."
+        else -> null
+    }
+}
+
+// Returns a description of the problem, or null when the value is a Base64 X.509 SPKI RSA
+// public key of at least 2048 bits (the format the app verifies snapshot JWTs with).
+fun releasePublicKeyProblem(raw: String): String? {
+    val der = try {
+        Base64.getDecoder().decode(raw.trim())
+    } catch (e: IllegalArgumentException) {
+        return "AUTH_PUBLIC_KEY_SPKI_BASE64 is not valid Base64."
+    }
+    val key = try {
+        KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(der)) as? RSAPublicKey
+    } catch (e: Exception) {
+        return "AUTH_PUBLIC_KEY_SPKI_BASE64 is not a valid X.509 SPKI RSA public key: ${e.message}"
+    }
+    if (key == null) return "AUTH_PUBLIC_KEY_SPKI_BASE64 is not an RSA public key."
+    val bits = key.modulus.bitLength()
+    if (bits < 2048) return "AUTH_PUBLIC_KEY_SPKI_BASE64 RSA key is $bits bits; at least 2048 bits is required."
+    return null
+}
+
+val googleTestAdMobPublisherId = "ca-app-pub-3940256099942544"
+val zeroAdMobPublisherId = "ca-app-pub-0000000000000000"
+
+// Returns a description of the problem, or null when the value looks like a real AdMob ID
+// of the right shape ("ca-app-pub-<16 digits><separator><digits>") and is not a test ID.
+fun releaseAdMobIdProblem(raw: String?, name: String, separator: String, googleTestId: String): String? {
+    val value = raw.orEmpty().trim()
+    if (value.isEmpty()) return "$name is blank."
+    if (value == googleTestId) return "$name is still Google's test ID ($googleTestId)."
+    val pattern = Regex("^ca-app-pub-\\d{16}${Regex.escape(separator)}\\d+")
+    if (!pattern.matches(value)) {
+        return "$name ('$value') is not a valid AdMob ID (expected ca-app-pub-<16 digits>$separator<digits>)."
+    }
+    val publisher = value.substringBefore(separator)
+    if (publisher == googleTestAdMobPublisherId) return "$name uses Google's test publisher ID ($publisher)."
+    if (publisher == zeroAdMobPublisherId) return "$name uses an all-zero publisher ID ($publisher)."
+    return null
+}
+
 val validateReleaseConfig = tasks.register("validateReleaseConfig") {
     group = "verification"
     description = "Fails release packaging when signing, auth or ad configuration is missing, invalid or still the Google test IDs."
@@ -163,20 +223,16 @@ val validateReleaseConfig = tasks.register("validateReleaseConfig") {
             }
             if (apiBase.isBlank()) {
                 add("AUTH_API_BASE_URL is blank (set the Gradle property or env var).")
-            } else if (!apiBase.startsWith("https://")) {
-                add("AUTH_API_BASE_URL must be an https:// URL.")
+            } else {
+                releaseBaseUrlProblem(apiBase)?.let { add(it) }
             }
-            if (authKey.isBlank()) add("AUTH_PUBLIC_KEY_SPKI_BASE64 is blank (set the Gradle property or env var).")
-            if (appId.isBlank()) {
-                add("SAFETYLOG_ADMOB_APP_ID is blank.")
-            } else if (appId == googleTestAdMobAppId) {
-                add("SAFETYLOG_ADMOB_APP_ID is still Google's test ID ($googleTestAdMobAppId).")
+            if (authKey.isBlank()) {
+                add("AUTH_PUBLIC_KEY_SPKI_BASE64 is blank (set the Gradle property or env var).")
+            } else {
+                releasePublicKeyProblem(authKey)?.let { add(it) }
             }
-            if (bannerId.isBlank()) {
-                add("SAFETYLOG_ADMOB_BANNER_ID is blank.")
-            } else if (bannerId == googleTestAdMobBannerId) {
-                add("SAFETYLOG_ADMOB_BANNER_ID is still Google's test ID ($googleTestAdMobBannerId).")
-            }
+            releaseAdMobIdProblem(appId, "SAFETYLOG_ADMOB_APP_ID", "~", googleTestAdMobAppId)?.let { add(it) }
+            releaseAdMobIdProblem(bannerId, "SAFETYLOG_ADMOB_BANNER_ID", "/", googleTestAdMobBannerId)?.let { add(it) }
         }
         if (problems.isNotEmpty()) {
             throw GradleException("Release configuration is incomplete:\n - " + problems.joinToString("\n - "))
@@ -184,7 +240,16 @@ val validateReleaseConfig = tasks.register("validateReleaseConfig") {
     }
 }
 
-tasks.matching { it.name == "assembleRelease" || it.name == "bundleRelease" }.configureEach {
+// Gate every release packaging/signing entry point (APK, AAB and AGP's package/sign tasks),
+// including flavor variants such as assembleProdRelease, on the config validation.
+tasks.matching { task ->
+    val name = task.name
+    name == "packageRelease" ||
+        name == "packageReleaseBundle" ||
+        name == "signReleaseBundle" ||
+        (name.startsWith("assemble") && name.endsWith("Release")) ||
+        (name.startsWith("bundle") && name.endsWith("Release"))
+}.configureEach {
     dependsOn(validateReleaseConfig)
 }
 

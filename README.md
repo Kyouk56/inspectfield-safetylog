@@ -33,12 +33,21 @@ Prerequisites: JDK 25 (Temurin) and an Android SDK with `platforms;android-37.2`
 
 # Signed, shuffled (R8) release APK — validates release configuration first
 ./gradlew :app:validateReleaseConfig :app:assembleRelease --no-daemon
+
+# Play AAB (validation also runs automatically for assemble/bundle/package/sign release tasks)
+./gradlew :app:validateReleaseConfig :app:bundleRelease --no-daemon
 ```
 
 `validateReleaseConfig` fails (reporting every problem at once) when the release keystore
-is missing/unreadable, any signing value is blank, `AUTH_API_BASE_URL` is blank or not
-`https://`, `AUTH_PUBLIC_KEY_SPKI_BASE64` is blank, or an AdMob ID is blank or still
-Google's public test ID. Debug builds are unaffected.
+is missing/unreadable, any signing value is blank, `AUTH_API_BASE_URL` is blank or not a
+valid `https://` URL with a host (no userinfo/fragment), `AUTH_PUBLIC_KEY_SPKI_BASE64` is
+blank or not a decodable Base64 X.509 SPKI RSA public key of at least 2048 bits, or an
+AdMob app/banner ID is blank, malformed (`ca-app-pub-<16 digits>~<digits>` for the app ID,
+`ca-app-pub-<16 digits>/<digits>` for the banner ID), Google's test publisher
+(`ca-app-pub-3940256099942544`), the all-zero publisher, or Google's exact test ID. Debug
+builds are unaffected. Validation is wired to `assembleRelease`, `bundleRelease`,
+`packageRelease`, `packageReleaseBundle`, `signReleaseBundle` and any
+`assemble*Release` / `bundle*Release` task.
 
 Local test controls (sandbox auth, role/tier simulation) are off by default and impossible
 in release builds. Opt in for debug only with `-PenableTestControls=true` or
@@ -90,6 +99,8 @@ concurrency cancellation per ref, and all actions pinned to commit SHAs:
 - **server** — Node 24, `npm ci`, `npm run typecheck`, `npm test`.
 - **android** — JDK 25 + Android platform 37.2, `compileDebugKotlin`, `testDebugUnitTest`,
   `assembleDebug`.
-- **android-release** — same toolchain, generates an ephemeral CI keystore and placeholder
-  auth/AdMob env values (which override `gradle.properties`), then runs
-  `validateReleaseConfig` and `assembleRelease` so signing and R8 are exercised on every push.
+- **android-release** — same toolchain, generates an ephemeral CI keystore and an ephemeral
+  RSA auth public key, plus structurally valid CI-only auth URL / AdMob env values (which
+  override `gradle.properties`), then runs `validateReleaseConfig`, `assembleRelease` and
+  `bundleRelease` and asserts the APK and AAB exist, so signing, R8 and the Play AAB path are
+  exercised on every push.

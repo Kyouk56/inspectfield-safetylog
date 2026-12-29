@@ -2100,6 +2100,17 @@ test("/v1/admin/team roster roles drive the next snapshot and MANAGER cannot cre
     resetGoogleJwksCache();
   }
 
+  // A MANAGER cannot drop or alter the OWNER-allowlisted roster row.
+  const ownerRow = { id: "o1", email: "owner@example.com", name: "Owner", role: "USER", isActive: true };
+  const dropOwner = await setTeam(managerTok, [{ ...member, role: "USER" }, admin]);
+  assert.equal(dropOwner.status, 403);
+  assert.deepEqual(await dropOwner.json(), { error: "owner_role_forbidden" });
+  assert.equal((await setTeam(managerTok, [{ ...ownerRow, role: "MANAGER" }, admin])).status, 403);
+  assert.equal((await setTeam(managerTok, [{ ...ownerRow, isActive: false }, admin])).status, 403);
+
+  // Reset to a roster without the owner row for the admin-protection checks.
+  assert.equal((await setTeam(ownerTok, [{ ...member, role: "USER" }, admin])).status, 200);
+
   // MANAGER cannot promote to ACCOUNT_ADMIN, remove an existing admin, disable one or demote one.
   assert.equal((await setTeam(managerTok, [member, admin, { ...member, id: "m2", email: "new@example.com", role: "ACCOUNT_ADMIN" }])).status, 403);
   const removed = await setTeam(managerTok, [member]);
@@ -2108,6 +2119,13 @@ test("/v1/admin/team roster roles drive the next snapshot and MANAGER cannot cre
   assert.equal((await setTeam(managerTok, [member, { ...admin, role: "MANAGER" }])).status, 403);
   assert.equal((await setTeam(managerTok, [member, { ...admin, isActive: false }])).status, 403);
   assert.equal((await setTeam(managerTok, [member])).status, 403);
+  // Duplicate-email reordering trick: admin listed first as USER, then as ACCOUNT_ADMIN.
+  const reorder = await setTeam(managerTok, [
+    { ...admin, role: "USER", isActive: true }, admin, member,
+  ]);
+  assert.equal(reorder.status, 400);
+  assert.deepEqual(await reorder.json(), { error: "invalid_members" });
+  assert.equal((await new Registry(kv, ["owner@example.com"]).getTeam()).find((row) => row.email === "admin@example.com")?.role, "ACCOUNT_ADMIN");
   // A manager edit that keeps the admin row intact is allowed.
   assert.equal((await setTeam(managerTok, [{ ...member, name: "Renamed" }, admin])).status, 200);
   // An OWNER (or ACCOUNT_ADMIN) may remove the admin row.
@@ -2597,4 +2615,179 @@ test("OWNER-allowlisted account deletion clears stored data while the configured
     fixture.restore();
     resetGoogleJwksCache();
   }
+});
+
+test("a pre-deletion snapshot is rejected on every authenticated route until a fresh sign-in", async () => {
+  const { kv } = storeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const registry = new Registry(kv, ["owner@example.com"]);
+  await registry.setRole("buyer@example.com", "MANAGER", "owner@example.com");
+  await registry.setRole("admin@example.com", "ACCOUNT_ADMIN", "owner@example.com");
+
+  const buyerSnapshot = await issueSnapshot(claims({
+    sub: "google-buyer", email: "buyer@example.com", role: "MANAGER", tier: "FREE", effectiveTier: "FREE",
+    authTime: Math.floor(Date.now() / 1000) - 30,
+  }), env);
+  const adminSnapshot = await issueSnapshot(claims({
+    sub: "google-admin", email: "admin@example.com", role: "ACCOUNT_ADMIN",
+    authTime: Math.floor(Date.now() / 1000) - 30,
+  }), env);
+  const deleted = await req(env, "/v1/account", "DELETE", undefined, buyerSnapshot, { "CF-Connecting-IP": "203.0.113.94" });
+  assert.equal(deleted.status, 200);
+
+  const expectDeleted = async (path: string, method: string, body?: unknown, token = buyerSnapshot) => {
+    const res = await req(env, path, method, body, token, { "CF-Connecting-IP": "203.0.113.95" });
+    assert.equal(res.status, 401, `${method} ${path}`);
+    assert.equal((await res.json() as { error: string }).error, "account_deleted", `${method} ${path}`);
+  };
+  await expectDeleted("/v1/me", "GET");
+  await expectDeleted("/v1/admin/entitlement", "POST", { email: "buyer@example.com", tier: "ENTERPRISE", seats: 2 });
+  await expectDeleted("/v1/admin/team", "PUT", { members: [] });
+  await expectDeleted("/v1/purchases/verify", "POST", { purchaseToken: "tok", productId: "safetylog_adfree_299" });
+  await expectDeleted("/v1/auth/refresh", "POST");
+  // Another account's snapshot is unaffected.
+  assert.equal((await req(env, "/v1/me", "GET", undefined, adminSnapshot)).status, 200);
+
+  // A fresh Google sign-in clears the tombstone and works on authenticated routes.
+  resetGoogleJwksCache();
+  const fixture = await googleExchangeFixture();
+  const now = Math.floor(Date.now() / 1000);
+  try {
+    const nonce = "nonce-revive";
+    const exchange = await req(env, "/v1/auth/exchange", "POST", {
+      idToken: await fixture.sign({
+        iss: "https://accounts.google.com", aud: "web-client-id", sub: "google-buyer",
+        email: "buyer@example.com", email_verified: true, iat: now - 5, exp: now + 600, nonce,
+      }),
+      nonce,
+    });
+    assert.equal(exchange.status, 200);
+    const fresh = (await exchange.json() as { snapshot: string }).snapshot;
+    const me = await req(env, "/v1/me", "GET", undefined, fresh);
+    assert.equal(me.status, 200);
+    const meBody = await me.json() as { role: string; tier: string };
+    assert.equal(meBody.role, "USER");
+    assert.equal(meBody.tier, "FREE");
+  } finally {
+    fixture.restore();
+    resetGoogleJwksCache();
+  }
+});
+
+test("credential sessionVersion stays monotonic across account deletion and re-provisioning", async () => {
+  const { kv } = storeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
+  await setCredential(kv, "tech@example.com", "password1234", "USER");
+
+  const signIn1 = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "password1234" }, undefined, { "CF-Connecting-IP": "203.0.113.96" });
+  assert.equal(signIn1.status, 200);
+  const snapshot1 = (await signIn1.json() as { snapshot: string }).snapshot;
+  assert.equal((await readSnapshot(snapshot1, env))?.sessionVersion, 1);
+
+  assert.equal((await req(env, "/v1/account", "DELETE", undefined, snapshot1, { "CF-Connecting-IP": "203.0.113.96" })).status, 200);
+  const reprovision = await req(env, "/v1/admin/credential", "POST", {
+    email: "tech@example.com", password: "new-password-1234", role: "USER",
+  }, ownerTok);
+  assert.equal(reprovision.status, 200);
+
+  // Old chain is still blocked by the tombstone before anyone signs in again.
+  const staleBefore = await req(env, "/v1/auth/refresh", "POST", undefined, snapshot1);
+  assert.equal(staleBefore.status, 401);
+  assert.equal((await staleBefore.json() as { error: string }).error, "account_deleted");
+
+  const signIn2 = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "new-password-1234" }, undefined, { "CF-Connecting-IP": "203.0.113.96" });
+  assert.equal(signIn2.status, 200);
+  const snapshot2 = (await signIn2.json() as { snapshot: string }).snapshot;
+  assert.equal((await readSnapshot(snapshot2, env))?.sessionVersion, 2, "re-provisioned credential does not restart at 1");
+
+  // Once the tombstone is cleared by the fresh sign-in, the old v1 token is still rejected by version.
+  const staleAfter = await req(env, "/v1/auth/refresh", "POST", undefined, snapshot1);
+  assert.equal(staleAfter.status, 401);
+  assert.match((await staleAfter.json() as { message: string }).message, /Session revoked/);
+  assert.equal((await req(env, "/v1/auth/refresh", "POST", undefined, snapshot2)).status, 200);
+
+  // A second cycle increments again.
+  assert.equal((await req(env, "/v1/account", "DELETE", undefined, snapshot2, { "CF-Connecting-IP": "203.0.113.96" })).status, 200);
+  await req(env, "/v1/admin/credential", "POST", { email: "tech@example.com", password: "third-password-1234", role: "USER" }, ownerTok);
+  const signIn3 = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "third-password-1234" }, undefined, { "CF-Connecting-IP": "203.0.113.96" });
+  assert.equal((await readSnapshot((await signIn3.json() as { snapshot: string }).snapshot, env))?.sessionVersion, 3);
+});
+
+test("an expired login lockout resets the failure ladder instead of re-locking on one failure", async () => {
+  const { kv } = storeKv();
+  const env: Env = {
+    ...makeEnv(kv, "owner@example.com"),
+    AUTH_RATE_LIMIT_MAX: "1000",
+    AUTH_RATE_LIMIT_WINDOW_SECONDS: "3600",
+  };
+  await setCredential(kv, "victim@example.com", "password1234", "USER");
+  const failureKey = `login_fail:${await digestHex("victim@example.com")}`;
+  const now = Math.floor(Date.now() / 1000);
+  await kv.put(failureKey, JSON.stringify({ failures: 15, lockedUntil: now - 1 }));
+  const attempt = (password: string) =>
+    req(env, "/v1/auth/email", "POST", { email: "victim@example.com", password }, undefined, { "CF-Connecting-IP": "203.0.113.97" });
+
+  // The expired lock does not block, and one wrong password starts the counter at 1 (no re-lock).
+  const wrong = await attempt("wrong-password");
+  assert.equal(wrong.status, 401);
+  const stored = JSON.parse((await kv.get(failureKey)) ?? "null") as { failures: number; lockedUntil: number };
+  assert.equal(stored.failures, 1);
+  assert.equal(stored.lockedUntil, 0);
+
+  // A correct password right after still succeeds and clears the counter.
+  assert.equal((await attempt("password1234")).status, 200);
+  assert.equal(await kv.get(failureKey), null);
+
+  // While a lock is still active it keeps returning 429.
+  await kv.put(failureKey, JSON.stringify({ failures: 5, lockedUntil: now + 30 }));
+  const locked = await attempt("password1234");
+  assert.equal(locked.status, 429);
+  assert.ok(Number(locked.headers.get("Retry-After")) >= 1);
+});
+
+test("/v1/auth/refresh keeps the credential role when no role KV entry exists", async () => {
+  const kv = fakeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  await setCredential(kv, "legacy@example.com", "password1234", "MANAGER");
+
+  const signIn = await req(env, "/v1/auth/email", "POST", { email: "legacy@example.com", password: "password1234" }, undefined, { "CF-Connecting-IP": "203.0.113.98" });
+  assert.equal(signIn.status, 200);
+  const snapshot = (await signIn.json() as { snapshot: string; role: string }).snapshot;
+  assert.equal((await readSnapshot(snapshot, env))?.role, "MANAGER");
+
+  const refreshed = await req(env, "/v1/auth/refresh", "POST", undefined, snapshot);
+  assert.equal(refreshed.status, 200);
+  assert.equal((await refreshed.json() as { role: string }).role, "MANAGER", "refresh does not downgrade a credential-only role");
+
+  // Once a role KV entry exists it takes precedence, matching email sign-in.
+  const registry = new Registry(kv, ["owner@example.com"]);
+  await registry.setRole("legacy@example.com", "USER", "owner@example.com");
+  const afterKv = await req(env, "/v1/auth/refresh", "POST", undefined, snapshot);
+  assert.equal(afterKv.status, 200);
+  assert.equal((await afterKv.json() as { role: string }).role, "USER");
+});
+
+test("/v1/admin/team rejects duplicate emails and non-boolean isActive", async () => {
+  const kv = fakeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
+  const put = (members: unknown[]) => req(env, "/v1/admin/team", "PUT", { members }, ownerTok);
+  const base = { id: "m1", email: "member@example.com", name: "Member", role: "USER", isActive: true };
+
+  const dupCase = await put([
+    { ...base, email: "Admin@Example.com", role: "USER" },
+    { ...base, email: "admin@example.com", role: "ACCOUNT_ADMIN" },
+  ]);
+  assert.equal(dupCase.status, 400);
+  assert.deepEqual(await dupCase.json(), { error: "invalid_members" });
+
+  for (const bad of ["true", 1, null, {}]) {
+    const res = await put([{ ...base, isActive: bad }]);
+    assert.equal(res.status, 400, `isActive ${JSON.stringify(bad)}`);
+    assert.deepEqual(await res.json(), { error: "invalid_members" });
+  }
+  assert.equal((await put([base])).status, 200);
+  assert.equal((await put([{ ...base, isActive: false }])).status, 200);
+  assert.equal((await put([{ id: "m1", email: "member@example.com", name: "Member", role: "USER" }])).status, 200);
 });

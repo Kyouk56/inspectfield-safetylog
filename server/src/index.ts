@@ -296,12 +296,22 @@ async function bearer(request: Request): Promise<string | null> {
 async function requireSnapshot(
   request: Request,
   env: Env,
-  allowExpiredGraceSeconds = 0
+  allowExpiredGraceSeconds = 0,
+  options: { allowDeleted?: boolean } = {}
 ): Promise<SnapshotPayload> {
   const token = await bearer(request);
   if (!token) throw new UnauthorizedError("Missing bearer token");
   const payload = await readSnapshot(token, env, { expiredGraceSeconds: allowExpiredGraceSeconds });
   if (!payload) throw new UnauthorizedError("Invalid or expired authorization snapshot");
+  if (!options.allowDeleted) {
+    // A completed account deletion invalidates every snapshot issued before it on every route
+    // (only the idempotent DELETE /v1/account itself opts out).
+    const deletedAt = await readDeletionTombstone(env, payload.email);
+    const authTime = payload.authTime ?? payload.iat;
+    if (deletedAt !== null && typeof authTime === "number" && authTime <= deletedAt) {
+      throw new UnauthorizedError("account_deleted");
+    }
+  }
   return payload;
 }
 
@@ -402,16 +412,19 @@ async function emailSignIn(request: Request, env: Env): Promise<Response> {
     locked.headers.set("Retry-After", String(Math.max(1, failureState.lockedUntil - now)));
     return locked;
   }
+  // An expired lock resets the failure ladder, so one wrong password after the lock ends starts
+  // the counter over instead of immediately re-arming the top (15 min) tier.
+  const priorFailures = failureState.lockedUntil > 0 && failureState.lockedUntil <= now ? 0 : failureState.failures;
   const registry = registryFor(env);
   const credential = await getCredential(env.AUTH_REGISTRY, email);
   if (!credential) {
     // Same PBKDF2 cost as a wrong password so unknown emails are not distinguishable.
     await burnPasswordVerification(password);
-    await recordLoginFailure(env, failureKey, failureState.failures, now);
+    await recordLoginFailure(env, failureKey, priorFailures, now);
     throw new UnauthorizedError("Invalid inspector credentials");
   }
   if (!(await verifyPassword(credential, password))) {
-    await recordLoginFailure(env, failureKey, failureState.failures, now);
+    await recordLoginFailure(env, failureKey, priorFailures, now);
     throw new UnauthorizedError("Invalid inspector credentials");
   }
   if (failureState.failures > 0 || failureState.lockedUntil > 0) {
@@ -471,12 +484,9 @@ async function refresh(request: Request, env: Env): Promise<Response> {
   if (typeof authTime !== "number" || !Number.isFinite(authTime) || now - authTime > maxSessionSeconds(env)) {
     throw new UnauthorizedError("Session expired");
   }
-  // Snapshots issued before a completed account deletion can never refresh.
-  const deletedAt = await readDeletionTombstone(env, previous.email);
-  if (deletedAt !== null && authTime <= deletedAt) {
-    return json(env, request, { error: "account_deleted", message: "Account was deleted" }, 401);
-  }
+  const registry = registryFor(env);
   let sessionVersion: number | undefined;
+  let roleOverride: UserRole | null = null;
   if (previous.sub.startsWith("email:")) {
     // Inspector credentials can be revoked, and a password rotation invalidates older chains.
     const email = previous.sub.slice("email:".length).trim().toLowerCase();
@@ -485,9 +495,12 @@ async function refresh(request: Request, env: Env): Promise<Response> {
     // Legacy snapshots without a sessionVersion were issued under credential version 0.
     if ((previous.sessionVersion ?? 0) !== credential.sessionVersion) throw new UnauthorizedError("Session revoked");
     sessionVersion = credential.sessionVersion;
+    // Same role source as email sign-in: a credential role with no role KV entry must survive
+    // refresh instead of dropping to USER.
+    roleOverride = (registry.isOwner(email) || (await registry.hasRoleEntry(email))) ? null : credential.role;
   }
   const identity = { email: previous.email, subject: previous.sub, name: previous.name };
-  const claims = await registryFor(env).claimsFor(identity, ttlSeconds(env), null, { authTime, sessionVersion });
+  const claims = await registry.claimsFor(identity, ttlSeconds(env), roleOverride, { authTime, sessionVersion });
   const snapshot = await issueSnapshot(claims, env);
   return json(env, request, { snapshot, expiresAt: claims.exp, role: claims.role, tier: claims.tier });
 }
@@ -596,6 +609,9 @@ async function setTeam(request: Request, env: Env): Promise<Response> {
         (typeof member.name !== "string" || member.name.length > MAX_TEAM_MEMBER_NAME_LENGTH || hasUnsafeTextChars(member.name))) {
       return json(env, request, { error: "invalid_members" }, 400);
     }
+    if (member.isActive !== undefined && typeof member.isActive !== "boolean") {
+      return json(env, request, { error: "invalid_members" }, 400);
+    }
     // addedEpochMs is echoed into the signed snapshot, so bound it to 13 digits like the other fields.
     if (member.addedEpochMs !== undefined && member.addedEpochMs !== null &&
         (typeof member.addedEpochMs !== "number" || !Number.isFinite(member.addedEpochMs) ||
@@ -603,16 +619,39 @@ async function setTeam(request: Request, env: Env): Promise<Response> {
       return json(env, request, { error: "invalid_members" }, 400);
     }
   }
+  // One row per email: duplicate rows (e.g. admin as USER and ACCOUNT_ADMIN) would let the first
+  // active match shadow the later role.
+  const seenEmails = new Set<string>();
+  for (const member of members) {
+    const key = member.email.trim().toLowerCase();
+    if (seenEmails.has(key)) return json(env, request, { error: "invalid_members" }, 400);
+    seenEmails.add(key);
+  }
   if (members.some((member) => member.role === "OWNER")) return json(env, request, { error: "owner_role_unassignable" }, 400);
   const registry = registryFor(env);
+  const existingTeam = await registry.getTeam();
+  const canonicalMembers = new Map(members.map((member) => [member.email.trim().toLowerCase(), member] as const));
+  if (caller.role !== "OWNER") {
+    // OWNER-allowlisted roster rows (and poisoned OWNER-role rows) must survive unchanged.
+    const protectedOwners = existingTeam.filter(
+      (member) => member.role === "OWNER" || registry.isOwner(member.email)
+    );
+    for (const ownerRow of protectedOwners) {
+      const kept = canonicalMembers.get(ownerRow.email.trim().toLowerCase());
+      if (!kept || kept.role !== ownerRow.role || (kept.isActive !== false) !== (ownerRow.isActive !== false)) {
+        return json(env, request, { error: "owner_role_forbidden" }, 403);
+      }
+    }
+  }
   if (!canManageBilling(caller.role)) {
     // MANAGER cannot create, edit, disable or remove ACCOUNT_ADMIN rows: the roster is replaced
     // wholesale, so every existing ACCOUNT_ADMIN must survive unchanged and no new one may appear.
-    const existingAdmins = new Map(
-      (await registry.getTeam())
-        .filter((member) => member.role === "ACCOUNT_ADMIN")
-        .map((member) => [member.email.trim().toLowerCase(), member.isActive !== false] as const)
-    );
+    const existingAdmins = new Map<string, boolean>();
+    for (const member of existingTeam) {
+      if (member.role !== "ACCOUNT_ADMIN") continue;
+      const key = member.email.trim().toLowerCase();
+      existingAdmins.set(key, (existingAdmins.get(key) ?? false) || member.isActive !== false);
+    }
     for (const member of members) {
       if (member.role !== "ACCOUNT_ADMIN") continue;
       const wasActive = existingAdmins.get(member.email.trim().toLowerCase());
@@ -621,10 +660,8 @@ async function setTeam(request: Request, env: Env): Promise<Response> {
       }
     }
     for (const [adminEmail, wasActive] of existingAdmins) {
-      const kept = members.find(
-        (member) => member.email.trim().toLowerCase() === adminEmail && member.role === "ACCOUNT_ADMIN"
-      );
-      if (!kept || (wasActive && kept.isActive === false)) {
+      const kept = canonicalMembers.get(adminEmail);
+      if (!kept || kept.role !== "ACCOUNT_ADMIN" || (wasActive && kept.isActive === false)) {
         return json(env, request, { error: "admin_role_forbidden" }, 403);
       }
     }
@@ -905,7 +942,8 @@ async function deletePurchaseBindingsForEmail(env: Env, callerEmail: string): Pr
  * tombstone so snapshots issued before the deletion can no longer be refreshed.
  */
 async function deleteAccount(request: Request, env: Env): Promise<Response> {
-  const caller = await requireSnapshot(request, env);
+  // allowDeleted keeps the repeat call idempotent after the tombstone exists.
+  const caller = await requireSnapshot(request, env, 0, { allowDeleted: true });
   const callerEmail = caller.email.trim().toLowerCase();
   const limited = await enforceRateLimit(env, request, "account_delete_rate", callerEmail, authRateLimitConfig(env));
   if (limited) return limited;
@@ -960,7 +998,12 @@ export default {
       if (path === "/v1/account/delete" && request.method === "POST") return await deleteAccount(request, env);
       return json(env, request, { error: "not_found" }, 404);
     } catch (error) {
-      if (error instanceof UnauthorizedError) return json(env, request, { error: "unauthorized", message: error.message }, 401);
+      if (error instanceof UnauthorizedError) {
+        if (error.message === "account_deleted") {
+          return json(env, request, { error: "account_deleted", message: "Account was deleted" }, 401);
+        }
+        return json(env, request, { error: "unauthorized", message: error.message }, 401);
+      }
       if (error instanceof UnavailableError) {
         return json(env, request, { error: "verification_unavailable", reason: "Google identity verification unavailable" }, 503);
       }

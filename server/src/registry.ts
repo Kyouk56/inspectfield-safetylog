@@ -317,10 +317,13 @@ export class Registry {
       if (o.email.trim().length > MAX_TEAM_MEMBER_EMAIL_LENGTH) throw new Error("invalid_team_member_email");
       if (hasUnsafeTextChars(o.email)) throw new Error("invalid_team_member");
       if (typeof o.role !== "string" || !USER_ROLES.includes(o.role as UserRole)) throw new Error("invalid_team_member_role");
-      const id = typeof o.id === "string" ? o.id : String(o.id ?? "");
+      if (o.id !== undefined && o.id !== null && typeof o.id !== "string") throw new Error("invalid_team_member");
+      const id = typeof o.id === "string" ? o.id : "";
       if (id.length > MAX_TEAM_MEMBER_ID_LENGTH || hasUnsafeTextChars(id)) throw new Error("invalid_team_member");
-      const name = typeof o.name === "string" ? o.name : String(o.name ?? "");
+      if (o.name !== undefined && o.name !== null && typeof o.name !== "string") throw new Error("invalid_team_member");
+      const name = typeof o.name === "string" ? o.name : "";
       if (name.length > MAX_TEAM_MEMBER_NAME_LENGTH || hasUnsafeTextChars(name)) throw new Error("invalid_team_member");
+      if (o.isActive !== undefined && typeof o.isActive !== "boolean") throw new Error("invalid_team_member");
       // Out-of-range, non-numeric or missing addedEpochMs falls back to now instead of being stored.
       const addedEpochMs = sanitizeAddedEpochMs(o.addedEpochMs) ?? Date.now();
       return {
@@ -328,11 +331,18 @@ export class Registry {
         email: o.email.trim(),
         name,
         role: o.role as UserRole,
-        isActive: typeof o.isActive === "boolean" ? o.isActive : true,
+        isActive: o.isActive === undefined ? true : o.isActive,
         addedEpochMs,
       };
     });
 
+    // One row per email: duplicate rows would let the first active match shadow a later role.
+    const seenEmails = new Set<string>();
+    for (const member of normalized) {
+      const key = member.email.toLowerCase();
+      if (seenEmails.has(key)) throw new Error("invalid_team_member");
+      seenEmails.add(key);
+    }
     // OWNER role is never assignable through team roster.
     if (normalized.some((m) => m.role === "OWNER")) throw new Error("owner_role_unassignable");
     // The whole roster is baked into every signed snapshot (and bearer header), so cap its

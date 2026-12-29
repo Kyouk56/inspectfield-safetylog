@@ -20,10 +20,27 @@ export interface CredentialRecord {
   sessionVersion: number;
 }
 
-async function emailKey(email: string): Promise<string> {
+async function emailHash(email: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(email.trim().toLowerCase()));
-  const hex = Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
-  return `cred:${hex}`;
+  return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function emailKey(email: string): Promise<string> {
+  return `cred:${await emailHash(email)}`;
+}
+
+/** Monotonic per-email credential sequence; retained across deletes so versions never repeat. */
+async function sequenceKey(email: string): Promise<string> {
+  return `cred_seq:${await emailHash(email)}`;
+}
+
+async function storedSequence(kv: KVNamespace, email: string): Promise<number> {
+  const raw = await kv.get(await sequenceKey(email));
+  if (raw === null) return 0;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return 0;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
 }
 
 async function deriveHash(password: string, salt: Uint8Array): Promise<string> {
@@ -91,18 +108,23 @@ export async function setCredential(
 ): Promise<CredentialRecord> {
   const existing = await getCredential(kv, email);
   const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
+  // The version is monotonic across deletes too: a re-provisioned credential never reuses a
+  // version that a pre-deletion refresh chain still carries.
+  const sessionVersion = Math.max(existing?.sessionVersion ?? 0, await storedSequence(kv, email)) + 1;
   const record: CredentialRecord = {
     salt: bytesToBase64Url(salt),
     hash: await deriveHash(password, salt),
     role: role === "OWNER" ? "USER" : role,
-    // A replaced credential rotates the version so earlier refresh chains stop working.
-    sessionVersion: (existing?.sessionVersion ?? 0) + 1,
+    sessionVersion,
   };
+  await kv.put(await sequenceKey(email), String(sessionVersion));
   await kv.put(await emailKey(email), JSON.stringify(record));
   return record;
 }
 
 export async function deleteCredential(kv: KVNamespace, email: string): Promise<void> {
+  // The cred_seq key is deliberately retained (one small key per email that ever had a
+  // credential) so a re-provisioned credential bumps past every earlier sessionVersion.
   await kv.delete(await emailKey(email));
 }
 

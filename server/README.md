@@ -77,13 +77,13 @@ defaults instead of parsing as `0`; set values are then clamped to the listed ra
 | `GET` | `/health` | none | Liveness |
 | `POST` | `/v1/auth/exchange` | Google ID token in body `{idToken, nonce}` (nonce required; raw value or its SHA-256 hex) | Verify identity, return signed snapshot |
 | `POST` | `/v1/auth/email` | `{email, password}` | Verify PBKDF2 inspector credential, return signed snapshot |
-| `POST` | `/v1/auth/refresh` | snapshot bearer | Re-check registry, return fresh snapshot; rejects revoked/rotated inspector credentials (`sessionVersion` mismatch) and sessions older than `MAX_SESSION_SECONDS` |
+| `POST` | `/v1/auth/refresh` | snapshot bearer | Re-check registry, return fresh snapshot; rejects revoked/rotated inspector credentials (`sessionVersion` mismatch, keeping the credential-role fallback used at sign-in), sessions older than `MAX_SESSION_SECONDS`, and pre-deletion snapshots (`401 account_deleted`) |
 | `GET` | `/v1/me` | snapshot bearer | Return decoded authoritative claims |
 | `POST` | `/v1/admin/credential` | OWNER snapshot | `{email, password, role}` — create/replace an inspector login (min 12 chars, never OWNER); a replacement bumps its `sessionVersion`, revoking existing refresh chains |
 | `DELETE` | `/v1/admin/credential` | OWNER snapshot | `{email}` — revoke an inspector login |
 | `POST` | `/v1/admin/role` | OWNER snapshot | `{email, role}` — OWNER cannot be assigned here |
 | `POST` | `/v1/admin/entitlement` | OWNER / ACCOUNT_ADMIN snapshot | `{email, tier, paymentStatus?, seats?}` — Enterprise seats are provisioned here (not derived from Play) |
-| `PUT` | `/v1/admin/team` | OWNER / ACCOUNT_ADMIN / MANAGER snapshot | `{members: [...]}` — max 100 members and 16 KiB serialized roster (`400 team_too_large`); MANAGER cannot create/edit/disable/remove ACCOUNT_ADMIN rows |
+| `PUT` | `/v1/admin/team` | OWNER / ACCOUNT_ADMIN / MANAGER snapshot | `{members: [...]}` — max 100 members and 16 KiB serialized roster (`400 team_too_large`), duplicate emails and non-boolean `isActive` rejected (`400 invalid_members`); MANAGER cannot create/edit/disable/remove ACCOUNT_ADMIN rows; non-OWNER callers cannot drop/alter OWNER-allowlisted rows (`403 owner_role_forbidden`) |
 | `POST` | `/v1/purchases/verify` | snapshot bearer | `{purchaseToken, productId}` → verify with Play, update entitlement |
 | `DELETE` | `/v1/account` | snapshot bearer | self-service account deletion: removes credential, role, entitlement (incl. AD_FREE), roster row, purchase-token bindings, login-failure counter; writes a 90-day `deleted:<emailHash>` tombstone. No email parameter; `POST /v1/account/delete` is an alias. Returns `{ok, deleted:{credential, role, entitlement, rosterMember, bindings}}` |
 | `POST` | `/v1/account/delete` | snapshot bearer | alias of `DELETE /v1/account` |
@@ -168,7 +168,9 @@ demotes or disables an existing one.
   `POST /v1/admin/credential` that replaces an existing credential bumps the version, so a
   password rotation revokes every existing refresh chain for that account; `/v1/admin/role`
   preserves it. A snapshot whose `sessionVersion` differs from the stored credential is
-  rejected (`401 Session revoked`).
+  rejected (`401 Session revoked`). A monotonic `cred_seq:<emailHash>` key survives credential
+  deletion and account deletion, so a re-provisioned credential continues the version sequence
+  and pre-deletion chains stay revoked after the tombstone is cleared.
 
 ### Team roster limits and role precedence
 
@@ -193,6 +195,8 @@ front of the Worker are the primary control** and should be configured on `/v1/a
 `/v1/purchases/verify`. Per-account email login backoff (independent of IP): 5 failures
 lock the account for 30s, 10 for 2m, 15 for 15m (`429 {error: "account_locked"}` +
 `Retry-After`); only failed attempts write KV, and a successful sign-in clears the counter.
+An expired lock resets the ladder, so one wrong password afterwards counts as failure 1 rather
+than re-arming the 15-minute lock.
 
 ### Account deletion
 
@@ -201,11 +205,15 @@ caller's snapshot email: inspector credential, role KV, entitlement (reporting/i
 lifetime AD_FREE marker), the caller's team roster row(s) (other rows and `OWNER` rows kept),
 purchase-token bindings owned by the email (JSON and legacy bare-email, bounded to 10 list
 pages × 1000 keys), and the login-failure counter. It then writes `deleted:<emailHash>` (epoch
-seconds, 90-day TTL); `/v1/auth/refresh` rejects snapshots with `authTime` (or legacy `iat`)
-`<=` that epoch with `401 {error:"account_deleted"}`. A fresh Google exchange (or email sign-in
+seconds, 90-day TTL). Every authenticated route (`requireSnapshot`) rejects snapshots with
+`authTime` (or legacy `iat`) `<=` that epoch with `401 {error:"account_deleted"}` — only the
+idempotent `DELETE /v1/account` repeat opts out. A fresh Google exchange (or email sign-in
 after an OWNER re-provisions the credential) clears the tombstone and starts a clean
-`USER`/`FREE` account. OWNER-allowlisted accounts lose stored data but stay `OWNER` via
-`OWNER_EMAILS`. The Worker stores no company OAuth/config keys to clear. Response is
+`USER`/`FREE` account. Cleanup is non-atomic: a partial failure returns 5xx and retrying is
+safe (all deletes are idempotent and the binding sweep is bounded to 10 list pages × 1000
+keys). The monotonic `cred_seq:<emailHash>` key is retained so re-provisioned credentials
+never reuse a `sessionVersion`. OWNER-allowlisted accounts lose stored data but stay `OWNER`
+via `OWNER_EMAILS`. The Worker stores no company OAuth/config keys to clear. Response is
 `{ok: true, deleted:{credential, role, entitlement, rosterMember, bindings}}` (booleans and a
 binding count; no PII); repeated calls return false/0. The app's Settings > Account & Data
 action calls this route alongside Clear Local Data.

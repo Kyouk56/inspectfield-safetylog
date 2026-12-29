@@ -70,9 +70,10 @@ Optional Worker `[vars]` tuning (all omitted by default; see `server/wrangler.ex
 | `PURCHASE_VERIFY_RATE_LIMIT_WINDOW_SECONDS` | `60` | Fixed rate-limit window in seconds for purchase verification (clamped 10..3600) |
 | `ALLOWED_ORIGINS` | unset (`*`) | Optional comma-separated CORS origin allowlist; unset keeps the wildcard for the mobile client (every response, wildcard or allowlisted, carries `Access-Control-Expose-Headers: Retry-After`) |
 
-Then add to `gradle.properties`, or supply as environment variables / CLI `-P` properties
-(precedence: `-P` > env > `gradle.properties`) for every build that should use
-server authority:
+Both values are build configuration supplied via CLI `-P` properties, environment variables,
+or `gradle.properties` (precedence: `-P` > env > `gradle.properties`). Release builds validate
+them — `AUTH_API_BASE_URL` must be `https://` and `AUTH_PUBLIC_KEY_SPKI_BASE64` must be an RSA
+public key of at least 2048 bits — and fail the build when either is blank or malformed:
 
 ```properties
 AUTH_API_BASE_URL=https://safetylog-auth.<your-subdomain>.workers.dev
@@ -113,7 +114,6 @@ curl -X POST https://<worker>/v1/admin/entitlement \
 | `GET` | `/v1/me` | snapshot bearer | decoded authoritative claims |
 | `POST` | `/v1/admin/credential` | OWNER snapshot | `{email, password, role}` — create/replace an inspector login (min 12 chars, never OWNER); replacing bumps `sessionVersion`, revoking old refresh chains |
 | `DELETE` | `/v1/admin/credential` | OWNER snapshot | `{email}` — revoke an inspector login (existing snapshots stop refreshing with `401 Credential revoked`) |
-| `DELETE` | `/v1/admin/credential` | OWNER snapshot | `{email}` — revoke an inspector login |
 | `POST` | `/v1/admin/role` | OWNER snapshot | assign a non-owner role (preserves credential `sessionVersion`) |
 | `POST` | `/v1/admin/entitlement` | OWNER/ACCOUNT_ADMIN snapshot | set tier, status, seats (Enterprise seats are provisioned here) |
 | `PUT` | `/v1/admin/team` | OWNER/ACCOUNT_ADMIN/MANAGER snapshot | replace roster (max 100 members, 16 KiB JSON) |
@@ -162,7 +162,9 @@ Server-side hardening on these routes (all fail closed):
 - `/v1/auth/email` also applies per-account login-failure backoff independent of IP: 5 failures
   lock the account for 30s, 10 for 2m, 15 for 15m (`429 {error: "account_locked"}` +
   `Retry-After`; applies equally to unknown emails so the response does not enumerate
-  accounts). Only failed attempts write the counter; a successful sign-in clears it.
+  accounts). Only failed attempts write the counter; a successful sign-in clears it. Once a
+  lock expires, the failure ladder resets, so one wrong password afterwards starts the counter
+  at 1 instead of immediately re-arming the 15-minute tier.
 - `/v1/auth/exchange` returns `503 {error: "verification_unavailable"}` when Google's JWKS
   cannot be fetched/parsed (network error, non-2xx, no usable keys) — never a 500; malformed,
   badly signed, expired, wrong-audience/nonce tokens stay `401`. When Google returns an array
@@ -170,10 +172,14 @@ Server-side hardening on these routes (all fail closed):
 - Team roster authorization: effective snapshot role precedence is `OWNER_EMAILS` (always
   `OWNER`) → ACTIVE roster row role (promotion/demotion/deactivation in `PUT /v1/admin/team`
   changes the next snapshot; an inactive member contributes no role) → inspector credential
-  role (email sign-in with no role KV entry) → role KV. A roster `OWNER` row is rejected by
-  the registry and clamped to `USER` if poisoned into KV. `PUT /v1/admin/team` by a MANAGER
+  role (email sign-in/refresh with no role KV entry; refresh uses the same credential-role
+  override as sign-in) → role KV. A roster `OWNER` row is rejected by the registry and clamped
+  to `USER` if poisoned into KV. `PUT /v1/admin/team` and `Registry.setTeam` reject duplicate
+  emails (case-insensitive, `400 invalid_members`) and non-boolean `isActive` / non-string
+  `id`/`name` values, so one account cannot appear twice with different roles. A MANAGER call
   returns `403 admin_role_forbidden` if the payload adds an `ACCOUNT_ADMIN` row or drops,
-  demotes or disables an existing one.
+  demotes or disables an existing one, and any non-OWNER caller gets `403 owner_role_forbidden`
+  if the payload drops or alters an `OWNER_EMAILS` roster row (or a poisoned `OWNER` row).
 - `/v1/purchases/verify` has its own limiter, separate from the auth routes, rate limited per
   account after snapshot auth and request-body validation (so malformed `400`s do not burn
   quota), and before any Play call: the fixed-window bucket is keyed by the SHA-256 of the
@@ -304,21 +310,31 @@ this route (with **Clear Local Data**); the policy text is maintained separately
      `{email, productId}` records and legacy bare-email records. Bounded scan: at most 10 KV
      list pages × 1000 keys.
   5. the per-account login-failure counter (`login_fail:<hash>`).
-- **Tombstone:** writes `deleted:<emailHash>` = epoch seconds (TTL 90 days). `/v1/auth/refresh`
-  rejects any snapshot whose `authTime` (or legacy `iat`) is `<=` the tombstone epoch with
-  `401 {error: "account_deleted"}`. A fresh explicit sign-in — `POST /v1/auth/exchange` or a
-  re-provisioned `POST /v1/auth/email` — clears the tombstone and starts a clean account
-  (default `USER`/`FREE`, no roster row, no entitlement). After deletion the credential is gone,
-  so email sign-in fails until an OWNER re-provisions it.
+- **Tombstone:** writes `deleted:<emailHash>` = epoch seconds (TTL 90 days). `requireSnapshot`
+  checks it on **every authenticated route** (`/v1/me`, `/v1/auth/refresh`, all `/v1/admin/*`
+  writes, `/v1/purchases/verify`): any snapshot whose `authTime` (or legacy `iat`) is `<=` the
+  tombstone epoch is rejected immediately with `401 {error: "account_deleted"}`, so a
+  pre-deletion token cannot call write endpoints until its `exp` either. Only the idempotent
+  `DELETE /v1/account` repeat opts out of the tombstone check. A fresh explicit sign-in —
+  `POST /v1/auth/exchange` or a re-provisioned `POST /v1/auth/email` — clears the tombstone and
+  starts a clean account (default `USER`/`FREE`, no roster row, no entitlement). After deletion
+  the credential is gone, so email sign-in fails until an OWNER re-provisions it.
 - **OWNER allowlist:** allowlisted accounts can still delete their stored credential /
   entitlement / roster row / bindings, but the `OWNER` role itself comes from `OWNER_EMAILS`
   configuration, so a subsequent Google sign-in is `OWNER` again with fresh default state.
+- **Credential sequence:** the monotonic `cred_seq:<emailHash>` key is deliberately retained
+  after deletion (one small key per email that ever had a credential). Re-provisioning starts
+  at `max(previous sessionVersion, stored sequence) + 1`, so a pre-deletion refresh chain can
+  never be revived by a delete/re-create cycle once a new sign-in clears the tombstone (it is
+  rejected as `401 Session revoked`).
 - **Idempotent:** calling it again with a still-valid snapshot returns `200` with `false`/`0`
   values; the tombstone epoch is refreshed. Response contains booleans/counts only, no PII:
   `{ ok: true, deleted: { credential, role, entitlement, rosterMember, bindings } }` where
   `bindings` is the number of removed bindings.
-- Snapshots issued before deletion remain valid until their own `exp` (15 min) for read-only
-  offline use — the same bound as any expiry — but can never be refreshed.
+- **Partial failure:** cleanup is a sequence of KV operations and is not atomic; if one fails
+  mid-way the route returns a 5xx and the tombstone may not be written yet. Repeating the
+  request is safe — every delete is idempotent, the binding sweep is bounded to 10 list pages
+  × 1000 keys, and the retry completes the remaining deletes and writes the tombstone.
 
 ## Offline behavior
 
@@ -334,8 +350,10 @@ this route (with **Clear Local Data**); the policy text is maintained separately
   **unexpired** snapshot and connectivity; the 24h offline grace never applies to them —
   `AuthorizationPolicy.privilegedActionAllowed`.
 - **Inspections and equipment logging** remain fully offline; the policy is not applied there.
-- On sign-in the app exchanges the Google ID token for a snapshot; if the server is
-  unreachable the user is signed in as USER locally (offline inspections still work).
+- On sign-in the app exchanges the Google ID token for a snapshot. There is no local USER
+  fallback: when the server is unreachable or rejects the exchange, Google sign-in clears the
+  local session and surfaces an error; email sign-in fails with an error and creates no
+  session. Offline work only applies to an already-established field session.
 - On dashboard creation the app attempts a refresh; the snapshot can also be refreshed by
   any successful privileged-action flow via `AuthorizationRepository.refresh()`.
 
@@ -384,8 +402,10 @@ https://safetylog-auth.safetylog-auth.workers.dev
   created in `wrangler.toml`)
 - Worker: `safetylog-auth`, KV namespace binding `AUTH_REGISTRY`
 - Secrets set: `SIGNING_KEY_PKCS8_BASE64`, `SIGNING_KEY_SPKI_BASE64`, `GOOGLE_SERVICE_ACCOUNT_JSON`
-- The matching URL and public key are in the project `gradle.properties`, so app builds
-  now enforce server-issued decisions.
+- `AUTH_API_BASE_URL` and `AUTH_PUBLIC_KEY_SPKI_BASE64` are per-machine build configuration
+  (`gradle.properties`, environment, or CLI `-P`; the release validation fails the build when
+  they are blank or malformed), so configured builds enforce server-issued decisions and an
+  unconfigured release cannot be produced.
 
 The Google service account (`<play-verifier>@<gcp-project>.iam.gserviceaccount.com`) was
 invited to the Hex Engine Labs Play Console developer account and is listed under

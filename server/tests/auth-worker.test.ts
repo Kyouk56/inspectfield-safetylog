@@ -593,6 +593,48 @@ test("boundTeamForSnapshot truncates an oversized stored roster deterministicall
   assert.equal(claims.team[0]?.id, huge[0]?.id);
 });
 
+test("registry setTeam rejects duplicate emails and non-boolean/non-string member fields", async () => {
+  const kv = fakeKv();
+  const registry = new Registry(kv, []);
+  const base = { id: "m1", email: "member@example.com", name: "Member", role: "USER", isActive: true };
+  await assert.rejects(
+    () => registry.setTeam([{ ...base, email: "Admin@Example.com", role: "USER" }, { ...base, email: "admin@example.com", role: "ACCOUNT_ADMIN" }]),
+    /invalid_team_member/
+  );
+  assert.equal((await registry.getTeam()).length, 0, "duplicate roster is never stored");
+  await assert.rejects(() => registry.setTeam([{ ...base, isActive: "true" }]), /invalid_team_member/);
+  await assert.rejects(() => registry.setTeam([{ ...base, isActive: 1 }]), /invalid_team_member/);
+  await assert.rejects(() => registry.setTeam([{ ...base, id: 7 }]), /invalid_team_member/);
+  await assert.rejects(() => registry.setTeam([{ ...base, name: 42 }]), /invalid_team_member/);
+  await registry.setTeam([{ ...base, isActive: false }]);
+  assert.equal((await registry.getTeam())[0]?.isActive, false);
+  await registry.setTeam([{ id: "m2", email: "a@example.com", role: "USER" }]);
+  assert.equal((await registry.getTeam())[0]?.isActive, true, "omitted isActive defaults to true");
+});
+
+test("credential sessionVersion never repeats across delete and re-provision cycles", async () => {
+  const kv = fakeKv();
+  const first = await setCredential(kv, "cycle@example.com", "first password", "USER");
+  assert.equal(first.sessionVersion, 1);
+  await deleteCredential(kv, "cycle@example.com");
+  const second = await setCredential(kv, "cycle@example.com", "second password", "USER");
+  assert.equal(second.sessionVersion, 2, "sequence survives credential deletion");
+  await deleteCredential(kv, "cycle@example.com");
+  const third = await setCredential(kv, "cycle@example.com", "third password", "USER");
+  assert.equal(third.sessionVersion, 3);
+  // The monotonic sequence key is retained for the email while the credential itself is gone.
+  const seqDigest = await emailDigest("cycle@example.com");
+  assert.equal(await kv.get(`cred_seq:${seqDigest}`), "3");
+
+  // A legacy credential with a high version but no sequence key still advances past it.
+  await kv.put(`cred:${await emailDigest("legacy-seq@example.com")}`, JSON.stringify({
+    salt: first.salt, hash: first.hash, role: "USER", sessionVersion: 10,
+  }));
+  const next = await setCredential(kv, "legacy-seq@example.com", "fourth password", "USER");
+  assert.equal(next.sessionVersion, 11);
+  assert.equal(await kv.get(`cred_seq:${await emailDigest("legacy-seq@example.com")}`), "11");
+});
+
 test("registry deletion helpers remove only the target account and preserve OWNER roster rows", async () => {
   const kv = fakeKv();
   const registry = new Registry(kv, ["owner@example.com"]);

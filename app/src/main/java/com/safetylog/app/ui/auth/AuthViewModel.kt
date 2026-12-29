@@ -31,6 +31,7 @@ data class AuthUiState(
     val enterpriseSeats: Int = 5,
     val paymentStatus: PaymentStatus = PaymentStatus.ACTIVE,
     val subscriptionTier: SubscriptionTier = SubscriptionTier.FREE,
+    val effectiveTier: SubscriptionTier = subscriptionTier,
     val companyOAuthConfig: CompanyOAuthConfig = CompanyOAuthConfig(),
     val googleClientId: String? = null,
     val isSandboxMode: Boolean = false
@@ -64,7 +65,8 @@ class AuthViewModel(
         // Both flows are backed by AuthRepository's cached snapshots, resolved on Dispatchers.IO.
         // No Keystore decrypt runs in this transform on the Main thread.
         authRepository.effectiveGoogleClientId,
-        authRepository.sandboxMode
+        authRepository.sandboxMode,
+        billingRepository?.effectiveTier ?: MutableStateFlow(SubscriptionTier.FREE)
     ) { args: Array<Any?> ->
         val user = args[0] as? AuthUser
         val loading = args[1] as Boolean
@@ -81,6 +83,7 @@ class AuthViewModel(
         val companyConfig = args[10] as CompanyOAuthConfig
         val googleClientId = args[11] as? String
         val sandboxActive = args[12] as Boolean
+        val effectiveTier = args[13] as SubscriptionTier
 
         AuthUiState(
             currentUser = user,
@@ -95,6 +98,7 @@ class AuthViewModel(
             enterpriseSeats = seats,
             paymentStatus = payStatus,
             subscriptionTier = tier,
+            effectiveTier = effectiveTier,
             companyOAuthConfig = companyConfig,
             googleClientId = googleClientId,
             isSandboxMode = sandboxActive
@@ -110,6 +114,7 @@ class AuthViewModel(
             enterpriseSeats = billingRepository?.enterpriseSeats?.value ?: 5,
             paymentStatus = billingRepository?.paymentStatus?.value ?: PaymentStatus.ACTIVE,
             subscriptionTier = billingRepository?.currentTier?.value ?: SubscriptionTier.FREE,
+            effectiveTier = billingRepository?.effectiveTier?.value ?: SubscriptionTier.FREE,
             companyOAuthConfig = billingRepository?.companyOAuthConfig?.value ?: CompanyOAuthConfig(),
             googleClientId = authRepository.getEffectiveGoogleClientId(),
             isSandboxMode = authRepository.isSandboxMode()
@@ -132,7 +137,7 @@ class AuthViewModel(
             authRepository.refreshSecurityTelemetry()
             if (diag.isFunctional) {
                 if (showSuccessSnackbar) {
-                    _successMessage.value = "Keystore verified: Hardware AES-256 cipher operational (${diag.latencyMs}ms)"
+                    _successMessage.value = "Keystore verified: AES-256-GCM cipher operational (${diag.latencyMs}ms)"
                 }
             } else {
                 _errorMessage.value = "Keystore alert: ${diag.errorMessage ?: "Hardware check failed"}"

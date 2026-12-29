@@ -44,6 +44,7 @@ import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.domain.ChecklistRegistry
 import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.SafetyBannerAd
+import com.safetylog.app.ui.components.rememberAuthoritativeMutationAllowed
 import com.safetylog.app.ui.components.rememberAuthoritativePaywallStatus
 import com.safetylog.app.ui.components.rememberAuthoritativeRole
 import com.safetylog.app.ui.components.rememberEffectiveAdFree
@@ -67,6 +68,8 @@ fun EquipmentFormScreen(
     val localPaymentStatus by remember(billingRepository) { billingRepository?.paymentStatus ?: kotlinx.coroutines.flow.MutableStateFlow(PaymentStatus.ACTIVE) }.collectAsStateWithLifecycle()
     // Same snapshot/grace/rejection rule as the Dashboard so the paywall shows the real tier.
     val paywallStatus = rememberAuthoritativePaywallStatus(localTier, localEffectiveTier, localPaymentStatus)
+    // Same fail-closed privileged-mutation gate as the Dashboard/Settings paywalls.
+    val canMutate = rememberAuthoritativeMutationAllowed()
     val enterpriseSeats by remember(billingRepository) { billingRepository?.enterpriseSeats ?: kotlinx.coroutines.flow.MutableStateFlow(5) }.collectAsStateWithLifecycle()
     var showPaywall by remember { mutableStateOf(false) }
     val isDark = MaterialTheme.colorScheme.background == DarkSurfaceBase
@@ -475,7 +478,9 @@ fun EquipmentFormScreen(
             effectiveTier = paywallStatus.effectiveTier,
             paymentStatus = paywallStatus.paymentStatus,
             initialEnterpriseSeats = enterpriseSeats,
+            canMutate = canMutate,
             onSelectTier = { tier, seats ->
+                if (!canMutate) return@PaywallBottomSheet false
                 // Direct tier grants are test-build simulations only; release purchases go
                 // through Play Billing (onLaunchBilling) and server verification.
                 if (TestControls.isEnabled) {
@@ -488,13 +493,14 @@ fun EquipmentFormScreen(
                 true
             },
             onLaunchBilling = { act, tier, seats ->
+                if (!canMutate) return@PaywallBottomSheet false
                 // Debug builds treat the local simulation fallback as success.
                 billingRepository.launchBillingFlow(act, tier, seats) || TestControls.isEnabled
             },
-            onCancelSubscription = { if (TestControls.isEnabled) billingRepository.cancelSubscription() },
-            onReactivateSubscription = { billingRepository.reactivateSubscription() },
-            onSimulatePaymentFailed = { if (TestControls.isEnabled) billingRepository.markPaymentFailed() },
-            onSimulatePaymentSuccess = { if (TestControls.isEnabled) billingRepository.reactivateSubscription() }
+            onCancelSubscription = { if (canMutate && TestControls.isEnabled) billingRepository.cancelSubscription() },
+            onReactivateSubscription = { if (canMutate) billingRepository.reactivateSubscription() },
+            onSimulatePaymentFailed = { if (canMutate && TestControls.isEnabled) billingRepository.markPaymentFailed() },
+            onSimulatePaymentSuccess = { if (canMutate && TestControls.isEnabled) billingRepository.reactivateSubscription() }
         )
     }
 }

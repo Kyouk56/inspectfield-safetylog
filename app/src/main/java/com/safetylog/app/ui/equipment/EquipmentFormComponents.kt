@@ -690,6 +690,14 @@ internal fun AssignedReviewScheduleCard(
                         } catch (_: Exception) {
                             Toast.makeText(context, "No calendar application found on device", Toast.LENGTH_SHORT).show()
                         }
+                    } else {
+                        // getCalendarIntent() returns null on an unparsable review date/time;
+                        // tell the user instead of silently doing nothing.
+                        Toast.makeText(
+                            context,
+                            "Set a valid review date/time first",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 },
                 modifier = Modifier.fillMaxWidth().height(42.dp),

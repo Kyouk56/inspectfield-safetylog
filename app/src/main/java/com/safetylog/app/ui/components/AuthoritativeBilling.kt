@@ -12,6 +12,7 @@ import com.safetylog.app.data.auth.AuthorizationSnapshot
 import com.safetylog.app.data.auth.PaymentStatus
 import com.safetylog.app.data.auth.SubscriptionTier
 import com.safetylog.app.util.ServerAuthorization
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flowOf
 
 /**
@@ -55,5 +56,46 @@ internal fun rememberAuthoritativePaywallStatus(
         localEffectiveTier = localEffectiveTier,
         localPaymentStatus = localPaymentStatus,
         nowEpochSeconds = nowEpochSeconds
+    )
+}
+
+/**
+ * Privileged-mutation gate for paywall actions on screens without a DashboardViewModel.
+ * Same fail-closed rule as DashboardViewModel.canMutate: with server authority enabled a
+ * valid unexpired signed snapshot AND connectivity are required; debug builds without a
+ * server keep local fallback. Ticks so an expiring snapshot flips the gate.
+ */
+@Composable
+internal fun rememberAuthoritativeMutationAllowed(): Boolean {
+    val context = LocalContext.current
+    val app = remember(context) { context.applicationContext as? SafetyLogApp }
+    val authorizationRepository = remember(app) { app?.authorizationRepository }
+    val snapshotFlow = remember(authorizationRepository) {
+        authorizationRepository?.snapshot ?: flowOf<AuthorizationSnapshot?>(null)
+    }
+    val onlineFlow = remember(app) {
+        app?.networkMonitor?.isOnline ?: flowOf(true)
+    }
+    val snapshot by snapshotFlow.collectAsStateWithLifecycle(initialValue = authorizationRepository?.snapshot?.value)
+    val online by onlineFlow.collectAsStateWithLifecycle(initialValue = app?.networkMonitor?.isOnline?.value ?: true)
+    val nowEpochSeconds by produceState(
+        initialValue = AuthorizationPolicy.currentEpochSeconds(),
+        snapshotFlow
+    ) {
+        while (true) {
+            delay(30_000)
+            value = AuthorizationPolicy.currentEpochSeconds()
+        }
+    }
+    // Reading the tick forces re-evaluation of snapshot.isExpired as the clock advances.
+    @Suppress("UNUSED_VARIABLE")
+    val tick = nowEpochSeconds
+    val signed = snapshot
+    return AuthorizationPolicy.privilegedActionAllowed(
+        serverConfigured = ServerAuthorization.isConfigured,
+        hasSignedSnapshot = signed != null,
+        snapshotExpired = signed?.isExpired ?: true,
+        online = online,
+        localFallbackAllowed = authorizationRepository?.allowsLocalFallback == true
     )
 }

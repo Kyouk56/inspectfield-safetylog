@@ -872,7 +872,7 @@ internal fun SettingsCrashLogVaultCard(
             ) {
                 Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                     Text(
-                        text = "Anonymous Telemetry & Crash Reporting",
+                        text = "Cloud Crash Telemetry (Opt-In Preference)",
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -880,7 +880,7 @@ internal fun SettingsCrashLogVaultCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Transmit unidentifiable crash stack traces to help resolve field bugs",
+                        text = "Preference only today: crash logs stay in the encrypted local vault on this device and no crash data is uploaded",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2,
@@ -892,7 +892,11 @@ internal fun SettingsCrashLogVaultCard(
                     onCheckedChange = {
                         onCloudTelemetryOptInChange(it)
                         CrashLogVault.setCloudTelemetryEnabled(context, it)
-                        Toast.makeText(context, if (it) "Telemetry enabled" else "Telemetry disabled", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            context,
+                            if (it) "Cloud telemetry preference saved (nothing is uploaded)" else "Cloud telemetry preference off",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 )
             }

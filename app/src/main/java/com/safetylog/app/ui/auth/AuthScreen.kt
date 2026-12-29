@@ -26,6 +26,7 @@ import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.PrivacyPolicyDialog
 import com.safetylog.app.ui.components.SafetyBannerAd
+import com.safetylog.app.ui.components.rememberAuthoritativeMutationAllowed
 import com.safetylog.app.ui.components.rememberAuthoritativePaywallStatus
 import com.safetylog.app.ui.components.rememberAuthoritativeRole
 import com.safetylog.app.ui.components.rememberEffectiveAdFree
@@ -44,9 +45,11 @@ fun AuthScreen(
     // Same snapshot/grace/rejection rule as the Dashboard so the paywall shows the real tier.
     val paywallStatus = rememberAuthoritativePaywallStatus(
         localTier = uiState.subscriptionTier,
-        localEffectiveTier = uiState.subscriptionTier,
+        localEffectiveTier = uiState.effectiveTier,
         localPaymentStatus = uiState.paymentStatus
     )
+    // Same fail-closed privileged-mutation gate as the Dashboard/Settings paywalls.
+    val canMutate = rememberAuthoritativeMutationAllowed()
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
     var showCorporateSsoInput by remember { mutableStateOf(false) }
@@ -220,31 +223,36 @@ fun AuthScreen(
             effectiveTier = paywallStatus.effectiveTier,
             paymentStatus = paywallStatus.paymentStatus,
             initialEnterpriseSeats = uiState.enterpriseSeats,
+            canMutate = canMutate,
             onSelectTier = { tier, seats ->
+                if (!canMutate) return@PaywallBottomSheet false
                 viewModel.setSubscriptionTier(tier, seats)
                 showPaywall = false
                 true
             },
             onLaunchBilling = { act, tier, seats ->
+                if (!canMutate) return@PaywallBottomSheet false
                 viewModel.launchBillingFlow(act, tier, seats)
                 showPaywall = false
                 true
             },
             onCancelSubscription = {
-                viewModel.cancelSubscription()
+                if (canMutate) viewModel.cancelSubscription()
             },
             onReactivateSubscription = {
-                viewModel.reactivateSubscription()
+                if (canMutate) viewModel.reactivateSubscription()
             },
             onSimulatePaymentFailed = {
-                viewModel.markPaymentFailed()
+                if (canMutate) viewModel.markPaymentFailed()
             },
             onSimulatePaymentSuccess = {
-                viewModel.reactivateSubscription()
+                if (canMutate) viewModel.reactivateSubscription()
             },
             onUpgradeClicked = {
-                viewModel.reactivateSubscription()
-                showPaywall = false
+                if (canMutate) {
+                    viewModel.reactivateSubscription()
+                    showPaywall = false
+                }
             }
         )
     }

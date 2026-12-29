@@ -355,7 +355,7 @@ internal fun NetworkStatusDialog(
                 text = if (isOnline)
                     "Device is securely connected to the internet. Real-time REST endpoints, webhooks, and Google Cloud Identity verification are operational."
                 else
-                    "Device is running in disconnected offline mode. All inspection audits and encrypted local vault writes remain strictly local.",
+                    "Device is running in disconnected offline mode. All inspection audits are stored only in local app storage on this device.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

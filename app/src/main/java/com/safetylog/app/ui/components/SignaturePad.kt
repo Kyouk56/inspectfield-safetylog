@@ -65,24 +65,24 @@ fun SignaturePad(
     // Bumped on every new stroke / Clear so an in-flight IO save that finishes after the
     // pad was cleared or redrawn is discarded instead of resurrecting a stale signature.
     var captureGeneration by remember { mutableIntStateOf(0) }
+    // Single in-flight capture: a second Save while the first IO write is pending would
+    // write another file and orphan the first (only the last path is reported).
+    var isSaveInFlight by remember { mutableStateOf(false) }
 
     val isDark = LocalIsDarkTheme.current
     val padBg = if (isDark) DarkSurfaceCard else Color(0xFFF8FAFC)
     val inkColor = if (isDark) Color.White else Color(0xFF0F172A)
     val guideColor = if (isDark) Slate400 else Slate500
 
-    fun saveDrawnBitmap() {
-        if (paths.isEmpty()) return
-        // Snapshot the mutable drawing state on the composition/pointer thread. The IO
-        // worker below then renders from stable copies instead of live Compose Paths.
-        val pathSnapshot = paths.map { android.graphics.Path(it.asAndroidPath()) }
-        val capturedWidth = canvasSize.width
-        val capturedHeight = canvasSize.height
-        val generation = captureGeneration
-        val previousPath = currentSignaturePath
-        coroutineScope.launch {
-            val signatureFile = withContext(Dispatchers.IO) {
-                val bitmap = Bitmap.createBitmap(800, 300, Bitmap.Config.ARGB_8888)
+    suspend fun persistDrawnBitmap(
+        generation: Int,
+        previousPath: String?,
+        pathSnapshot: List<android.graphics.Path>,
+        capturedWidth: Int,
+        capturedHeight: Int
+    ) {
+        val signatureFile = withContext(Dispatchers.IO) {
+            val bitmap = Bitmap.createBitmap(800, 300, Bitmap.Config.ARGB_8888)
                 try {
                     val canvas = android.graphics.Canvas(bitmap)
                     canvas.drawColor(android.graphics.Color.WHITE)
@@ -113,25 +113,43 @@ fun SignaturePad(
                         bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
                     }
                     file
-                } catch (_: Exception) {
-                    // Failed to persist signature; do not report success.
-                    null
-                } finally {
-                    bitmap.recycle()
-                }
+            } catch (_: Exception) {
+                // Failed to persist signature; do not report success.
+                null
+            } finally {
+                bitmap.recycle()
             }
-            if (signatureFile == null) return@launch
-            if (generation != captureGeneration) {
-                // Cleared or redrawn while the IO save was running: this file is stale.
-                withContext(Dispatchers.IO) { deleteOwnedSignatureFiles(context, listOf(signatureFile.absolutePath)) }
-                return@launch
+        }
+        if (signatureFile == null) return
+        if (generation != captureGeneration) {
+            // Cleared or redrawn while the IO save was running: this file is stale.
+            withContext(Dispatchers.IO) { deleteOwnedSignatureFiles(context, listOf(signatureFile.absolutePath)) }
+            return
+        }
+        isConfirmed = true
+        currentSignaturePath = signatureFile.absolutePath
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        onSignatureCaptured(signatureFile.absolutePath)
+        // The replaced signature file is now superseded; only one sig_*.png is kept.
+        withContext(Dispatchers.IO) { deleteOwnedSignatureFiles(context, listOf(previousPath)) }
+    }
+
+    fun saveDrawnBitmap() {
+        if (paths.isEmpty() || isSaveInFlight) return
+        // Snapshot the mutable drawing state on the composition/pointer thread. The IO
+        // worker below then renders from stable copies instead of live Compose Paths.
+        val pathSnapshot = paths.map { android.graphics.Path(it.asAndroidPath()) }
+        val capturedWidth = canvasSize.width
+        val capturedHeight = canvasSize.height
+        val generation = captureGeneration
+        val previousPath = currentSignaturePath
+        isSaveInFlight = true
+        coroutineScope.launch {
+            try {
+                persistDrawnBitmap(generation, previousPath, pathSnapshot, capturedWidth, capturedHeight)
+            } finally {
+                isSaveInFlight = false
             }
-            isConfirmed = true
-            currentSignaturePath = signatureFile.absolutePath
-            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            onSignatureCaptured(signatureFile.absolutePath)
-            // The replaced signature file is now superseded; only one sig_*.png is kept.
-            withContext(Dispatchers.IO) { deleteOwnedSignatureFiles(context, listOf(previousPath)) }
         }
     }
 
@@ -289,13 +307,18 @@ fun SignaturePad(
                 }
 
                 Button(
-                    onClick = { saveDrawnBitmap() },
-                    enabled = paths.isNotEmpty(),
+                    onClick = { if (!isSaveInFlight) saveDrawnBitmap() },
+                    enabled = paths.isNotEmpty() && !isSaveInFlight,
                     colors = ButtonDefaults.buttonColors(containerColor = StatusPassed),
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("Save Signature", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        text = if (isSaveInFlight) "Saving…" else "Save Signature",
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }

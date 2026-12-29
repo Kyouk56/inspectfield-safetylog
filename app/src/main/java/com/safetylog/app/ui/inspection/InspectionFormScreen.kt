@@ -31,6 +31,7 @@ import com.safetylog.app.domain.ChecklistRegistry
 import com.safetylog.app.ui.components.PaywallBottomSheet
 import com.safetylog.app.ui.components.SafetyBannerAd
 import com.safetylog.app.ui.components.SignaturePad
+import com.safetylog.app.ui.components.rememberAuthoritativeMutationAllowed
 import com.safetylog.app.ui.components.rememberEffectiveAdFree
 import com.safetylog.app.ui.theme.*
 import java.io.File
@@ -58,6 +59,8 @@ fun InspectionFormScreen(
     // uiState.isAdFree already folds in the signed snapshot; re-resolving here keeps the
     // banner consistent with the other screens sharing rememberEffectiveAdFree.
     val isAdFree = rememberEffectiveAdFree(uiState.isAdFree)
+    // Same fail-closed privileged-mutation gate as the Dashboard/Settings paywalls.
+    val canMutate = rememberAuthoritativeMutationAllowed()
     val snackbarHostState = remember { SnackbarHostState() }
     val isDark = MaterialTheme.colorScheme.background == DarkSurfaceBase
     val context = LocalContext.current
@@ -485,16 +488,19 @@ fun InspectionFormScreen(
             paymentStatus = uiState.paymentStatus,
             userRole = uiState.userRole,
             initialEnterpriseSeats = uiState.enterpriseSeats,
+            canMutate = canMutate,
             onSelectTier = { tier, seats ->
+                if (!canMutate) return@PaywallBottomSheet false
                 viewModel.setSubscriptionTier(tier, seats)
                 true
             },
-            onCancelSubscription = viewModel::cancelSubscription,
-            onReactivateSubscription = viewModel::reactivateSubscription,
-            onSimulatePaymentFailed = viewModel::simulatePaymentFailed,
-            onSimulatePaymentSuccess = viewModel::simulatePaymentSuccess,
-            onUpgradeClicked = viewModel::upgradeToProAndSave,
+            onCancelSubscription = { if (canMutate) viewModel.cancelSubscription() },
+            onReactivateSubscription = { if (canMutate) viewModel.reactivateSubscription() },
+            onSimulatePaymentFailed = { if (canMutate) viewModel.simulatePaymentFailed() },
+            onSimulatePaymentSuccess = { if (canMutate) viewModel.simulatePaymentSuccess() },
+            onUpgradeClicked = { if (canMutate) viewModel.upgradeToProAndSave() },
             onLaunchBilling = { act, tier, seats ->
+                if (!canMutate) return@PaywallBottomSheet false
                 viewModel.launchBillingFlow(act, tier, seats)
             }
         )

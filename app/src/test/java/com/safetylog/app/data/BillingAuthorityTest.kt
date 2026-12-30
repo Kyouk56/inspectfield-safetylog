@@ -921,6 +921,60 @@ class BillingAuthorityTest {
     }
 
     @Test
+    fun verificationRetrySurvivesBackwardWallClockStepViaMonotonicElapsed() {
+        var now = 1_000_000_000_000L
+        var elapsed = 1_000_000L
+        val repo = BillingRepository(
+            FakePrefs(),
+            debugMode = false,
+            deferAcknowledgement = true,
+            nowMs = { now },
+            elapsedMs = { elapsed }
+        )
+        repo.onPurchaseVerified = { _, _ -> }
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-ver-back", isAcknowledged = false)
+
+        assertEquals(30_000L, repo.scheduleVerificationRetry("tok-ver-back"))
+        // Before the delay, neither clock says due.
+        assertFalse(repo.shouldRetryVerification("tok-ver-back"))
+        assertFalse(repo.beginVerificationRetry("tok-ver-back"))
+
+        // Wall clock steps backward an hour while monotonic time passes the retry delay.
+        now -= 3_600_000L
+        elapsed += 30_000L
+        assertTrue(
+            "monotonic elapsed time must make the retry due even when wall time stepped back",
+            repo.shouldRetryVerification("tok-ver-back")
+        )
+        assertTrue(repo.beginVerificationRetry("tok-ver-back"))
+        assertTrue(repo.verificationRequestedTokensSnapshot().contains("tok-ver-back"))
+    }
+
+    @Test
+    fun verificationVerdictScopeMustMatchInitiatingAccount() {
+        var currentEmail: String? = "a@example.com"
+        val repo = BillingRepository(
+            FakePrefs(),
+            debugMode = false,
+            deferAcknowledgement = true,
+            obfuscatedAccountIdProvider = {
+                currentEmail?.let { BillingRepository.obfuscatedAccountId(it) }
+            }
+        )
+        val startingScope = repo.currentVerificationScope()
+        assertTrue(repo.isVerificationScopeCurrent(startingScope))
+
+        // Account switch / sign-out while verification is in flight invalidates the scope.
+        currentEmail = "b@example.com"
+        assertFalse(repo.isVerificationScopeCurrent(startingScope))
+        assertTrue(repo.isVerificationScopeCurrent(repo.currentVerificationScope()))
+
+        currentEmail = null
+        assertFalse(repo.isVerificationScopeCurrent(startingScope))
+        assertEquals("anon", repo.currentVerificationScope())
+    }
+
+    @Test
     fun releaseCancelSubscriptionDoesNotRevokeLivePlaySubscription() {
         val repo = BillingRepository(activeSubscriptionPrefs(SubscriptionTier.INDIVIDUAL_PRO), debugMode = false)
         assertTrue(repo.hasLiveRecurringSubscription)

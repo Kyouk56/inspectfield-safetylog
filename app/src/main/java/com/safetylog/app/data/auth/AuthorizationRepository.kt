@@ -100,15 +100,22 @@ class AuthorizationRepository internal constructor(
 
     private fun nextRequestSequence(): Long = requestSequence.incrementAndGet()
 
+    // Sign-in ordering: concurrent sign-ins are ordered by when they STARTED, so a slower
+    // older sign-in completing after a newer one cannot clear/overwrite the newer decision.
+    private val signInSequence = java.util.concurrent.atomic.AtomicLong(0L)
+    private val lastStoredSignInSequence = java.util.concurrent.atomic.AtomicLong(0L)
+
     /**
      * Starts a fresh session BEFORE storing a signed-in snapshot: bumps the epoch (so any
      * in-flight refresh/verify/team-update for the previous session fails its epoch check and
      * cannot overwrite this account's snapshot), resets request-sequence ordering, and drops
-     * the previous account's in-memory/persisted decision so [store] cannot fall back to it.
+     * the previous account's in-memory decision so a request starting in the window before
+     * the new snapshot is stored cannot read the old account's token at the new epoch.
      */
     private fun beginNewSignInSession(): Long {
         val newEpoch = sessionEpoch.incrementAndGet()
         lastStoredRequestSequence.set(0L)
+        _snapshot.value = null
         return newEpoch
     }
 
@@ -197,13 +204,24 @@ class AuthorizationRepository internal constructor(
         nonce: String,
         beforeStore: (() -> Unit)? = null
     ): ApiResult<AuthorizationSnapshot> {
+        val seq = nextRequestSequence()
+        val signInSeq = signInSequence.incrementAndGet()
         return when (val result = api.exchange(idToken, nonce)) {
             is ApiResult.Success -> {
+                val signInEpoch = sessionEpoch.get()
+                if (signInSeq < lastStoredSignInSequence.get()) {
+                    // A sign-in started later already stored its decision: never clear/overwrite
+                    // it; same-account stale responses return the stored decision, cross-account
+                    // ones are rejected.
+                    return store(result.value, signInEpoch, seq)
+                }
                 // New session epoch BEFORE beforeStore/store: an in-flight refresh for the
                 // previous account fails its epoch check and can never overwrite this one.
                 val newEpoch = beginNewSignInSession()
+                lastStoredSignInSequence.set(signInSeq)
                 beforeStore?.invoke()
-                store(result.value, newEpoch, nextRequestSequence())
+                // Only a sign-in may replace a different account's stored decision.
+                store(result.value, newEpoch, seq, allowAccountReplace = true)
             }
             is ApiResult.HttpError -> result
             is ApiResult.NetworkError -> result
@@ -220,11 +238,18 @@ class AuthorizationRepository internal constructor(
         password: String,
         beforeStore: (() -> Unit)? = null
     ): ApiResult<AuthorizationSnapshot> {
+        val seq = nextRequestSequence()
+        val signInSeq = signInSequence.incrementAndGet()
         return when (val result = api.signInWithEmail(email, password)) {
             is ApiResult.Success -> {
+                val signInEpoch = sessionEpoch.get()
+                if (signInSeq < lastStoredSignInSequence.get()) {
+                    return store(result.value, signInEpoch, seq)
+                }
                 val newEpoch = beginNewSignInSession()
+                lastStoredSignInSequence.set(signInSeq)
                 beforeStore?.invoke()
-                store(result.value, newEpoch, nextRequestSequence())
+                store(result.value, newEpoch, seq, allowAccountReplace = true)
             }
             is ApiResult.HttpError -> result
             is ApiResult.NetworkError -> result
@@ -263,6 +288,12 @@ class AuthorizationRepository internal constructor(
             ?: return ApiResult.InvalidResponse(PurchaseVerificationPolicy.NO_SNAPSHOT_MESSAGE)
         val epoch = sessionEpoch.get()
         val result = verifyWithSnapshot(purchaseToken, productId, current.token, epoch, nextRequestSequence())
+        // Sign-out / account switch / rejection while the request was in flight: discard ANY
+        // outcome (including 402/403/429/5xx/Network) so the caller cannot record a verdict
+        // (e.g. a rejection) against the wrong/current account.
+        if (sessionEpoch.get() != epoch) {
+            return ApiResult.InvalidResponse(PurchaseVerificationPolicy.NO_SNAPSHOT_MESSAGE)
+        }
         // 401 on a cached snapshot means the snapshot is stale, not that the purchase was
         // refused: refresh once and retry once with the refreshed snapshot (no recursion).
         if (result is ApiResult.HttpError && result.code == 401) {
@@ -285,6 +316,9 @@ class AuthorizationRepository internal constructor(
                 epoch,
                 nextRequestSequence()
             )
+            if (sessionEpoch.get() != epoch) {
+                return ApiResult.InvalidResponse(PurchaseVerificationPolicy.NO_SNAPSHOT_MESSAGE)
+            }
             // Still unauthorized, or a malformed/unverifiable answer: still no verdict on
             // the purchase and no usable snapshot, so keep it pending the same way.
             if (retried is ApiResult.HttpError && retried.code == 401) {
@@ -335,6 +369,7 @@ class AuthorizationRepository internal constructor(
         // cannot resurrect an old account's snapshot after sign-out/switch.
         sessionEpoch.incrementAndGet()
         lastStoredRequestSequence.set(0L)
+        lastStoredSignInSequence.set(0L)
         _snapshot.value = null
         snapshotStore.setSnapshotToken(null)
         // Keep refreshJob alive so auto-refresh can recover on subsequent sign-in.
@@ -349,6 +384,7 @@ class AuthorizationRepository internal constructor(
     internal fun rejectSession() {
         sessionEpoch.incrementAndGet()
         lastStoredRequestSequence.set(0L)
+        lastStoredSignInSequence.set(0L)
         _sessionRejected.value = true
         snapshotStore.setSessionRejected(true)
         _snapshot.value = null
@@ -489,7 +525,8 @@ class AuthorizationRepository internal constructor(
     private suspend fun store(
         token: String,
         expectedEpoch: Long,
-        requestSeq: Long
+        requestSeq: Long,
+        allowAccountReplace: Boolean = false
     ): ApiResult<AuthorizationSnapshot> {
         val parsed = AuthorizationSnapshot.parseAndVerify(token, publicKeySpkiBase64)
             ?: return ApiResult.InvalidResponse("Server returned an invalid signed snapshot")
@@ -513,13 +550,20 @@ class AuthorizationRepository internal constructor(
             val olderIssuedAt = parsed.issuedAtEpochSeconds > 0L &&
                 currentIssuedAt > 0L &&
                 parsed.issuedAtEpochSeconds < currentIssuedAt
-            // A different account's signed-in snapshot always replaces the previous account's
-            // decision (iat/sequence ordering only protects same-account responses). Same-account
-            // stale/out-of-order responses are ignored and return the stored decision.
+            // Only an explicit sign-in may replace a DIFFERENT account's stored decision. A
+            // refresh/verify/updateTeam response carrying another account's snapshot (e.g. an
+            // old-token request that captured a new epoch in the sign-in window) is dropped as
+            // stale, never stored. Same-account stale/out-of-order responses return the stored
+            // decision without overwriting it.
             val differentAccount = current != null &&
                 parsed.email.isNotBlank() &&
                 current.email.isNotBlank() &&
                 !parsed.email.equals(current.email, ignoreCase = true)
+            if (current != null && differentAccount && !allowAccountReplace) {
+                Log.w(TAG, "Dropping cross-account snapshot response for a non-sign-in operation")
+                droppedStale = true
+                return@withLock null
+            }
             if (current != null && !differentAccount && (staleSequence || olderIssuedAt)) {
                 Log.w(TAG, "Ignoring out-of-order snapshot older than the stored decision")
                 current

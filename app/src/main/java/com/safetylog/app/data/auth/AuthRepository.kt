@@ -75,6 +75,19 @@ class AuthRepository(
 
     /** Completed once the persisted session identity has been restored off the main thread. */
     private val initialUserLoad = kotlinx.coroutines.CompletableDeferred<Unit>()
+
+    /**
+     * Email of the account currently being server-validated during sign-in. Billing hooks
+     * (onSnapshotStored -> Play queryPurchases) fire while the snapshot is stored, BEFORE
+     * AuthRepository publishes the new user; exposing this candidate keeps Play callbacks /
+     * rejection scoping on the new account instead of the previous/null ("anon") user.
+     */
+    @Volatile
+    private var pendingBillingAccountEmail: String? = null
+
+    /** Account email billing callbacks should scope to (signed-in user or sign-in candidate). */
+    fun currentBillingAccountEmail(): String? =
+        _currentUser.value?.email?.takeIf { it.isNotBlank() } ?: pendingBillingAccountEmail
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun runKeystoreDiagnostics(): KeystoreDiagnostics {
@@ -373,15 +386,21 @@ class AuthRepository(
                 // signed decision. If the server cannot verify the session, do not leave an
                 // unverified session pretending to be signed in.
                 if (ServerAuthorization.isConfigured && authorizationRepository != null) {
-                    when (val result = authorizationRepository.exchange(
-                        googleIdToken,
-                        rawNonce,
-                        // Reset the previous account's billing/sync state only after the server
-                        // verified this account and BEFORE the snapshot is stored / the
-                        // onSnapshotStored hook queries Play: failed sign-ins never reset, and
-                        // the old account's pending Play work is cleared before any query.
-                        beforeStore = { resetAccountStateForSignIn(userEmail) }
-                    )) {
+                    val result = try {
+                        pendingBillingAccountEmail = userEmail
+                        authorizationRepository.exchange(
+                            googleIdToken,
+                            rawNonce,
+                            // Reset the previous account's billing/sync state only after the server
+                            // verified this account and BEFORE the snapshot is stored / the
+                            // onSnapshotStored hook queries Play: failed sign-ins never reset, and
+                            // the old account's pending Play work is cleared before any query.
+                            beforeStore = { resetAccountStateForSignIn(userEmail) }
+                        )
+                    } finally {
+                        pendingBillingAccountEmail = null
+                    }
+                    when (result) {
                         is ApiResult.Success -> {
                             val authoritativeRole = result.value.role
                             val updated = user.copy(role = authoritativeRole)
@@ -448,11 +467,17 @@ class AuthRepository(
                 if (password.isNullOrBlank()) {
                     return@withContext AuthResult.Error("Inspector password is required.")
                 }
-                return@withContext when (val result = authorizationRepository.signInWithEmail(
-                    resolvedEmail,
-                    password,
-                    beforeStore = { resetAccountStateForSignIn(resolvedEmail) }
-                )) {
+                val result = try {
+                    pendingBillingAccountEmail = resolvedEmail
+                    authorizationRepository.signInWithEmail(
+                        resolvedEmail,
+                        password,
+                        beforeStore = { resetAccountStateForSignIn(resolvedEmail) }
+                    )
+                } finally {
+                    pendingBillingAccountEmail = null
+                }
+                return@withContext when (result) {
                     is ApiResult.Success -> {
                         // The state reset already ran in beforeStore (success-only, before
                         // store/hook/publish); nothing else to reset here.

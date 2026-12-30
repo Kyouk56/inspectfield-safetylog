@@ -35,7 +35,10 @@ class SafetyLogApp : Application() {
             // Every Play checkout carries the signed-in account id (Play requires it to
             // belong to the purchasing Google account); applied centrally in launchBillingFlow.
             obfuscatedAccountIdProvider = {
-                authRepository.currentUser.value?.email?.let(BillingRepository::obfuscatedAccountId)
+                // Prefer the sign-in candidate email while a sign-in is being validated so
+                // Play callbacks fired from onSnapshotStored before the user is published are
+                // scoped to the new account, not the previous/null ("anon") user.
+                authRepository.currentBillingAccountEmail()?.let(BillingRepository::obfuscatedAccountId)
             }
         )
     }
@@ -275,6 +278,7 @@ class SafetyLogApp : Application() {
      * [BillingRepository.acknowledgePendingPurchase] is a no-op (see [PurchaseVerificationPolicy]).
      */
     private suspend fun verifyPlayPurchase(productId: String, purchaseToken: String) {
+        val startingScope = billingRepository.currentVerificationScope()
         val result = try {
             authorizationRepository.verifyPurchase(purchaseToken, productId)
         } catch (e: Exception) {
@@ -283,6 +287,17 @@ class SafetyLogApp : Application() {
             Log.e("SafetyLogApp", "Purchase verification could not run; keeping local grant", e)
             billingRepository.acknowledgePendingPurchase(purchaseToken)
             scheduleVerificationRetry(productId, purchaseToken)
+            return
+        }
+        // The account switched or signed out while the request was in flight: discard the
+        // verdict (never record a rejection / verify / acknowledge under a different account)
+        // and release the in-flight claim so the purchase is re-verified for the right account.
+        if (!billingRepository.isVerificationScopeCurrent(startingScope)) {
+            Log.w(
+                "SafetyLogApp",
+                "Account scope changed while verifying purchase; discarding verdict without recording it"
+            )
+            billingRepository.releaseVerificationRequest(purchaseToken)
             return
         }
         when (PurchaseVerificationPolicy.decide(result)) {

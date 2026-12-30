@@ -219,6 +219,9 @@ class BillingRepository private constructor(
     // token and when the next scheduled retry becomes due.
     private val verificationAttempts: ConcurrentHashMap<String, Int> = ConcurrentHashMap()
     private val verificationNextRetryAtMs: ConcurrentHashMap<String, Long> = ConcurrentHashMap()
+    // Monotonic-clock twin of the verification retry deadline: a backward wall-clock step
+    // after a KEEP verdict must not make the scheduled retry look "not due" and drop it.
+    private val verificationNextRetryAtElapsedMs: ConcurrentHashMap<String, Long> = ConcurrentHashMap()
     // Bounded re-acknowledgement bookkeeping: Play's acknowledge call can fail or never
     // answer (service disconnected) while the purchase stays unacknowledged and would be
     // auto-refunded after three days. A failed ack puts the token back as pending and
@@ -913,6 +916,17 @@ class BillingRepository private constructor(
     private fun currentAccountScope(): String =
         obfuscatedAccountIdProvider?.invoke()?.trim()?.takeIf { it.isNotBlank() } ?: ANONYMOUS_ACCOUNT
 
+    /** Captures the account scope a purchase verification starts under. */
+    internal fun currentVerificationScope(): String = currentAccountScope()
+
+    /**
+     * True when [scope] (captured when verification started) is still the current account
+     * scope. Verdict handling (reject/verify/ack) must be discarded when the account switched
+     * or signed out while the verification request was in flight.
+     */
+    internal fun isVerificationScopeCurrent(scope: String): Boolean =
+        currentAccountScope() == scope
+
     private fun rejectionKey(purchaseToken: String, account: String = currentAccountScope()): String =
         "$account|${hashPurchaseToken(purchaseToken)}"
 
@@ -999,9 +1013,11 @@ class BillingRepository private constructor(
         val delayMs = verificationRetryDelayMs(attempt)
         if (delayMs == null) {
             verificationNextRetryAtMs.remove(purchaseToken)
+            verificationNextRetryAtElapsedMs.remove(purchaseToken)
             return null
         }
         verificationNextRetryAtMs[purchaseToken] = nowMs() + delayMs
+        verificationNextRetryAtElapsedMs[purchaseToken] = elapsedMs() + delayMs
         return delayMs
     }
 
@@ -1102,6 +1118,7 @@ class BillingRepository private constructor(
     fun clearVerificationRetryState(purchaseToken: String) {
         verificationAttempts.remove(purchaseToken)
         verificationNextRetryAtMs.remove(purchaseToken)
+        verificationNextRetryAtElapsedMs.remove(purchaseToken)
         ackAttempts.remove(purchaseToken)
         ackNextRetryAtMs.remove(purchaseToken)
         ackNextRetryAtElapsedMs.remove(purchaseToken)
@@ -1114,11 +1131,16 @@ class BillingRepository private constructor(
      * was not authoritatively rejected, no verification is in flight, and its retry time
      * has arrived. Does not mutate state.
      */
-    internal fun shouldRetryVerification(purchaseToken: String, now: Long = nowMs()): Boolean =
-        purchaseToken.isNotBlank() &&
-            !isRejectedToken(purchaseToken) &&
-            !verificationRequestedTokens.contains(purchaseToken) &&
-            (verificationNextRetryAtMs[purchaseToken]?.let { now >= it } ?: false)
+    internal fun shouldRetryVerification(purchaseToken: String, now: Long = nowMs()): Boolean {
+        if (purchaseToken.isBlank() || isRejectedToken(purchaseToken)) return false
+        if (verificationRequestedTokens.contains(purchaseToken)) return false
+        val wallDue = verificationNextRetryAtMs[purchaseToken]
+        val elapsedDue = verificationNextRetryAtElapsedMs[purchaseToken]
+        if (wallDue == null && elapsedDue == null) return false
+        val dueByWall = wallDue != null && now >= wallDue
+        val dueByElapsed = elapsedDue != null && elapsedMs() >= elapsedDue
+        return dueByWall || dueByElapsed
+    }
 
     /**
      * Claims a due retry for [purchaseToken] (re-adds it to the in-flight set). Returns
@@ -1129,6 +1151,7 @@ class BillingRepository private constructor(
         if (!shouldRetryVerification(purchaseToken, now)) return false
         if (!verificationRequestedTokens.add(purchaseToken)) return false
         verificationNextRetryAtMs.remove(purchaseToken)
+        verificationNextRetryAtElapsedMs.remove(purchaseToken)
         return true
     }
 
@@ -1248,6 +1271,7 @@ class BillingRepository private constructor(
             rejectedTokens.remove(token)
             verificationAttempts.remove(token)
             verificationNextRetryAtMs.remove(token)
+            verificationNextRetryAtElapsedMs.remove(token)
             ackAttempts.remove(token)
             ackNextRetryAtMs.remove(token)
             ackNextRetryAtElapsedMs.remove(token)
@@ -1491,6 +1515,7 @@ class BillingRepository private constructor(
         needsReverifyProductType.clear()
         verificationAttempts.clear()
         verificationNextRetryAtMs.clear()
+        verificationNextRetryAtElapsedMs.clear()
         ackAttempts.clear()
         ackNextRetryAtMs.clear()
         ackNextRetryAtElapsedMs.clear()

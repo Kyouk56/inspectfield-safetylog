@@ -11,6 +11,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.security.KeyPairGenerator
 import java.security.Signature
 import java.util.Base64
@@ -71,6 +72,61 @@ class AuthorizationSignInRaceTest {
         assertRefreshCannotOverwriteSignIn("/v1/auth/email") { repo ->
             repo.signInWithEmail("b@example.com", "pw-123")
         }
+    }
+
+    @Test
+    fun signInWindowHasNoStaleSnapshotAndNonSignInCrossAccountResponseIsRejected() = runTest {
+        val iat = 1_800_000_000L
+        val tokenA = token(iat, "a@example.com", "MANAGER", "acct-a")
+        val tokenB = token(iat + 5, "b@example.com", "USER", "acct-b")
+        val tokenC = token(iat + 10, "c@example.com", "OWNER", "acct-c")
+        var snapshotDuringWindow: AuthorizationSnapshot? = null
+        var refreshBearer: String? = null
+        lateinit var repository: AuthorizationRepository
+
+        val transport = object : AuthorizationTransport {
+            override suspend fun request(method: String, path: String, body: String?, bearer: String?): TransportResponse =
+                when (path) {
+                    "/v1/auth/exchange" -> TransportResponse(200, "{\"snapshot\":\"$tokenB\"}")
+                    "/v1/auth/refresh" -> {
+                        refreshBearer = bearer
+                        TransportResponse(200, "{\"snapshot\":\"$tokenB\"}")
+                    }
+                    // Misbehaving server answers a purchase verify with ANOTHER account's snapshot.
+                    "/v1/purchases/verify" -> TransportResponse(200, "{\"snapshot\":\"$tokenC\"}")
+                    else -> TransportResponse(404, "{}")
+                }
+        }
+        val store = FakeSnapshotStore(tokenA)
+        repository = AuthorizationRepository(
+            api = AuthorizationApi(transport),
+            snapshotStore = store,
+            publicKeySpkiBase64 = publicKey,
+            persistenceDispatcher = UnconfinedTestDispatcher(testScheduler)
+        )
+        repository.restoreCachedSnapshot()
+        assertEquals(tokenA, repository.snapshot.value?.token)
+
+        // Between the new sign-in epoch bump and the B snapshot store, A's snapshot is gone:
+        // a request starting in that window cannot read A's token at the new epoch.
+        val signInResult = repository.exchange("google-id-token-b", "nonce-b", beforeStore = {
+            snapshotDuringWindow = repository.snapshot.value
+        })
+        assertTrue(signInResult is ApiResult.Success)
+        assertNull("previous account's snapshot must be cleared in the sign-in window", snapshotDuringWindow)
+        assertEquals(tokenB, repository.snapshot.value?.token)
+        assertEquals("b@example.com", repository.snapshot.value?.email)
+
+        // A non-sign-in operation must never replace B with another account's snapshot.
+        val verifyResult = repository.verifyPurchase("tok-1", "sku-1")
+        assertTrue("cross-account non-sign-in response must be rejected", verifyResult is ApiResult.InvalidResponse)
+        assertEquals("B's snapshot must remain", tokenB, repository.snapshot.value?.token)
+        assertEquals("b@example.com", repository.snapshot.value?.email)
+        assertEquals(tokenB, store.token)
+
+        // Subsequent refresh reads B's token, never A's.
+        assertTrue(repository.refresh() is ApiResult.Success)
+        assertEquals(tokenB, refreshBearer)
     }
 
     private suspend fun kotlinx.coroutines.test.TestScope.assertRefreshCannotOverwriteSignIn(

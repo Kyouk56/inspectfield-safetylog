@@ -174,22 +174,46 @@ class AuthorizationRepository internal constructor(
         _sessionRejected.value = persistedRejected
     }
 
-    suspend fun exchange(idToken: String, nonce: String): ApiResult<AuthorizationSnapshot> {
+    /**
+     * Exchanges a verified Google ID token for a signed snapshot. [beforeStore] runs inside
+     * the success branch immediately BEFORE the snapshot is stored (and before the
+     * onSnapshotStored hook fires); callers use it to reset the previous account's state
+     * only after the server validated the sign-in. Never invoked on failure.
+     */
+    suspend fun exchange(
+        idToken: String,
+        nonce: String,
+        beforeStore: (() -> Unit)? = null
+    ): ApiResult<AuthorizationSnapshot> {
         val epoch = sessionEpoch.get()
         val seq = nextRequestSequence()
         return when (val result = api.exchange(idToken, nonce)) {
-            is ApiResult.Success -> store(result.value, epoch, seq)
+            is ApiResult.Success -> {
+                beforeStore?.invoke()
+                store(result.value, epoch, seq)
+            }
             is ApiResult.HttpError -> result
             is ApiResult.NetworkError -> result
             is ApiResult.InvalidResponse -> result
         }
     }
 
-    suspend fun signInWithEmail(email: String, password: String): ApiResult<AuthorizationSnapshot> {
+    /**
+     * Email sign-in equivalent of [exchange]: [beforeStore] runs only on a successful server
+     * sign-in, immediately before the snapshot is stored / the hook fires.
+     */
+    suspend fun signInWithEmail(
+        email: String,
+        password: String,
+        beforeStore: (() -> Unit)? = null
+    ): ApiResult<AuthorizationSnapshot> {
         val epoch = sessionEpoch.get()
         val seq = nextRequestSequence()
         return when (val result = api.signInWithEmail(email, password)) {
-            is ApiResult.Success -> store(result.value, epoch, seq)
+            is ApiResult.Success -> {
+                beforeStore?.invoke()
+                store(result.value, epoch, seq)
+            }
             is ApiResult.HttpError -> result
             is ApiResult.NetworkError -> result
             is ApiResult.InvalidResponse -> result

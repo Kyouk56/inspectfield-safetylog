@@ -357,12 +357,16 @@ class AuthRepository(
                 // signed decision. If the server cannot verify the session, do not leave an
                 // unverified session pretending to be signed in.
                 if (ServerAuthorization.isConfigured && authorizationRepository != null) {
-                    when (val result = authorizationRepository.exchange(googleIdToken, rawNonce)) {
+                    when (val result = authorizationRepository.exchange(
+                        googleIdToken,
+                        rawNonce,
+                        // Reset the previous account's billing/sync state only after the server
+                        // verified this account and BEFORE the snapshot is stored / the
+                        // onSnapshotStored hook queries Play: failed sign-ins never reset, and
+                        // the old account's pending Play work is cleared before any query.
+                        beforeStore = { resetAccountStateForSignIn(userEmail) }
+                    )) {
                         is ApiResult.Success -> {
-                            // Reset only AFTER the server verified the account and BEFORE
-                            // publishing it: a failed sign-in must never wipe the currently
-                            // persisted account's billing/roster/sync state.
-                            resetAccountStateForSignIn(userEmail)
                             val authoritativeRole = result.value.role
                             val updated = user.copy(role = authoritativeRole)
                             secureStorage.saveUser(updated)
@@ -433,12 +437,14 @@ class AuthRepository(
                 if (password.isNullOrBlank()) {
                     return@withContext AuthResult.Error("Inspector password is required.")
                 }
-                return@withContext when (val result = authorizationRepository.signInWithEmail(resolvedEmail, password)) {
+                return@withContext when (val result = authorizationRepository.signInWithEmail(
+                    resolvedEmail,
+                    password,
+                    beforeStore = { resetAccountStateForSignIn(resolvedEmail) }
+                )) {
                     is ApiResult.Success -> {
-                        // Reset only after the server validated the password and before
-                        // publishing the new account: a failed sign-in must never wipe the
-                        // still-persisted previous account's billing/roster/sync state.
-                        resetAccountStateForSignIn(resolvedEmail)
+                        // The state reset already ran in beforeStore (success-only, before
+                        // store/hook/publish); nothing else to reset here.
                         val snapshot = result.value
                         val local = createSandboxUser(
                             displayName = resolvedName,

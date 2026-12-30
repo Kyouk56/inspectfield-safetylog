@@ -101,6 +101,13 @@ export const MAX_ADDED_EPOCH_MS = 9_999_999_999_999;
  */
 export const MAX_TEAM_SNAPSHOT_BYTES = 16 * 1024;
 
+/**
+ * Cloudflare Workers KV get() minimum cacheTtl (caching cannot be disabled). Used on sensitive
+ * reads to keep the cross-colo staleness window as small as the platform allows; KV is still
+ * eventually consistent (strong consistency would need a Durable Object).
+ */
+export const KV_MIN_CACHE_TTL_SECONDS = 30;
+
 const textEncoder = new TextEncoder();
 
 export function utf8ByteLength(value: string): number {

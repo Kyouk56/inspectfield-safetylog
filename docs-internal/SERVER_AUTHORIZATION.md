@@ -161,17 +161,27 @@ Server-side hardening on these routes (all fail closed):
   `AUTH_RATE_LIMIT_WINDOW_SECONDS` default 60, clamped 10..3600, 429 + `Retry-After`). Every
   response — wildcard CORS and an `ALLOWED_ORIGINS` allowlist alike — carries
   `Access-Control-Expose-Headers: Retry-After` so browser clients can read the retry hint.
-  Limiter reads bypass the KV cache (`cacheTtl: 0`), `429`s never write, and a failed counter
+  Limiter reads use the documented minimum KV cache TTL (`cacheTtl: 30` — Workers KV cannot
+  disable caching and rejects lower values), `429`s never write, and a failed counter
   write fails open (the request proceeds) rather than turning sign-in into a 500. This KV
   limiter is best-effort (Workers KV is eventually consistent, per-colo and write-priced —
   free tier 1k writes/day); **Cloudflare WAF rate-limiting rules in front of the Worker are
   the primary control** and should target `/v1/auth/*` and `/v1/purchases/verify`.
-- `/v1/auth/email` also applies per-account login-failure backoff independent of IP: 5 failures
-  lock the account for 30s, 10 for 2m, 15 for 15m (`429 {error: "account_locked"}` +
-  `Retry-After`; applies equally to unknown emails so the response does not enumerate
-  accounts). Only failed attempts write the counter; a successful sign-in clears it. Once a
-  lock expires, the failure ladder resets, so one wrong password afterwards starts the counter
-  at 1 instead of immediately re-arming the 15-minute tier.
+- `/v1/auth/email` also applies per-account login-failure backoff independent of IP: failures
+  that cross 5 lock the account for 30s, 10 for 2m, 15 for 15m (`429 {error: "account_locked"}`
+  + `Retry-After`; applies equally to unknown emails so the response does not enumerate
+  accounts). Only failed attempts write the counter; a successful sign-in clears it. The
+  failure count accumulates across expired locks (so the 10- and 15-failure tiers are
+  reachable) — a single failure after an expired lock only advances the count and does not
+  re-lock until the next threshold is crossed. The KV record expires after 1h without failures
+  (`expirationTtl`), which is the idle reset.
+- KV consistency: per-account sensitive reads (credential, role, entitlement, team roster,
+  deletion tombstone/completion/pending, login failures, limiter counters) pass
+  `cacheTtl: 30`, the platform minimum. KV is still eventually consistent: a write can take
+  up to the cache/propagation window (tens of seconds) to be visible in another colo — e.g. a
+  password rotation, deletion or role change may be honored slightly later by a request served
+  from a different region. Strong consistency would require a Durable Object (or another
+  strongly consistent store).
 - `/v1/auth/exchange` returns `503 {error: "verification_unavailable"}` when Google's JWKS
   cannot be fetched/parsed (network error, non-2xx, no usable keys) — never a 500; malformed,
   badly signed, expired, wrong-audience/nonce tokens stay `401`. When Google returns an array
@@ -183,9 +193,13 @@ Server-side hardening on these routes (all fail closed):
   explicit per-owner scope argument (not used by the routes) keeps its hashed key. Effective
   snapshot role precedence is `OWNER_EMAILS` (always
   `OWNER`) → ACTIVE roster row role (promotion/demotion/deactivation in `PUT /v1/admin/team`
-  changes the next snapshot; an inactive member contributes no role) → inspector credential
+  changes the **next** snapshot; an inactive member contributes no role) → inspector credential
   role (email sign-in/refresh with no role KV entry; refresh uses the same credential-role
-  override as sign-in) → role KV. A roster `OWNER` row is rejected by the registry and clamped
+  override as sign-in) → role KV. Role, roster and entitlement changes are **not** retroactive:
+  an already-issued signed snapshot keeps its claims until its own `exp` (default 15 minutes,
+  `SNAPSHOT_TTL_SECONDS`); the next refresh or sign-in applies the change. Demoting a roster
+  manager or revoking an entitlement therefore has effect within one snapshot TTL. A roster
+  `OWNER` row is rejected by the registry and clamped
   to `USER` if poisoned into KV. `PUT /v1/admin/team` and `Registry.setTeam` reject duplicate
   emails (case-insensitive, `400 invalid_members`) and non-boolean `isActive` / non-string
   `id`/`name` values, so one account cannot appear twice with different roles. A MANAGER call
@@ -202,7 +216,11 @@ Server-side hardening on these routes (all fail closed):
 - `/v1/purchases/verify` expects the app to set Play `BillingFlowParams.setObfuscatedAccountId(sha256Hex(email.trim().toLowerCase()))`;
   a mismatch with Play's `obfuscatedExternalAccountId` is rejected as `Account mismatch`
   (legacy purchases without an account id are accepted). Recurring subscriptions carry Play's
-  `expiryTime` and `GRACE_PERIOD` state; cancel-at-period-end (`SUBSCRIPTION_STATE_CANCELED`
+  `expiryTime` and `GRACE_PERIOD` state. A recurring Play grant **requires a valid future
+  `expiryTime`**: a missing/unparseable expiry is reported as `503 verification_unavailable`
+  (`reason: "Subscription expiry missing"`, no writes, no binding) and a past expiry as
+  `402 not_entitled`, so a Play subscription can never become an admin-style perpetual tier
+  (no-expiry recurring records come only from `POST /v1/admin/entitlement`); cancel-at-period-end (`SUBSCRIPTION_STATE_CANCELED`
   with a future expiry) stays entitled (`ACTIVE`) until Play's expiry, and paid access is
   dropped once that expiry passes.
 - `/v1/purchases/verify` token bindings store `{email, productId}` (legacy bare-email bindings
@@ -370,13 +388,21 @@ this route (with **Clear Local Data**); the policy text is maintained separately
   Response contains booleans/counts only, no PII:
   `{ ok: true, deleted: { credential, role, entitlement, rosterMember, bindings } }` where
   `bindings` is the number of removed bindings.
-- **Partial failure:** cleanup is a sequence of KV operations and is not atomic. The tombstone
-  is written first; if a sweep fails the route returns a 5xx and no completion marker is
-  written. Retrying with the same snapshot sees the tombstone epoch but a non-matching
-  completion marker, finishes the remaining deletes under that same tombstone epoch (never
-  advancing it) and then writes the completion marker; only after that does a repeat become the
-  no-op above. A new deletion of a re-created account (snapshot `authTime > tombstone`) advances
-  the tombstone monotonically and rewrites the completion marker for the new epoch.
+- **Partial failure and pending marker:** cleanup is a sequence of KV operations and is not
+  atomic. The tombstone and a pending marker `deleted_pending:<emailHash>` = `{deletedAt,
+  authTime}` (the tombstone epoch and the initiating snapshot's authTime) are written first; if
+  a sweep fails the route returns a 5xx and no completion marker is written. Retrying with the
+  **same** snapshot (tombstone and pending match its authTime) finishes the remaining deletes
+  under that same tombstone epoch (never advancing it), then writes the completion marker and
+  clears the pending marker. A fresh sign-in after the partial failure cancels the pending
+  sweep (the pending marker is cleared unconditionally whenever a deletion tombstone exists),
+  so an old pre-deletion snapshot can never resume the sweep over the re-created account: its
+  repeat finds no matching pending marker and returns the idempotent no-op above. A new deletion
+  of a re-created account (snapshot `authTime > tombstone`) advances the tombstone
+  monotonically and writes a new pending marker for the new epoch.
+- **Credential revocation ordering:** `DELETE /v1/admin/credential` writes its monotonic
+  tombstone before deleting the credential and resetting the role, so a failure mid-way never
+  leaves old snapshots valid; the retry is idempotent.
 
 ## Offline behavior
 

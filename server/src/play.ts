@@ -209,6 +209,15 @@ export async function verifyPlayPurchase(
       return { entitled: false, tier: null, reason: "Account mismatch", code: "account_mismatch", accountMismatch: true };
     }
     const expiresAtMs = latestExpiryMs(matching);
+    // A Play recurring grant always needs a valid expiry: without one it would look like an
+    // admin-granted perpetual tier. Missing/unparseable expiry is our inability to read the
+    // purchase (503, no writes); a past expiry is a lapsed verdict (not_entitled).
+    if (expiresAtMs === undefined) {
+      return { entitled: false, tier: null, reason: "Subscription expiry missing" };
+    }
+    if (expiresAtMs <= Date.now()) {
+      return { entitled: false, tier: null, reason: "Subscription is not active", code: "not_entitled" };
+    }
     const paymentStatus = playPaymentStatus(purchase.subscriptionState, expiresAtMs);
     if (!paymentStatus) {
       return { entitled: false, tier: null, reason: "Subscription is not active", code: "not_entitled" };

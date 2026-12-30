@@ -120,7 +120,10 @@ the current time.
 Effective role precedence in issued snapshots: `OWNER_EMAILS` always yields `OWNER`; otherwise
 an ACTIVE team roster row for the email yields its role (promoting/demoting/removing/deactivating
 a roster member changes the next snapshot); otherwise an inspector credential role; otherwise the
-role KV. A poisoned roster `OWNER` row is clamped to `USER`. `PUT /v1/admin/team` by a MANAGER
+role KV. Role, roster and entitlement changes are **not retroactive**: an already-issued signed
+snapshot keeps its claims until its own `exp` (default 15 minutes), so a demotion or entitlement
+revocation takes effect on the next refresh/sign-in within one snapshot TTL. A poisoned roster
+`OWNER` row is clamped to `USER`. `PUT /v1/admin/team` by a MANAGER
 returns `403 admin_role_forbidden` when the payload adds an `ACCOUNT_ADMIN` row or drops,
 demotes or disables an existing one.
 
@@ -148,7 +151,8 @@ demotes or disables an existing one.
 - `503` `{error: "verification_unavailable", reason}` — no verdict could be reached about the
   purchase. Either our configuration is unavailable/broken (`Play verification is not
   configured`, `Unknown product id`, malformed or invalid service account, blank/malformed
-  `ANDROID_PACKAGE`), or verification
+  `ANDROID_PACKAGE`, or `Subscription expiry missing` — a recurring Play grant without a valid
+  future `expiryTime` is never granted), or verification
   threw (`reason: "Play verification unavailable"`: unusable private key, Google OAuth token
   failure, Play 401/403/5xx after the single token retry, network error). Never modifies the
   stored entitlement and never binds the token.
@@ -191,15 +195,24 @@ demotes or disables an existing one.
 ### Rate limiting
 
 The KV limiter in the Worker is best-effort only: Workers KV is eventually consistent,
-per-colo and write-priced (free tier 1k writes/day). Limiter reads bypass the KV cache
-(`cacheTtl: 0`); `429` responses do not write; a failed counter write fails open so a KV
-write quota/outage cannot lock every sign-in out. **Cloudflare WAF rate-limiting rules in
-front of the Worker are the primary control** and should be configured on `/v1/auth/*` and
-`/v1/purchases/verify`. Per-account email login backoff (independent of IP): 5 failures
-lock the account for 30s, 10 for 2m, 15 for 15m (`429 {error: "account_locked"}` +
-`Retry-After`); only failed attempts write KV, and a successful sign-in clears the counter.
-An expired lock resets the ladder, so one wrong password afterwards counts as failure 1 rather
-than re-arming the 15-minute lock.
+per-colo and write-priced (free tier 1k writes/day). Reads use the documented minimum KV cache
+TTL (`cacheTtl: 30` — KV cannot disable caching and rejects lower values); `429` responses do
+not write; a failed counter write fails open so a KV write quota/outage cannot lock every
+sign-in out. **Cloudflare WAF rate-limiting rules in front of the Worker are the primary
+control** and should be configured on `/v1/auth/*` and `/v1/purchases/verify`. Per-account
+email login backoff (independent of IP): failures crossing 5 lock the account for 30s, 10 for
+2m, 15 for 15m (`429 {error: "account_locked"}` + `Retry-After`); only failed attempts write
+KV, and a successful sign-in clears the counter. The failure count accumulates across expired
+locks so the 10- and 15-failure tiers are reachable; one failure after an expired lock only
+advances the count without re-locking until the next threshold, and the record's 1h idle
+`expirationTtl` is the reset.
+
+KV consistency: sensitive per-account reads (credential, role, entitlement, team roster,
+deletion tombstone/completion/pending, login failures, limiter counters) pass `cacheTtl: 30`,
+the platform minimum. KV is still eventually consistent — a write can take up to the cache /
+propagation window (tens of seconds) to be visible in another colo, so a rotation, deletion or
+role change may be honored slightly later by a request served elsewhere. Strong consistency
+would need a Durable Object.
 
 ### Account deletion
 
@@ -220,12 +233,17 @@ re-provisions the credential) gets `authTime = max(now, tombstone + 1)` and star
 `USER`/`FREE` account, while pre-deletion snapshots stay rejected until the tombstone expires.
 `DELETE /v1/admin/credential` writes the same monotonic tombstone (`max(now, previous + 1)`,
 invalidating all snapshots for the email, Google-subject included, even a same-second fresh
-sign-in landed at tombstone + 1). Cleanup is non-atomic: the tombstone is written first, a
-mid-sweep failure returns 5xx and a retry with the same snapshot finishes the sweeps under the
-same tombstone epoch, then writes `deleted_done:<emailHash>`; a repeat with a snapshot whose
-`authTime <= tombstone` after completion makes no account-state writes (the delete rate-limit
-bucket is still updated first, so spamming can 429) and returns zero counts (so an old token
-cannot wipe a re-created account or move the tombstone). The monotonic
+sign-in landed at tombstone + 1), and the tombstone is written **before** the credential delete
+and role reset so a mid-way failure never leaves old snapshots valid (retry is idempotent).
+Cleanup of an account is non-atomic: the tombstone and a pending marker
+`deleted_pending:<emailHash>` = `{deletedAt, authTime}` are written first; a mid-sweep failure
+returns 5xx, and a retry with the same snapshot (matching pending authTime) finishes the sweeps
+under the same tombstone epoch, writes `deleted_done:<emailHash>` and clears the pending
+marker. A fresh sign-in after a partial failure clears the pending marker (cancelling the
+sweep), so an old pre-deletion snapshot's repeat finds no matching pending marker and returns
+zero counts without touching the re-created account. A repeat with a snapshot whose `authTime
+<= tombstone` after completion likewise makes no account-state writes (the delete rate-limit
+bucket is still updated first, so spamming can 429) and returns zero counts. The monotonic
 `cred_seq:<emailHash>` key is retained so re-provisioned credentials never reuse a
 `sessionVersion`. OWNER-allowlisted accounts lose stored data but stay `OWNER` via
 `OWNER_EMAILS`. The Worker stores no company OAuth/config keys to clear. Response is
@@ -261,7 +279,11 @@ per-account failure backoff above bounds brute-force attempts.
   legacy purchases that carry no `obfuscatedExternalAccountId` are accepted. KV is eventually
   consistent, so the binding is checked both before and after the Play round-trip, but two
   simultaneous first-time verifications of the same token can still both pass in different colos.
-- Recurring subscriptions store Play's `expiryTime` and `GRACE_PERIOD` state. Cancel-at-period-end
+- Recurring subscriptions store Play's `expiryTime` and `GRACE_PERIOD` state. A recurring Play
+  grant **requires a valid future `expiryTime`**: a missing/unparseable expiry returns `503
+  verification_unavailable` (`Subscription expiry missing`, no writes/binding) and a past expiry
+  `402 not_entitled`, so a Play subscription can never become a perpetual tier (no-expiry
+  recurring records come only from `POST /v1/admin/entitlement`). Cancel-at-period-end
   (Play `SUBSCRIPTION_STATE_CANCELED` with a future `expiryTime`) stays entitled
   (`paymentStatus: ACTIVE`) until that expiry; once it passes (or a re-verification reports the
   subscription is no longer active) the snapshot drops to `effectiveTier: FREE` (or `AD_FREE`

@@ -71,9 +71,10 @@ async function googleKeys(force = false): Promise<Map<string, Jwk>> {
     headers: { "User-Agent": "safetylog-auth-worker/1.0" },
   };
   if (force) {
-    // Bypass the edge cache so a key rotation is visible immediately.
+    // Bypass the edge cache so a key rotation is visible immediately. cf.cacheTtl's documented
+    // minimum is 30s (0 is out of range); cache: "no-store" is what bypasses the cache.
     init.cache = "no-store";
-    init.cf = { cacheTtl: 0 };
+    init.cf = { cacheTtl: 30 };
   } else {
     init.cf = { cacheTtl: jwksEdgeCacheTtlSeconds };
   }

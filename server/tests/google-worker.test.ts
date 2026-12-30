@@ -262,7 +262,7 @@ test("JWKS cache honours Cache-Control max-age and throttles forced refreshes", 
     assert.equal((await verifyGoogleIdToken(tokenB, "web-client-id")).subject, "google-sub-123");
     assert.equal(mock.calls.length, 2);
     assert.equal(mock.calls[1]?.init?.cache, "no-store");
-    assert.equal(mock.calls[1]?.init?.cf?.cacheTtl, 0);
+    assert.equal(mock.calls[1]?.init?.cf?.cacheTtl, 30);
 
     // Second unknown kid inside the 60s throttle window reuses the cache instead of refetching.
     const tokenC = await signToken(keyB.privateKey, RS256("kid-c"), googleClaims());

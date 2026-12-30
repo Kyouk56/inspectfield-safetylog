@@ -1,5 +1,5 @@
 import { bytesToBase64Url, base64UrlToBytes } from "./base64";
-import { UserRole, USER_ROLES } from "./types";
+import { KV_MIN_CACHE_TTL_SECONDS, UserRole, USER_ROLES } from "./types";
 
 /**
  * Server-side inspector credentials. Passwords are stored as PBKDF2-SHA256 hashes with a
@@ -35,7 +35,7 @@ async function sequenceKey(email: string): Promise<string> {
 }
 
 async function storedSequence(kv: KVNamespace, email: string): Promise<number> {
-  const raw = await kv.get(await sequenceKey(email));
+  const raw = await kv.get(await sequenceKey(email), { cacheTtl: KV_MIN_CACHE_TTL_SECONDS });
   if (raw === null) return 0;
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) return 0;
@@ -54,7 +54,7 @@ async function deriveHash(password: string, salt: Uint8Array): Promise<string> {
 }
 
 export async function getCredential(kv: KVNamespace, email: string): Promise<CredentialRecord | null> {
-  const raw = await kv.get(await emailKey(email));
+  const raw = await kv.get(await emailKey(email), { cacheTtl: KV_MIN_CACHE_TTL_SECONDS });
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<CredentialRecord>;

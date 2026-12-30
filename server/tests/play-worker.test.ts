@@ -93,7 +93,7 @@ test("Play subscriptionsv2 accepts matching productId in lineItems", async () =>
     }
     return new Response(JSON.stringify({
       subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
-      lineItems: [{ productId: "safetylog_pro_monthly_99" }],
+      lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2030-01-01T00:00:00.000Z" }],
     }), {
       status: 200,
       headers: { "Content-Type": "application/json" },
@@ -194,19 +194,39 @@ test("Play subscriptionsv2 maps ACTIVE and IN_GRACE_PERIOD and reads the matchin
       endedMock.restore();
     }
 
-    // A line item without a usable expiryTime leaves expiresAtMs undefined rather than NaN.
-    const noExpiryMock = mockPlay({
+    // A recurring Play grant without a usable expiryTime is fail-closed (never a perpetual tier):
+    // unavailable-style result with no verdict code so the server reports 503 and writes nothing.
+    for (const lineItem of [
+      { productId: "safetylog_pro_monthly_99" },
+      { productId: "safetylog_pro_monthly_99", expiryTime: "not-a-date" },
+    ]) {
+      const noExpiryMock = mockPlay({
+        purchase: { subscriptionState: "SUBSCRIPTION_STATE_ACTIVE", lineItems: [lineItem] },
+      });
+      try {
+        const noExpiry = await verifyPlayPurchase(makeServiceAccount(), "com.safetylog.inspection.app", "tok-no-expiry", "safetylog_pro_monthly_99");
+        assert.equal(noExpiry.entitled, false, JSON.stringify(lineItem));
+        assert.equal(noExpiry.code, undefined, "missing expiry is unavailable, not a lapse verdict");
+        assert.match(noExpiry.reason ?? "", /expiry/i);
+        assert.equal(noExpiry.expiresAtMs, undefined);
+      } finally {
+        noExpiryMock.restore();
+      }
+    }
+
+    // An ACTIVE state whose expiryTime is already in the past is a lapsed verdict.
+    const pastActiveMock = mockPlay({
       purchase: {
         subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
-        lineItems: [{ productId: "safetylog_pro_monthly_99" }],
+        lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2020-01-01T00:00:00.000Z" }],
       },
     });
     try {
-      const noExpiry = await verifyPlayPurchase(makeServiceAccount(), "com.safetylog.inspection.app", "tok-no-expiry", "safetylog_pro_monthly_99");
-      assert.equal(noExpiry.entitled, true);
-      assert.equal(noExpiry.expiresAtMs, undefined);
+      const pastActive = await verifyPlayPurchase(makeServiceAccount(), "com.safetylog.inspection.app", "tok-past-active", "safetylog_pro_monthly_99");
+      assert.equal(pastActive.entitled, false);
+      assert.equal(pastActive.code, "not_entitled");
     } finally {
-      noExpiryMock.restore();
+      pastActiveMock.restore();
     }
   } finally {
     mock.restore();
@@ -305,7 +325,7 @@ test("Play verification rejects an obfuscatedAccountId that does not match the c
   const matchMock = mockPlay({
     purchase: {
       subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
-      lineItems: [{ productId: "safetylog_pro_monthly_99" }],
+      lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2030-01-01T00:00:00.000Z" }],
       externalAccountIdentifiers: { obfuscatedExternalAccountId: expected },
     },
   });
@@ -321,7 +341,7 @@ test("Play verification rejects an obfuscatedAccountId that does not match the c
   const legacyMock = mockPlay({
     purchase: {
       subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
-      lineItems: [{ productId: "safetylog_pro_monthly_99" }],
+      lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2030-01-01T00:00:00.000Z" }],
     },
   });
   try {
@@ -352,7 +372,7 @@ test("Play 401 on a cached access token clears it and retries once with a fresh 
   const mock = mockPlay({
     purchase: {
       subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
-      lineItems: [{ productId: "safetylog_pro_monthly_99" }],
+      lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2030-01-01T00:00:00.000Z" }],
     },
     playResponses: [
       { status: 200 },

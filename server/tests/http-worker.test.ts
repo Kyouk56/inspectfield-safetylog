@@ -278,7 +278,7 @@ test("/v1/purchases/verify blocks cross-account replay and protects active Pro f
     return new Response(JSON.stringify({
       purchaseState: 0,
       subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
-      lineItems: [{ productId: "safetylog_pro_monthly_99" }],
+      lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2030-01-01T00:00:00.000Z" }],
     }), { status: 200 });
   }) as typeof fetch;
 
@@ -1183,7 +1183,7 @@ test("/v1/purchases/verify re-checks the token binding after Play verification",
     }
     return new Response(JSON.stringify({
       subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
-      lineItems: [{ productId: "safetylog_pro_monthly_99" }],
+      lineItems: [{ productId: "safetylog_pro_monthly_99", expiryTime: "2030-01-01T00:00:00.000Z" }],
     }), { status: 200 });
   }) as typeof fetch;
   resetPlayAccessTokenCache();
@@ -2244,7 +2244,7 @@ test("rate limiter reads bypass the KV cache and failed counter writes fail open
   assert.equal(ok.status, 200);
   const limiterReads = getOptions.filter((entry) => entry.key.startsWith("auth_rate:") || entry.key.startsWith("login_fail:"));
   assert.ok(limiterReads.length > 0);
-  for (const read of limiterReads) assert.deepEqual(read.options, { cacheTtl: 0 }, read.key);
+  for (const read of limiterReads) assert.deepEqual(read.options, { cacheTtl: 30 }, read.key);
 
   // KV write quota exhausted: auth still succeeds (fail open) instead of 500.
   failWrites = true;
@@ -2831,7 +2831,7 @@ test("credential sessionVersion stays monotonic across account deletion and re-p
   assert.equal((await readSnapshot((await signIn3.json() as { snapshot: string }).snapshot, env))?.sessionVersion, 3);
 });
 
-test("an expired login lockout resets the failure ladder instead of re-locking on one failure", async () => {
+test("login failure lockout ladder reaches the 10- and 15-failure tiers and does not re-lock on a single post-expiry failure", async () => {
   const { kv } = storeKv();
   const env: Env = {
     ...makeEnv(kv, "owner@example.com"),
@@ -2841,26 +2841,62 @@ test("an expired login lockout resets the failure ladder instead of re-locking o
   await setCredential(kv, "victim@example.com", "password1234", "USER");
   const failureKey = `login_fail:${await digestHex("victim@example.com")}`;
   const now = Math.floor(Date.now() / 1000);
-  await kv.put(failureKey, JSON.stringify({ failures: 15, lockedUntil: now - 1 }));
   const attempt = (password: string) =>
     req(env, "/v1/auth/email", "POST", { email: "victim@example.com", password }, undefined, { "CF-Connecting-IP": "203.0.113.97" });
+  const readRecord = async () =>
+    JSON.parse((await kv.get(failureKey)) ?? "null") as { failures: number; lockedUntil: number } | null;
+  const expireLock = async (failures: number) => {
+    await kv.put(failureKey, JSON.stringify({ failures, lockedUntil: Math.floor(Date.now() / 1000) - 1 }));
+  };
 
-  // The expired lock does not block, and one wrong password starts the counter at 1 (no re-lock).
-  const wrong = await attempt("wrong-password");
-  assert.equal(wrong.status, 401);
-  const stored = JSON.parse((await kv.get(failureKey)) ?? "null") as { failures: number; lockedUntil: number };
-  assert.equal(stored.failures, 1);
-  assert.equal(stored.lockedUntil, 0);
+  // 5 failures arm the 30s lock.
+  for (let i = 0; i < 5; i += 1) assert.equal((await attempt("wrong-password")).status, 401);
+  const tier5 = await readRecord();
+  assert.equal(tier5?.failures, 5);
+  assert.ok((tier5?.lockedUntil ?? 0) > now);
+  const lock5 = await attempt("password1234");
+  assert.equal(lock5.status, 429);
+  assert.ok(Number(lock5.headers.get("Retry-After")) <= 30);
 
-  // A correct password right after still succeeds and clears the counter.
+  // After the lock expires, one more failure accumulates (6) without re-locking (between tiers).
+  await expireLock(5);
+  assert.equal((await attempt("wrong-password")).status, 401);
+  const afterSix = await readRecord();
+  assert.equal(afterSix?.failures, 6);
+  assert.equal(afterSix?.lockedUntil, 0, "a single failure after an expired lock does not re-lock");
+  for (let failures = 7; failures <= 9; failures += 1) {
+    assert.equal((await attempt("wrong-password")).status, 401);
+    assert.equal((await readRecord())?.lockedUntil, 0);
+  }
+
+  // The 10th failure arms the 2m lock.
+  assert.equal((await attempt("wrong-password")).status, 401);
+  const tier10 = await readRecord();
+  assert.equal(tier10?.failures, 10);
+  assert.ok((tier10?.lockedUntil ?? 0) > Math.floor(Date.now() / 1000) + 30, "10 failures lock for 2m");
+  const lock10 = await attempt("password1234");
+  assert.equal(lock10.status, 429);
+  const retry10 = Number(lock10.headers.get("Retry-After"));
+  assert.ok(retry10 > 30 && retry10 <= 120, `expected 2m-tier Retry-After, got ${retry10}`);
+
+  // After expiry, failures 11..14 do not lock; the 15th arms the 15m lock.
+  await expireLock(10);
+  for (let failures = 11; failures <= 14; failures += 1) {
+    assert.equal((await attempt("wrong-password")).status, 401);
+    assert.equal((await readRecord())?.lockedUntil, 0);
+  }
+  assert.equal((await attempt("wrong-password")).status, 401);
+  const tier15 = await readRecord();
+  assert.equal(tier15?.failures, 15);
+  const lock15 = await attempt("password1234");
+  assert.equal(lock15.status, 429);
+  const retry15 = Number(lock15.headers.get("Retry-After"));
+  assert.ok(retry15 > 120 && retry15 <= 900, `expected 15m-tier Retry-After, got ${retry15}`);
+
+  // A successful sign-in (within the failure TTL) clears the counter.
+  await expireLock(15);
   assert.equal((await attempt("password1234")).status, 200);
   assert.equal(await kv.get(failureKey), null);
-
-  // While a lock is still active it keeps returning 429.
-  await kv.put(failureKey, JSON.stringify({ failures: 5, lockedUntil: now + 30 }));
-  const locked = await attempt("password1234");
-  assert.equal(locked.status, 429);
-  assert.ok(Number(locked.headers.get("Retry-After")) >= 1);
 });
 
 test("/v1/auth/refresh keeps the credential role when no role KV entry exists", async () => {
@@ -3120,6 +3156,8 @@ test("a deletion that fails mid-sweep keeps its tombstone and a retry completes 
   assert.ok(store.has(tombstoneKey), "tombstone was written before the sweeps");
   const completionKey = `deleted_done:${await digestHex("tech@example.com")}`;
   assert.equal(store.has(completionKey), false);
+  const pendingKey = `deleted_pending:${await digestHex("tech@example.com")}`;
+  assert.ok(store.has(pendingKey), "pending marker records the in-flight deletion");
 
   const retry = await req(env, "/v1/account", "DELETE", undefined, snapshot, { "CF-Connecting-IP": "203.0.113.114" });
   assert.equal(retry.status, 200);
@@ -3128,6 +3166,7 @@ test("a deletion that fails mid-sweep keeps its tombstone and a retry completes 
   assert.equal(retryBody.deleted.entitlement, true, "the retry finishes the remaining sweep");
   assert.equal(retryBody.deleted.credential, false, "already deleted by the first attempt");
   assert.equal(await store.get(completionKey), store.get(tombstoneKey), "completion marks that tombstone epoch");
+  assert.equal(store.has(pendingKey), false, "completion clears the pending marker");
 
   const repeat = await req(env, "/v1/account", "DELETE", undefined, snapshot, { "CF-Connecting-IP": "203.0.113.114" });
   assert.equal(repeat.status, 200);
@@ -3187,5 +3226,226 @@ test("a same-second credential delete advances the tombstone past a tombstone+1 
     const res = await req(env, path, method, undefined, token, { "CF-Connecting-IP": "203.0.113.116" });
     assert.equal(res.status, 401, `${method} ${path}`);
     assert.equal((await res.json() as { error: string }).error, "account_deleted");
+  }
+});
+
+test("a fresh sign-in cancels a pending partial deletion so an old snapshot cannot resume it over the new account", async () => {
+  const store = new Map<string, string>();
+  let failEntitlementDelete = true;
+  const kv = {
+    get: async (key: string) => store.get(key) ?? null,
+    put: async (key: string, value: string) => { store.set(key, value); },
+    delete: async (key: string) => {
+      if (failEntitlementDelete && key.startsWith("entitlement:")) {
+        failEntitlementDelete = false;
+        throw new Error("transient KV failure");
+      }
+      store.delete(key);
+    },
+    list: async (options?: { prefix?: string | null }) => {
+      const prefix = options?.prefix ?? "";
+      const keys = [...store.keys()].filter((key) => key.startsWith(prefix)).sort().map((name) => ({ name }));
+      return { list_complete: true, keys, cacheStatus: null };
+    },
+  } as unknown as KVNamespace;
+  const env = makeEnv(kv, "owner@example.com");
+  const registry = new Registry(kv, ["owner@example.com"]);
+  await setCredential(kv, "tech@example.com", "password1234", "USER");
+  await registry.setRole("tech@example.com", "MANAGER", "owner@example.com");
+  await registry.setEntitlement("tech@example.com", { tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 2 }, "owner");
+  const signIn = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "password1234" }, undefined, { "CF-Connecting-IP": "203.0.113.117" });
+  assert.equal(signIn.status, 200);
+  const oldSnapshot = (await signIn.json() as { snapshot: string }).snapshot;
+
+  const first = await req(env, "/v1/account", "DELETE", undefined, oldSnapshot, { "CF-Connecting-IP": "203.0.113.117" });
+  assert.equal(first.status, 500);
+  const emailHash = await digestHex("tech@example.com");
+  const tombstoneKey = `deleted:${emailHash}`;
+  const pendingKey = `deleted_pending:${emailHash}`;
+  const tombstoneEpoch = store.get(tombstoneKey);
+  assert.ok(tombstoneEpoch !== undefined && store.has(pendingKey));
+
+  // A fresh Google sign-in re-creates the account and cancels the pending sweep.
+  resetGoogleJwksCache();
+  const fixture = await googleExchangeFixture();
+  const now = Math.floor(Date.now() / 1000);
+  try {
+    const nonce = "nonce-pending-cancel";
+    const exchange = await req(env, "/v1/auth/exchange", "POST", {
+      idToken: await fixture.sign({
+        iss: "https://accounts.google.com", aud: "web-client-id", sub: "google-tech",
+        email: "tech@example.com", email_verified: true, iat: now - 5, exp: now + 600, nonce,
+      }),
+      nonce,
+    });
+    assert.equal(exchange.status, 200);
+  } finally {
+    fixture.restore();
+    resetGoogleJwksCache();
+  }
+  assert.equal(store.has(pendingKey), false, "fresh sign-in clears the pending marker");
+
+  // The OWNER grants fresh state to the re-created account.
+  await registry.setRole("tech@example.com", "MANAGER", "owner@example.com");
+  await registry.setEntitlement("tech@example.com", { tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 9 }, "owner");
+
+  // The old pre-deletion snapshot retrying DELETE is a no-op and never wipes the fresh state.
+  const repeat = await req(env, "/v1/account", "DELETE", undefined, oldSnapshot, { "CF-Connecting-IP": "203.0.113.117" });
+  assert.equal(repeat.status, 200);
+  assert.deepEqual((await repeat.json() as { deleted: unknown }).deleted, {
+    credential: false, role: false, entitlement: false, rosterMember: false, bindings: 0,
+  });
+  assert.equal(store.get(tombstoneKey), tombstoneEpoch, "tombstone unchanged");
+  assert.equal(await registry.hasRoleEntry("tech@example.com"), true);
+  assert.deepEqual(await registry.entitlementFor("tech@example.com"), {
+    tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 9,
+  });
+});
+
+test("credential delete writes its tombstone before the destructive writes so a partial failure stays closed", async () => {
+  const store = new Map<string, string>();
+  let failRolePut = true;
+  const kv = {
+    get: async (key: string) => store.get(key) ?? null,
+    put: async (key: string, value: string) => {
+      if (failRolePut && key.startsWith("role:")) {
+        failRolePut = false;
+        throw new Error("transient KV failure");
+      }
+      store.set(key, value);
+    },
+    delete: async (key: string) => { store.delete(key); },
+    list: async (options?: { prefix?: string | null }) => {
+      const prefix = options?.prefix ?? "";
+      const keys = [...store.keys()].filter((key) => key.startsWith(prefix)).sort().map((name) => ({ name }));
+      return { list_complete: true, keys, cacheStatus: null };
+    },
+  } as unknown as KVNamespace;
+  const env = makeEnv(kv, "owner@example.com");
+  const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
+  await setCredential(kv, "tech@example.com", "password1234", "USER");
+  const googleSnapshot = await issueSnapshot(claims({
+    sub: "google-tech", email: "tech@example.com", role: "USER", authTime: Math.floor(Date.now() / 1000) - 10,
+  }), env);
+  assert.equal((await req(env, "/v1/me", "GET", undefined, googleSnapshot)).status, 200);
+
+  const failed = await req(env, "/v1/admin/credential", "DELETE", { email: "tech@example.com" }, ownerTok);
+  assert.equal(failed.status, 500);
+  assert.ok(store.has(`deleted:${await digestHex("tech@example.com")}`), "tombstone written before the destructive writes");
+  assert.equal(await getCredential(kv, "tech@example.com"), null);
+  const stale = await req(env, "/v1/me", "GET", undefined, googleSnapshot, { "CF-Connecting-IP": "203.0.113.118" });
+  assert.equal(stale.status, 401);
+  assert.equal((await stale.json() as { error: string }).error, "account_deleted");
+
+  const retried = await req(env, "/v1/admin/credential", "DELETE", { email: "tech@example.com" }, ownerTok);
+  assert.equal(retried.status, 200);
+  assert.equal(await new Registry(kv, ["owner@example.com"]).roleFor("tech@example.com"), "USER");
+  assert.ok(store.has(`deleted:${await digestHex("tech@example.com")}`));
+});
+
+test("sensitive KV reads use the documented minimum 30s cacheTtl", async () => {
+  const store = new Map<string, string>();
+  const seen: Array<{ key: string; options: unknown }> = [];
+  const kv = {
+    get: async (key: string, options?: unknown) => {
+      seen.push({ key, options });
+      return store.get(key) ?? null;
+    },
+    put: async (key: string, value: string) => { store.set(key, value); },
+    delete: async (key: string) => { store.delete(key); },
+    list: async (options?: { prefix?: string | null }) => {
+      const prefix = options?.prefix ?? "";
+      const keys = [...store.keys()].filter((key) => key.startsWith(prefix)).sort().map((name) => ({ name }));
+      return { list_complete: true, keys, cacheStatus: null };
+    },
+  } as unknown as KVNamespace;
+  const env = makeEnv(kv, "owner@example.com");
+  const registry = new Registry(kv, ["owner@example.com"]);
+  await setCredential(kv, "tech@example.com", "password1234", "MANAGER");
+  await registry.setRole("tech@example.com", "MANAGER", "owner@example.com");
+  await registry.setEntitlement("tech@example.com", { tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 2 }, "owner");
+  await registry.setTeam([{ id: "m1", email: "tech@example.com", name: "Tech", role: "MANAGER", isActive: true }]);
+  seen.length = 0;
+
+  const signIn = await req(env, "/v1/auth/email", "POST", { email: "tech@example.com", password: "password1234" }, undefined, { "CF-Connecting-IP": "203.0.113.119" });
+  assert.equal(signIn.status, 200);
+  const snapshot = (await signIn.json() as { snapshot: string }).snapshot;
+  assert.equal((await req(env, "/v1/me", "GET", undefined, snapshot)).status, 200);
+  assert.equal((await req(env, "/v1/auth/refresh", "POST", undefined, snapshot)).status, 200);
+
+  assert.ok(seen.length > 0);
+  for (const read of seen) {
+    assert.deepEqual(read.options, { cacheTtl: 30 }, read.key);
+  }
+  const prefixes = new Set(seen.map((read) => read.key.split(":")[0]));
+  for (const expected of ["auth_rate", "login_fail", "cred", "role", "entitlement", "team", "deleted"]) {
+    assert.ok(prefixes.has(expected), `expected a cached read of ${expected}:*`);
+  }
+});
+
+test("role and entitlement changes take effect on the next snapshot, not on already-issued ones", async () => {
+  const kv = fakeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const registry = new Registry(kv, ["owner@example.com"]);
+  await registry.setTeam([{ id: "m1", email: "member@example.com", name: "Member", role: "MANAGER", isActive: true }]);
+  await registry.setEntitlement("member@example.com", { tier: "INDIVIDUAL_PRO", paymentStatus: "ACTIVE", seats: 2 }, "owner");
+  const now = Math.floor(Date.now() / 1000);
+  const issued = await issueSnapshot(claims({
+    sub: "google-member", email: "member@example.com", role: "MANAGER", tier: "INDIVIDUAL_PRO",
+    effectiveTier: "INDIVIDUAL_PRO", authTime: now - 10,
+  }), env);
+
+  // Demote the roster role and revoke the entitlement server-side.
+  await registry.setTeam([{ id: "m1", email: "member@example.com", name: "Member", role: "USER", isActive: true }]);
+  await registry.deleteEntitlement("member@example.com");
+
+  // The already-issued snapshot keeps its signed claims until its own exp (documented design).
+  const me = await req(env, "/v1/me", "GET", undefined, issued);
+  assert.equal(me.status, 200);
+  const meBody = await me.json() as { role: string; tier: string };
+  assert.equal(meBody.role, "MANAGER");
+  assert.equal(meBody.tier, "INDIVIDUAL_PRO");
+
+  // A refresh rebuilds from the registry and applies both changes.
+  const refreshed = await req(env, "/v1/auth/refresh", "POST", undefined, issued);
+  assert.equal(refreshed.status, 200);
+  const body = await refreshed.json() as { role: string; tier: string; snapshot: string };
+  assert.equal(body.role, "USER");
+  assert.equal(body.tier, "FREE");
+  assert.equal((await readSnapshot(body.snapshot, env))?.effectiveTier, "FREE");
+});
+
+test("/v1/purchases/verify returns 503 and writes nothing when Play omits the subscription expiry", async () => {
+  const { kv, store } = storeKv();
+  const env: Env = { ...makeEnv(kv, "owner@example.com"), GOOGLE_SERVICE_ACCOUNT_JSON: serviceAccountJson() };
+  const registry = new Registry(kv, ["owner@example.com"]);
+  await registry.setEntitlement("buyer@example.com", { tier: "FREE", paymentStatus: "ACTIVE", seats: 3 }, "owner");
+  const userToken = await issueSnapshot(claims({
+    sub: "google-sub-21", email: "buyer@example.com", role: "USER", tier: "FREE", effectiveTier: "FREE",
+  }), env);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    if (String(input).includes("oauth2.googleapis.com/token")) {
+      return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+    }
+    return new Response(JSON.stringify({
+      subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+      lineItems: [{ productId: "safetylog_pro_monthly_99" }],
+    }), { status: 200 });
+  }) as typeof fetch;
+  resetPlayAccessTokenCache();
+  try {
+    const res = await req(env, "/v1/purchases/verify", "POST", {
+      purchaseToken: "tok-no-expiry", productId: "safetylog_pro_monthly_99",
+    }, userToken, { "CF-Connecting-IP": "203.0.113.120" });
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), { error: "verification_unavailable", reason: "Subscription expiry missing" });
+    assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+      tier: "FREE", paymentStatus: "ACTIVE", seats: 3,
+    });
+    assert.equal([...store.keys()].filter((key) => key.startsWith("purchase_token")).length, 0, "no binding written");
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetPlayAccessTokenCache();
   }
 });

@@ -6,6 +6,7 @@ import {
   MAX_TEAM_MEMBER_NAME_LENGTH,
   MAX_TEAM_MEMBERS,
   MAX_TEAM_SNAPSHOT_BYTES,
+  KV_MIN_CACHE_TTL_SECONDS,
   PAYMENT_STATUSES,
   SnapshotPayload,
   SUBSCRIPTION_TIERS,
@@ -100,7 +101,7 @@ export class Registry {
   }
 
   async hasRoleEntry(email: string): Promise<boolean> {
-    const raw = await this.kv.get(await this.key("role", email));
+    const raw = await this.kv.get(await this.key("role", email), { cacheTtl: KV_MIN_CACHE_TTL_SECONDS });
     return raw !== null;
   }
 
@@ -123,7 +124,7 @@ export class Registry {
 
   async roleFor(email: string): Promise<UserRole> {
     if (this.isOwner(email)) return "OWNER";
-    const raw = await this.kv.get(await this.key("role", email));
+    const raw = await this.kv.get(await this.key("role", email), { cacheTtl: KV_MIN_CACHE_TTL_SECONDS });
     if (!raw) return "USER";
     try {
       const parsed = JSON.parse(raw) as { role?: string };
@@ -136,7 +137,7 @@ export class Registry {
   }
 
   async entitlementFor(email: string): Promise<EntitlementClaim> {
-    const raw = await this.kv.get(await this.key("entitlement", email));
+    const raw = await this.kv.get(await this.key("entitlement", email), { cacheTtl: KV_MIN_CACHE_TTL_SECONDS });
     if (!raw) return { tier: "FREE", paymentStatus: "ACTIVE", seats: 1 };
     try {
       const parsed = JSON.parse(raw) as Partial<EntitlementClaim>;
@@ -164,10 +165,10 @@ export class Registry {
   }
 
   async getTeam(ownerEmail?: string): Promise<TeamMemberClaim[]> {
-    let raw = await this.kv.get(await this.teamScopeKey(ownerEmail));
+    let raw = await this.kv.get(await this.teamScopeKey(ownerEmail), { cacheTtl: KV_MIN_CACHE_TTL_SECONDS });
     if (raw === null && (ownerEmail ?? "").trim() === "") {
       // Legacy roster written under the old owner-set-hashed key.
-      raw = await this.kv.get(await this.legacyTeamScopeKey());
+      raw = await this.kv.get(await this.legacyTeamScopeKey(), { cacheTtl: KV_MIN_CACHE_TTL_SECONDS });
     }
     if (!raw) return [];
     try {
@@ -241,7 +242,7 @@ export class Registry {
   /** Deletes the role KV entry for an account; returns true when one existed. */
   async deleteRoleEntry(email: string): Promise<boolean> {
     const key = await this.key("role", email);
-    if ((await this.kv.get(key)) === null) return false;
+    if ((await this.kv.get(key, { cacheTtl: KV_MIN_CACHE_TTL_SECONDS })) === null) return false;
     await this.kv.delete(key);
     return true;
   }
@@ -249,7 +250,7 @@ export class Registry {
   /** Deletes the entitlement record (tier, seats, expiry and lifetime AD_FREE marker). */
   async deleteEntitlement(email: string): Promise<boolean> {
     const key = await this.key("entitlement", email);
-    if ((await this.kv.get(key)) === null) return false;
+    if ((await this.kv.get(key, { cacheTtl: KV_MIN_CACHE_TTL_SECONDS })) === null) return false;
     await this.kv.delete(key);
     return true;
   }
@@ -262,7 +263,7 @@ export class Registry {
     const target = email.trim().toLowerCase();
     let removed = false;
     for (const key of await listKvKeys(this.kv, "team:", 10)) {
-      const raw = await this.kv.get(key);
+      const raw = await this.kv.get(key, { cacheTtl: KV_MIN_CACHE_TTL_SECONDS });
       if (!raw) continue;
       let parsed: unknown;
       try {

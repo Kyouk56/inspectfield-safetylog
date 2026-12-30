@@ -102,5 +102,7 @@ concurrency cancellation per ref, and all actions pinned to commit SHAs:
 - **android-release** — same toolchain, generates an ephemeral CI keystore and an ephemeral
   RSA auth public key, plus structurally valid CI-only auth URL / AdMob env values (which
   override `gradle.properties`), then runs `validateReleaseConfig`, `assembleRelease` and
-  `bundleRelease` and asserts the APK and AAB exist, so signing, R8 and the Play AAB path are
-  exercised on every push.
+  `bundleRelease`. It asserts the APK and AAB exist, verifies the APK signature with
+  `apksigner verify --print-certs`, and checks `aapt2 dump badging` versionCode/versionName
+  against the values parsed from `app/build.gradle.kts`, so signing, R8 and the Play AAB path
+  are exercised on every push.

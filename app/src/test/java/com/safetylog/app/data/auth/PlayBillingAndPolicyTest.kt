@@ -103,6 +103,18 @@ class PlayBillingAndPolicyTest {
         assertTrue("Policy must disclose Google Play Billing", content.contains("Google Play In-App Billing"))
         assertTrue("Policy must disclose Account and Data Deletion", content.contains("Account and Data Deletion"))
         assertTrue("Policy must disclose the Clear Local Data option", content.contains("Clear Local Data"))
+        assertFalse(
+            "Policy must not claim signing in again clears the deletion marker (server retains it for 90 days)",
+            content.contains("clears the marker")
+        )
+        assertTrue(
+            "Policy must state the deletion marker is retained even if the user signs in again",
+            content.contains("retained for the full 90 days even if you sign in again")
+        )
+        assertTrue(
+            "Policy must state a fresh account session is issued after the retained marker",
+            content.contains("issued after the marker")
+        )
     }
 
     @Test
@@ -169,6 +181,18 @@ class PlayBillingAndPolicyTest {
         assertFalse(
             "Hosted HTML must not overclaim that all advertising SDK requests are disabled",
             htmlContent.contains("completely and permanently disables all AdMob")
+        )
+        assertFalse(
+            "Hosted HTML must not claim signing in again clears the deletion marker",
+            htmlContent.contains("clears the marker")
+        )
+        assertTrue(
+            "Hosted HTML must state the deletion marker is retained even if the user signs in again",
+            htmlContent.contains("retained for the full 90 days even if you sign in again")
+        )
+        assertTrue(
+            "Hosted HTML must state a fresh account session is issued after the retained marker",
+            htmlContent.contains("issued after the marker")
         )
     }
 

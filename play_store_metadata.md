@@ -62,9 +62,9 @@ Perform up to 5 inspections per calendar month free, or upgrade to SafetyLog Pro
 
 ---
 
-## 4. Release Notes / What's New (v1.0.24 - Build 27)
+## 4. Release Notes / What's New (v1.0.25 - Build 28)
 
-- Major reliability and security update: fixed missing buttons and locked actions across plans and roles
-- Safer billing restore, account sign-out cleanup, and in-app data clearing or account deletion
-- Reminders repeat when inspections become overdue; improved sync, export and offline behavior
-- More accurate PDF signatures, faster startup, and clearer privacy disclosures
+- Reliability and security hardening: fixed sign-in/session race conditions and purchase verification scoping
+- Inspection save resumes automatically after a verified upgrade; report export and preset switching fixed
+- Stronger account deletion and revocation protections; updated privacy disclosures
+- Role-gate and button fixes across team sync, paywall and settings screens

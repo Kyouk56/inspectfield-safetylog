@@ -320,8 +320,15 @@ internal fun SettingsCompanyOAuthCard(
                                 cloudDriveFolderName = cloudDriveNameInput,
                                 cloudDriveAutoBackup = cloudDriveAutoInput
                             )
-                            dashboardViewModel.saveCompanyOAuthConfig(newConfig)
-                            Toast.makeText(context, "Company OAuth configuration saved & activated!", Toast.LENGTH_SHORT).show()
+                            if (dashboardViewModel.saveCompanyOAuthConfig(newConfig)) {
+                                Toast.makeText(context, "Company OAuth configuration saved & activated!", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(
+                                    context,
+                                    "Could not save OAuth configuration: sign in and reconnect, or ask an Admin for access.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
                         },
                         enabled = canManageSettings,
                         modifier = Modifier.weight(1.3f).heightIn(min = 42.dp),
@@ -589,7 +596,7 @@ internal fun SettingsTeamRosterCard(
                                                 text = member.displayTitle, style = MaterialTheme.typography.titleSmall,
                                                 fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis
                                             )
-                                            if (member.name.isNotBlank()) {
+                                            if (member.email.isNotBlank() && member.name.isNotBlank()) {
                                                 Text(
                                                     text = member.email, style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis

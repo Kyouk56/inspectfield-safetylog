@@ -370,7 +370,7 @@ fun ProfileScreen(
                         }
                     } else {
                         Text(
-                            text = "Sign in with Google or your inspector work email to attach your verified identity to exported inspection reports. Nothing is saved on this device until you sign in.",
+                            text = "Sign in with Google or your inspector work email to link your verified identity to exported inspection reports. Your inspector profile is still saved locally on this device while you are signed out.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -535,14 +535,14 @@ fun ProfileScreen(
             onSelectTier = { tier, seats ->
                 if (!canMutate) return@PaywallBottomSheet false
                 // Direct tier grants are test-build simulations only; release purchases go
-                // through Play Billing (onLaunchBilling) and server verification.
+                // through Play Billing (onLaunchBilling) and server verification. The sheet
+                // closes itself only after a successful launch (failed launch keeps it open).
                 if (TestControls.isEnabled) {
                     billingRepository.setTier(tier)
                     if (tier == SubscriptionTier.ENTERPRISE) {
                         billingRepository.setEnterpriseSeats(seats)
                     }
                 }
-                showPaywall = false
                 true
             },
             onLaunchBilling = { act, tier, seats ->

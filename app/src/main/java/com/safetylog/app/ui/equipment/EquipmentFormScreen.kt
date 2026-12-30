@@ -482,14 +482,14 @@ fun EquipmentFormScreen(
             onSelectTier = { tier, seats ->
                 if (!canMutate) return@PaywallBottomSheet false
                 // Direct tier grants are test-build simulations only; release purchases go
-                // through Play Billing (onLaunchBilling) and server verification.
+                // through Play Billing (onLaunchBilling) and server verification. The sheet
+                // closes itself only after a successful launch (failed launch keeps it open).
                 if (TestControls.isEnabled) {
                     billingRepository.setTier(tier)
                     if (tier == SubscriptionTier.ENTERPRISE) {
                         billingRepository.setEnterpriseSeats(seats)
                     }
                 }
-                showPaywall = false
                 true
             },
             onLaunchBilling = { act, tier, seats ->

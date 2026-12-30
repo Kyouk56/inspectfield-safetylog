@@ -340,6 +340,7 @@ internal fun AssignedChecklistProtocolCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun AssignedReviewScheduleCard(
     uiState: EquipmentFormUiState,
@@ -656,9 +657,11 @@ internal fun AssignedReviewScheduleCard(
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold
                     )
-                    Row(
+                    // FlowRow wraps the long labeled chips instead of clipping them on narrow screens.
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         FilterChip(
                             selected = uiState.reminderLeadDays == 0,

@@ -52,4 +52,30 @@ class ReportRangeTest {
         assertEquals(0L, all.startMillis)
         assertEquals(now, all.endMillis)
     }
+
+    @Test
+    fun presetChangeResetsStaleGeneratingFlagAndPdfFile() {
+        val range = ReportViewModel.rangeForPreset(
+            ReportDatePreset.ALL_TIME,
+            20L,
+            TimeZone.getTimeZone("UTC")
+        )
+        val inFlight = ReportUiState(
+            startDateMillis = 1L,
+            endDateMillis = 2L,
+            selectedPreset = ReportDatePreset.THIS_MONTH,
+            isGeneratingPdf = true,
+            generatedPdfFile = java.io.File("stale.pdf"),
+            errorMessage = "old error"
+        )
+
+        val updated = ReportViewModel.stateForPreset(inFlight, ReportDatePreset.ALL_TIME, range)
+
+        assertEquals(ReportDatePreset.ALL_TIME, updated.selectedPreset)
+        assertEquals(0L, updated.startDateMillis)
+        assertEquals(20L, updated.endDateMillis)
+        org.junit.Assert.assertFalse("preset change must clear the stuck generating flag", updated.isGeneratingPdf)
+        org.junit.Assert.assertNull("preset change must drop the stale PDF", updated.generatedPdfFile)
+        org.junit.Assert.assertNull(updated.errorMessage)
+    }
 }

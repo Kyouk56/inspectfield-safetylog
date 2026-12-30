@@ -436,7 +436,7 @@ fun ReportsScreen(
                                 }
 
                                 OutlinedButton(
-                                    onClick = { viewPdf(context, pdfFile) },
+                                    onClick = { viewPdf(context, pdfFile, allowShareFallback = canShare) },
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(48.dp),
@@ -648,14 +648,14 @@ fun ReportsScreen(
             onSelectTier = { tier, seats ->
                 if (!canMutate) return@PaywallBottomSheet false
                 // Direct tier grants are test-build simulations only; release purchases go
-                // through Play Billing (onLaunchBilling) and server verification.
+                // through Play Billing (onLaunchBilling) and server verification. The sheet
+                // closes itself only after a successful launch (failed launch keeps it open).
                 if (TestControls.isEnabled) {
                     billingRepository.setTier(tier)
                     if (tier == SubscriptionTier.ENTERPRISE) {
                         billingRepository.setEnterpriseSeats(seats)
                     }
                 }
-                showPaywall = false
                 true
             },
             onLaunchBilling = { act, tier, seats ->
@@ -692,7 +692,7 @@ private fun sharePdf(context: Context, pdfFile: File) {
     }
 }
 
-private fun viewPdf(context: Context, pdfFile: File) {
+private fun viewPdf(context: Context, pdfFile: File, allowShareFallback: Boolean = true) {
     try {
         val authority = "${context.packageName}.fileprovider"
         val uri = FileProvider.getUriForFile(context, authority, pdfFile)
@@ -705,6 +705,12 @@ private fun viewPdf(context: Context, pdfFile: File) {
 
         context.startActivity(viewIntent)
     } catch (_: Exception) {
-        sharePdf(context, pdfFile)
+        // Sharing is a paid capability: a free user must not bypass the paywall via the
+        // view-failure fallback.
+        if (allowShareFallback) {
+            sharePdf(context, pdfFile)
+        } else {
+            Toast.makeText(context, "No PDF viewer available on this device", Toast.LENGTH_SHORT).show()
+        }
     }
 }

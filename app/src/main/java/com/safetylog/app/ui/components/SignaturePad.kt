@@ -56,8 +56,13 @@ fun SignaturePad(
     var currentSignaturePath by remember { mutableStateOf(existingSignaturePath?.takeIf { it.isNotBlank() }) }
     val hasExistingSignature = !existingSignaturePath.isNullOrBlank()
     LaunchedEffect(existingSignaturePath) {
-        if (existingSignaturePath.isNullOrBlank()) isConfirmed = false
-        currentSignaturePath = existingSignaturePath?.takeIf { it.isNotBlank() }
+        // A blank path means the host cleared/started redrawing: keep currentSignaturePath so
+        // the superseded file can still be deleted once a new capture succeeds.
+        if (existingSignaturePath.isNullOrBlank()) {
+            isConfirmed = false
+        } else {
+            currentSignaturePath = existingSignaturePath
+        }
     }
     val isCaptured = isConfirmed || hasExistingSignature
     var drawTrigger by remember { mutableLongStateOf(0L) }
@@ -224,6 +229,12 @@ fun SignaturePad(
                                 onDragStart = { offset ->
                                     isConfirmed = false
                                     captureGeneration++
+                                    // The previous capture is now superseded: clear the host's
+                                    // signature path immediately so Save cannot persist the old
+                                    // signature while the new stroke's async save is pending.
+                                    if (!currentSignaturePath.isNullOrBlank() || !existingSignaturePath.isNullOrBlank()) {
+                                        onSignatureCaptured("")
+                                    }
                                     val path = Path().apply { moveTo(offset.x, offset.y) }
                                     currentPath = path
                                     paths.add(path)

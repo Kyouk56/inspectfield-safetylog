@@ -578,13 +578,15 @@ class DashboardViewModel(
         return true
     }
 
-    fun saveCompanyOAuthConfig(config: CompanyOAuthConfig) {
-        if (!canMutate()) return
-        if (!uiState.value.userRole.canManageSettings) return
+    /** Returns false when refused by the mutation gate or role; callers must not toast success. */
+    fun saveCompanyOAuthConfig(config: CompanyOAuthConfig): Boolean {
+        if (!canMutate()) return false
+        if (!uiState.value.userRole.canManageSettings) return false
         // Webhook secrets are Keystore-encrypted before persistence; keep that work off Main.
         viewModelScope.launch(Dispatchers.IO) {
             billingRepository.saveCompanyOAuthConfig(config)
         }
+        return true
     }
 
     suspend fun addTeamMember(email: String, name: String, role: UserRole): Result<TeamMember> {

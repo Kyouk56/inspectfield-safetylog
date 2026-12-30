@@ -461,6 +461,7 @@ internal fun SettingsActionDialogs(
     // Per-dialog in-flight flags so a double-tap cannot fire concurrent roster writes.
     var addMemberSubmitting by remember(showAddMemberDialog) { mutableStateOf(false) }
     var editMemberSubmitting by remember(editingMember?.id) { mutableStateOf(false) }
+    var removeMemberSubmitting by remember(memberToRemove?.id) { mutableStateOf(false) }
 
     // Cancel Subscription Confirmation Dialog
     if (showCancelConfirmDialog) {
@@ -857,7 +858,7 @@ internal fun SettingsActionDialogs(
     // Remove Confirmation Dialog
     memberToRemove?.let { member ->
         AlertDialog(
-            onDismissRequest = onDismissMemberToRemove,
+            onDismissRequest = { if (!removeMemberSubmitting) onDismissMemberToRemove() },
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = StatusDeficient, modifier = Modifier.size(22.dp))
@@ -876,25 +877,47 @@ internal fun SettingsActionDialogs(
             confirmButton = {
                 Button(
                     onClick = {
+                        if (removeMemberSubmitting) return@Button
+                        removeMemberSubmitting = true
                         coroutineScope.launch {
-                            val res = dashboardViewModel.removeTeamMember(member.id)
-                            onDismissMemberToRemove()
-                            res.onSuccess {
-                                Toast.makeText(context, "Removed member and freed 1 seat", Toast.LENGTH_SHORT).show()
-                            }
-                            res.onFailure { err ->
-                                Toast.makeText(context, err.message ?: "Failed to remove member", Toast.LENGTH_SHORT).show()
+                            try {
+                                val res = dashboardViewModel.removeTeamMember(member.id)
+                                res.onSuccess {
+                                    removeMemberSubmitting = false
+                                    onDismissMemberToRemove()
+                                    Toast.makeText(context, "Removed member and freed 1 seat", Toast.LENGTH_SHORT).show()
+                                }
+                                res.onFailure { err ->
+                                    removeMemberSubmitting = false
+                                    onDismissMemberToRemove()
+                                    Toast.makeText(context, err.message ?: "Failed to remove member", Toast.LENGTH_SHORT).show()
+                                }
+                            } catch (e: Exception) {
+                                removeMemberSubmitting = false
+                                onDismissMemberToRemove()
+                                Toast.makeText(context, e.message ?: "Failed to remove member", Toast.LENGTH_SHORT).show()
                             }
                         }
                     },
+                    enabled = !removeMemberSubmitting,
                     colors = ButtonDefaults.buttonColors(containerColor = StatusDeficient),
                     shape = RoundedCornerShape(8.dp)
                 ) {
-                    Text("Remove User", fontWeight = FontWeight.Bold, color = Color.White)
+                    if (removeMemberSubmitting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Removing…", fontWeight = FontWeight.Bold, color = Color.White)
+                    } else {
+                        Text("Remove User", fontWeight = FontWeight.Bold, color = Color.White)
+                    }
                 }
             },
             dismissButton = {
-                OutlinedButton(onClick = onDismissMemberToRemove) {
+                OutlinedButton(onClick = onDismissMemberToRemove, enabled = !removeMemberSubmitting) {
                     Text("Cancel")
                 }
             }

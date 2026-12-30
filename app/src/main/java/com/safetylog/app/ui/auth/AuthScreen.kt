@@ -226,16 +226,13 @@ fun AuthScreen(
             canMutate = canMutate,
             onSelectTier = { tier, seats ->
                 if (!canMutate) return@PaywallBottomSheet false
+                // The sheet closes itself (onDismissRequest) only after a successful launch,
+                // so a failed Play launch keeps the sheet open with its error toast.
                 viewModel.setSubscriptionTier(tier, seats)
-                showPaywall = false
-                true
             },
             onLaunchBilling = { act, tier, seats ->
                 if (!canMutate) return@PaywallBottomSheet false
-                val launched = viewModel.launchBillingFlow(act, tier, seats)
-                // Keep the sheet open on failure; PaywallBottomSheet shows the unavailable toast.
-                if (launched) showPaywall = false
-                launched
+                viewModel.launchBillingFlow(act, tier, seats)
             },
             onCancelSubscription = {
                 if (canMutate) viewModel.cancelSubscription()
@@ -250,10 +247,7 @@ fun AuthScreen(
                 if (canMutate) viewModel.reactivateSubscription()
             },
             onUpgradeClicked = {
-                if (canMutate) {
-                    viewModel.reactivateSubscription()
-                    showPaywall = false
-                }
+                if (canMutate) viewModel.reactivateSubscription()
             }
         )
     }

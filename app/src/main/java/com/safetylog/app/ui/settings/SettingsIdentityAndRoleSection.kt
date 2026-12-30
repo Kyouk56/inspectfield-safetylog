@@ -13,6 +13,8 @@ import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -35,6 +37,8 @@ import com.safetylog.app.ui.dashboard.DashboardUiState
 import com.safetylog.app.ui.dashboard.DashboardViewModel
 import com.safetylog.app.ui.theme.*
 import com.safetylog.app.util.TestControls
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -169,7 +173,9 @@ internal fun SettingsDeveloperSandboxCard(
                                         if (isRestrictedOwner) {
                                             Toast.makeText(
                                                 context,
-                                                "Restricted: Owner authority is reserved exclusively for jdesrosiers88@gmail.com and hexenginelabs@gmail.com",
+                                                "Restricted: Owner authority is reserved exclusively for ${
+                                                    com.safetylog.app.data.auth.AuthorizationConfig.AUTHORIZED_OWNER_EMAILS.joinToString(" and ")
+                                                }",
                                                 Toast.LENGTH_LONG
                                             ).show()
                                         } else {
@@ -289,6 +295,17 @@ internal fun SettingsIdentityVaultCard(
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    // Real keystore self-test result so the status chip never claims "ACTIVE" when the
+    // Keystore is unavailable or the self-test failed.
+    val app = context.applicationContext as? com.safetylog.app.SafetyLogApp
+    val keystoreDiag by produceState<com.safetylog.app.data.auth.KeystoreDiagnostics?>(
+        initialValue = null,
+        key1 = app
+    ) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { app?.authRepository?.runKeystoreDiagnostics() }.getOrNull()
+        }
+    }
 
     // 3. Security, Hardware Keystore & Identity Protection
     Card(
@@ -348,15 +365,25 @@ internal fun SettingsIdentityVaultCard(
                     }
                 }
 
+                val selfTestFailed = keystoreDiag != null && keystoreDiag?.isFunctional == false
+                val vaultChipColor = when {
+                    selfTestFailed -> StatusDeficient
+                    keystoreDiag?.isFunctional == true -> Color(0xFF10B981)
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = Color(0xFF10B981).copy(alpha = 0.15f)
+                    color = vaultChipColor.copy(alpha = 0.15f)
                 ) {
                     Text(
-                        text = "AES-256 ACTIVE",
+                        text = when {
+                            selfTestFailed -> "SELF-TEST FAILED"
+                            keystoreDiag?.isFunctional == true -> "AES-256 ACTIVE"
+                            else -> "KEYSTORE NOT TESTED"
+                        },
                         fontSize = 10.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        color = Color(0xFF10B981),
+                        color = vaultChipColor,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,

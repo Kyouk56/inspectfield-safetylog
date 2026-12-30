@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.safetylog.app.data.BillingRepository
 import com.safetylog.app.data.auth.*
 import com.safetylog.app.data.dao.ProfileDao
+import com.safetylog.app.ui.components.PaywallPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -275,35 +276,85 @@ class AuthViewModel(
         signInWithCorporateSso(domain, officerName)
     }
 
-    fun setSubscriptionTier(tier: SubscriptionTier, seats: Int = 5) {
-        billingRepository?.setTier(tier)
+    /**
+     * App-level privileged-mutation gate (mirrors DashboardViewModel): with server authority
+     * enabled a valid signed snapshot AND connectivity are required; debug builds without a
+     * server keep the local fallback. Returns false if the app/session state is unavailable.
+     */
+    private fun canMutateNow(): Boolean {
+        val app = runCatching { com.safetylog.app.SafetyLogApp.instance }.getOrNull()
+        val authorization = app?.authorizationRepository
+        val signed = authorization?.snapshot?.value
+        return AuthorizationPolicy.privilegedActionAllowed(
+            serverConfigured = com.safetylog.app.util.ServerAuthorization.isConfigured,
+            hasSignedSnapshot = signed != null,
+            snapshotExpired = signed?.isExpired ?: true,
+            online = app?.networkMonitor?.isOnline?.value != false,
+            localFallbackAllowed = authorization?.allowsLocalFallback
+                ?: !com.safetylog.app.util.ServerAuthorization.isConfigured
+        )
+    }
+
+    /** Defense-in-depth billing gate: mutation gate AND corporate-billing role restriction. */
+    private fun billingMutationAllowed(): Boolean {
+        if (!canMutateNow()) return false
+        val repository = billingRepository ?: return false
+        val app = runCatching { com.safetylog.app.SafetyLogApp.instance }.getOrNull()
+        val authorization = app?.authorizationRepository
+        val now = AuthorizationPolicy.currentEpochSeconds()
+        val signed = AuthorizationPolicy.cachedAuthoritativeSnapshot(
+            serverConfigured = com.safetylog.app.util.ServerAuthorization.isConfigured,
+            snapshot = authorization?.snapshot?.value,
+            nowEpochSeconds = now
+        )
+        val role = AuthorizationPolicy.resolveReadOnlyRole(
+            serverConfigured = com.safetylog.app.util.ServerAuthorization.isConfigured,
+            snapshot = signed,
+            localRole = authRepository.currentUser.value?.role,
+            nowEpochSeconds = now,
+            sessionRejected = authorization?.sessionRejected?.value == true
+        )
+        return !PaywallPolicy.corporateBillingRestricted(
+            tier = repository.currentTier.value,
+            effectiveTier = repository.effectiveTier.value,
+            userRole = role
+        )
+    }
+
+    /** Returns false when refused (mutation gate / corporate role); callers must not dismiss. */
+    fun setSubscriptionTier(tier: SubscriptionTier, seats: Int = 5): Boolean {
+        if (!billingMutationAllowed()) return false
+        val repository = billingRepository ?: return false
+        repository.setTier(tier)
         if (tier == SubscriptionTier.ENTERPRISE) {
-            billingRepository?.setEnterpriseSeats(seats)
+            repository.setEnterpriseSeats(seats)
         }
+        return true
     }
 
     /**
-     * Returns false when Play billing could not launch so the paywall stays open with the
-     * unavailable-billing toast. Debug builds treat the local simulation fallback as success.
+     * Returns false when refused by the billing gate or Play billing could not launch so the
+     * paywall stays open with the unavailable-billing toast. Debug builds treat the local
+     * simulation fallback as success.
      */
     fun launchBillingFlow(activity: android.app.Activity, tier: SubscriptionTier, seats: Int = 5): Boolean {
-        val repository = billingRepository
-        if (repository == null) {
-            setSubscriptionTier(tier, seats)
-            return com.safetylog.app.util.TestControls.isEnabled
-        }
+        if (!billingMutationAllowed()) return false
+        val repository = billingRepository ?: return false
         return repository.launchBillingFlow(activity, tier, seats) || com.safetylog.app.util.TestControls.isEnabled
     }
 
     fun cancelSubscription() {
+        if (!billingMutationAllowed()) return
         billingRepository?.cancelSubscription()
     }
 
     fun markPaymentFailed() {
+        if (!billingMutationAllowed()) return
         billingRepository?.markPaymentFailed()
     }
 
     fun reactivateSubscription() {
+        if (!billingMutationAllowed()) return
         billingRepository?.reactivateSubscription()
     }
 

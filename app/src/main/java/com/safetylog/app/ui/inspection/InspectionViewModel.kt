@@ -446,14 +446,23 @@ class InspectionViewModel(
         if (tier == com.safetylog.app.data.auth.SubscriptionTier.ENTERPRISE) {
             billingRepository.setEnterpriseSeats(seats)
         }
-        _uiState.update { it.copy(showPaywall = false) }
+        // Do not dismiss here: the paywall closes itself only after a successful launch,
+        // so a failed Play launch keeps the sheet open with its error toast.
     }
 
     fun upgradeToProAndSave() {
         // In release builds entitlements are granted by Play Billing callbacks, not
         // by this synchronous path. Only opt-in test builds grant + save here.
         if (com.safetylog.app.util.TestControls.isEnabled) {
-            billingRepository.setProStatus(true)
+            // Preserve a paid tier already applied by the paywall selection (Enterprise /
+            // Ad-Free / Pro) instead of clobbering it with Pro.
+            if (shouldPromoteToProOnTestUpgrade(
+                    billingRepository.currentTier.value,
+                    billingRepository.effectiveTier.value
+                )
+            ) {
+                billingRepository.setProStatus(true)
+            }
             _uiState.update { it.copy(showPaywall = false) }
             saveInspection()
         } else {
@@ -544,5 +553,14 @@ class InspectionViewModel(
 
         /** Pure double-tap guard used by [saveInspection]. */
         internal fun shouldStartSave(isSaving: Boolean): Boolean = !isSaving
+
+        /**
+         * Test-build post-confirm upgrade only promotes to Pro when the paywall selection
+         * did not already apply a paid tier (Enterprise / Ad-Free / Pro).
+         */
+        internal fun shouldPromoteToProOnTestUpgrade(
+            currentTier: SubscriptionTier,
+            effectiveTier: SubscriptionTier
+        ): Boolean = currentTier == SubscriptionTier.FREE && effectiveTier == SubscriptionTier.FREE
     }
 }

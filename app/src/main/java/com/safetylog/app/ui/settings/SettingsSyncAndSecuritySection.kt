@@ -46,7 +46,7 @@ internal fun SettingsTeamSyncCard(
     dashboardViewModel: DashboardViewModel,
     teamSyncEngine: TeamSyncEngine,
     oauthDraft: CompanyOAuthConfig,
-    onSaveOAuthConfig: (CompanyOAuthConfig) -> Unit,
+    onSaveOAuthConfig: (CompanyOAuthConfig) -> Boolean,
     cloudDriveUriInput: String,
     cloudDriveNameInput: String,
     cloudDriveAutoInput: Boolean,
@@ -530,9 +530,16 @@ internal fun SettingsTeamSyncCard(
                                 onLaunchDocumentTree()
                                 return@Switch
                             }
-                            onCloudDriveAutoChange(checked)
                             val updated = oauthDraft.copy(cloudDriveAutoBackup = checked)
-                            onSaveOAuthConfig(updated)
+                            if (onSaveOAuthConfig(updated)) {
+                                onCloudDriveAutoChange(checked)
+                            } else {
+                                Toast.makeText(
+                                    context,
+                                    "Could not save auto-backup: sign in and reconnect, or ask an Admin for access.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
                         },
                         // Locked tiers stay tappable so the paywall branch above is reachable.
                         enabled = !uiState.canShareBetweenAccounts || uiState.userRole.canManageSettings
@@ -650,8 +657,15 @@ internal fun SettingsTeamSyncCard(
                                 webhookSecret = webhookSecretInput,
                                 webhookAutoDispatch = webhookAutoInput
                             )
-                            onSaveOAuthConfig(updated)
-                            Toast.makeText(context, "Webhook configuration saved!", Toast.LENGTH_SHORT).show()
+                            if (onSaveOAuthConfig(updated)) {
+                                Toast.makeText(context, "Webhook configuration saved!", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(
+                                    context,
+                                    "Could not save webhook settings: sign in and reconnect, or ask an Admin for access.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
                         },
                         enabled = uiState.canShareBetweenAccounts && uiState.userRole.canManageSettings,
                         modifier = Modifier.weight(1f).heightIn(min = 40.dp),
@@ -707,9 +721,16 @@ internal fun SettingsTeamSyncCard(
                                 Toast.makeText(context, "Enter a Webhook URL before enabling auto-dispatch", Toast.LENGTH_SHORT).show()
                                 return@Switch
                             }
-                            onWebhookAutoChange(checked)
                             val updated = oauthDraft.copy(webhookAutoDispatch = checked)
-                            onSaveOAuthConfig(updated)
+                            if (onSaveOAuthConfig(updated)) {
+                                onWebhookAutoChange(checked)
+                            } else {
+                                Toast.makeText(
+                                    context,
+                                    "Could not save webhook settings: sign in and reconnect, or ask an Admin for access.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
                         },
                         // Locked tiers stay tappable so the paywall branch above is reachable.
                         enabled = !uiState.canShareBetweenAccounts || uiState.userRole.canManageSettings
@@ -732,6 +753,14 @@ internal fun SettingsTeamSyncCard(
                         onShowPaywall()
                         return@OutlinedButton
                     }
+                    if (!uiState.userRole.canManageSettings) {
+                        Toast.makeText(
+                            context,
+                            "Permission Denied: Only Admins and Managers can export the team package",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return@OutlinedButton
+                    }
                     coroutineScope.launch {
                         val result = teamSyncEngine.exportEncryptedTeamPackage(packagePassphrase.ifBlank { null })
                         onSyncStatusChanged()
@@ -747,14 +776,19 @@ internal fun SettingsTeamSyncCard(
                     .heightIn(min = 44.dp),
                 shape = RoundedCornerShape(10.dp)
             ) {
+                val canExportPackage = uiState.canShareBetweenAccounts && uiState.userRole.canManageSettings
                 Icon(
-                    imageVector = if (uiState.canShareBetweenAccounts) Icons.Default.Share else Icons.Default.Lock,
+                    imageVector = if (canExportPackage) Icons.Default.Share else Icons.Default.Lock,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (uiState.canShareBetweenAccounts) "Export Encrypted Team Package (.safetylog.enc)" else "Unlock Team Export (Pro / Enterprise)",
+                    text = when {
+                        !uiState.canShareBetweenAccounts -> "Unlock Team Export (Pro / Enterprise)"
+                        !uiState.userRole.canManageSettings -> "Export Team Package (Admin / Manager only)"
+                        else -> "Export Encrypted Team Package (.safetylog.enc)"
+                    },
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -780,19 +814,32 @@ internal fun SettingsTeamSyncCard(
                         onShowPaywall()
                         return@OutlinedButton
                     }
+                    if (!uiState.userRole.canManageSettings) {
+                        Toast.makeText(
+                            context,
+                            "Permission Denied: Only Admins and Managers can import a team package",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return@OutlinedButton
+                    }
                     onImportPackage()
                 },
                 modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                 shape = RoundedCornerShape(10.dp)
             ) {
+                val canManageSync = uiState.canShareBetweenAccounts && uiState.userRole.canManageSettings
                 Icon(
-                    imageVector = if (uiState.canShareBetweenAccounts) Icons.Default.FileDownload else Icons.Default.Lock,
+                    imageVector = if (canManageSync) Icons.Default.FileDownload else Icons.Default.Lock,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (uiState.canShareBetweenAccounts) "Import Encrypted Team Package" else "Unlock Team Import (Pro / Enterprise)",
+                    text = when {
+                        !uiState.canShareBetweenAccounts -> "Unlock Team Import (Pro / Enterprise)"
+                        !uiState.userRole.canManageSettings -> "Import Team Package (Admin / Manager only)"
+                        else -> "Import Encrypted Team Package"
+                    },
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,

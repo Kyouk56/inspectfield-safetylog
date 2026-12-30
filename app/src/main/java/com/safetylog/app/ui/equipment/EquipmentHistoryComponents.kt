@@ -63,7 +63,12 @@ internal fun shareInspectionPdf(context: Context, file: File, tagId: String?) {
     }
 }
 
-internal fun viewInspectionPdf(context: Context, file: File, tagId: String?) {
+internal fun viewInspectionPdf(
+    context: Context,
+    file: File,
+    tagId: String?,
+    allowShareFallback: Boolean = true
+) {
     try {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -72,7 +77,13 @@ internal fun viewInspectionPdf(context: Context, file: File, tagId: String?) {
         }
         context.startActivity(Intent.createChooser(intent, "View Inspection Log"))
     } catch (_: Exception) {
-        shareInspectionPdf(context, file, tagId)
+        // Sharing is a paid capability: a free user must not bypass the paywall via the
+        // view-failure fallback.
+        if (allowShareFallback) {
+            shareInspectionPdf(context, file, tagId)
+        } else {
+            Toast.makeText(context, "No PDF viewer available on this device", Toast.LENGTH_SHORT).show()
+        }
     }
 }
 

@@ -66,6 +66,7 @@ class ReportViewModel(
     private var pdfJob: Job? = null
     private var loadGeneration = 0L
     private var rangeGeneration = 0L
+    private var pdfRequestId = 0L
 
     init {
         applyPreset(ReportDatePreset.THIS_MONTH)
@@ -104,16 +105,13 @@ class ReportViewModel(
 
     fun applyPreset(preset: ReportDatePreset) {
         val range = rangeForPreset(preset, System.currentTimeMillis())
-        _uiState.update {
-            it.copy(
-                startDateMillis = range.startMillis,
-                endDateMillis = range.endMillis,
-                selectedPreset = preset,
-                generatedPdfFile = null,
-                errorMessage = null
-            )
-        }
+        // Invalidate any in-flight PDF generation and cancel it so the Generate button
+        // cannot stay stuck in "generating" after a preset change.
         rangeGeneration++
+        pdfRequestId++
+        pdfJob?.cancel()
+        pdfJob = null
+        _uiState.update { stateForPreset(it, preset, range) }
         loadRecords(range.startMillis, range.endMillis)
     }
 
@@ -152,6 +150,7 @@ class ReportViewModel(
 
         pdfJob?.cancel()
         val generation = rangeGeneration
+        val requestId = ++pdfRequestId
         val profile = state.profile
         val records = state.recordsWithEquipment
         pdfJob = viewModelScope.launch {
@@ -160,13 +159,29 @@ class ReportViewModel(
                 val pdfFile = withContext(Dispatchers.IO) {
                     pdfGenerator.generateReport(profile, records)
                 }
-                // Preset changed while the PDF was generating: discard the stale result.
-                if (generation != rangeGeneration) return@launch
+                // Preset changed or a newer request started: discard the stale result but
+                // never leave the spinner/disabled button stuck.
+                if (generation != rangeGeneration || requestId != pdfRequestId) {
+                    if (requestId == pdfRequestId) {
+                        _uiState.update { it.copy(isGeneratingPdf = false) }
+                    }
+                    return@launch
+                }
                 _uiState.update { it.copy(isGeneratingPdf = false, generatedPdfFile = pdfFile) }
             } catch (e: CancellationException) {
+                // Cancelled by a preset change or a newer generate request: the newer owner
+                // of isGeneratingPdf is responsible, except when no newer request exists.
+                if (requestId == pdfRequestId) {
+                    _uiState.update { it.copy(isGeneratingPdf = false) }
+                }
                 throw e
             } catch (e: Exception) {
-                if (generation != rangeGeneration) return@launch
+                if (generation != rangeGeneration || requestId != pdfRequestId) {
+                    if (requestId == pdfRequestId) {
+                        _uiState.update { it.copy(isGeneratingPdf = false) }
+                    }
+                    return@launch
+                }
                 _uiState.update { it.copy(isGeneratingPdf = false, errorMessage = "Error generating PDF: ${e.message}") }
             }
         }
@@ -178,6 +193,20 @@ class ReportViewModel(
 
     companion object {
         internal data class ReportRange(val startMillis: Long, val endMillis: Long)
+
+        /** State transition for a preset change: clears the stale PDF and any generating flag. */
+        internal fun stateForPreset(
+            current: ReportUiState,
+            preset: ReportDatePreset,
+            range: ReportRange
+        ): ReportUiState = current.copy(
+            startDateMillis = range.startMillis,
+            endDateMillis = range.endMillis,
+            selectedPreset = preset,
+            isGeneratingPdf = false,
+            generatedPdfFile = null,
+            errorMessage = null
+        )
 
         /**
          * DST-safe report range per preset, computed in local calendar days (Calendar.add

@@ -223,8 +223,15 @@ fun SettingsScreen(
                 cloudDriveFolderUri = uri.toString(),
                 cloudDriveFolderName = folderName
             )
-            dashboardViewModel.saveCompanyOAuthConfig(updatedConfig)
-            Toast.makeText(context, "Cloud drive folder linked: $folderName", Toast.LENGTH_SHORT).show()
+            if (dashboardViewModel.saveCompanyOAuthConfig(updatedConfig)) {
+                Toast.makeText(context, "Cloud drive folder linked: $folderName", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(
+                    context,
+                    "Could not save the cloud drive folder: sign in and reconnect, or ask an Admin for access.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
 

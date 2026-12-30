@@ -75,6 +75,30 @@ class InspectionUiStateTest {
         assertTrue(InspectionViewModel.launchesPlayBillingFlow(SubscriptionTier.ENTERPRISE))
     }
 
+    @Test
+    fun testUpgradeOnlyPromotesToProWhenNoPaidTierWasSelected() {
+        assertTrue(
+            InspectionViewModel.shouldPromoteToProOnTestUpgrade(
+                SubscriptionTier.FREE,
+                SubscriptionTier.FREE
+            )
+        )
+        assertFalse(
+            "Enterprise selection must not be clobbered by setProStatus",
+            InspectionViewModel.shouldPromoteToProOnTestUpgrade(
+                SubscriptionTier.ENTERPRISE,
+                SubscriptionTier.ENTERPRISE
+            )
+        )
+        assertFalse(
+            "Ad-Free selection must not be clobbered by setProStatus",
+            InspectionViewModel.shouldPromoteToProOnTestUpgrade(
+                SubscriptionTier.AD_FREE,
+                SubscriptionTier.AD_FREE
+            )
+        )
+    }
+
     private fun passedState() = InspectionUiState(
         isPressureOk = true,
         isHoseIntact = true,

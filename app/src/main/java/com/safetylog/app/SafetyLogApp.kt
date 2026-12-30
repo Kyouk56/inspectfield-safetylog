@@ -150,6 +150,13 @@ class SafetyLogApp : Application() {
                     authz.restoreCachedSnapshot()
                     authz.startAutoRefresh(appScope)
                     if (!startupGate.isCurrentAttempt(attempt)) return@launch
+                    // Load the persisted account identity BEFORE billing exists / Play is
+                    // queried: purchase rejection records and verification are account-scoped
+                    // (obfuscated account id from authRepository), and querying before the
+                    // async restore finished would key rejections under "anon".
+                    val auth = authRepository
+                    auth.awaitInitialUserLoad()
+                    if (!startupGate.isCurrentAttempt(attempt)) return@launch
                     val billing = billingRepository
                     wireStartupHooksOnce(billing, authz)
                     if (!startupGate.isCurrentAttempt(attempt)) return@launch
@@ -161,7 +168,6 @@ class SafetyLogApp : Application() {
                     reminderManager
                     networkMonitor
                     pdfGenerator
-                    authRepository
                     inspectionMediaCleanup
                     accountDataManager
                     if (!startupGate.isCurrentAttempt(attempt)) return@launch

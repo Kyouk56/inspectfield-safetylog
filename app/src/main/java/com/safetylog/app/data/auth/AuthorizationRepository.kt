@@ -100,6 +100,18 @@ class AuthorizationRepository internal constructor(
 
     private fun nextRequestSequence(): Long = requestSequence.incrementAndGet()
 
+    /**
+     * Starts a fresh session BEFORE storing a signed-in snapshot: bumps the epoch (so any
+     * in-flight refresh/verify/team-update for the previous session fails its epoch check and
+     * cannot overwrite this account's snapshot), resets request-sequence ordering, and drops
+     * the previous account's in-memory/persisted decision so [store] cannot fall back to it.
+     */
+    private fun beginNewSignInSession(): Long {
+        val newEpoch = sessionEpoch.incrementAndGet()
+        lastStoredRequestSequence.set(0L)
+        return newEpoch
+    }
+
     private var refreshJob: Job? = null
 
     // Serializes snapshot persistence (and the ordering check inside it) and refresh calls
@@ -185,12 +197,13 @@ class AuthorizationRepository internal constructor(
         nonce: String,
         beforeStore: (() -> Unit)? = null
     ): ApiResult<AuthorizationSnapshot> {
-        val epoch = sessionEpoch.get()
-        val seq = nextRequestSequence()
         return when (val result = api.exchange(idToken, nonce)) {
             is ApiResult.Success -> {
+                // New session epoch BEFORE beforeStore/store: an in-flight refresh for the
+                // previous account fails its epoch check and can never overwrite this one.
+                val newEpoch = beginNewSignInSession()
                 beforeStore?.invoke()
-                store(result.value, epoch, seq)
+                store(result.value, newEpoch, nextRequestSequence())
             }
             is ApiResult.HttpError -> result
             is ApiResult.NetworkError -> result
@@ -207,12 +220,11 @@ class AuthorizationRepository internal constructor(
         password: String,
         beforeStore: (() -> Unit)? = null
     ): ApiResult<AuthorizationSnapshot> {
-        val epoch = sessionEpoch.get()
-        val seq = nextRequestSequence()
         return when (val result = api.signInWithEmail(email, password)) {
             is ApiResult.Success -> {
+                val newEpoch = beginNewSignInSession()
                 beforeStore?.invoke()
-                store(result.value, epoch, seq)
+                store(result.value, newEpoch, nextRequestSequence())
             }
             is ApiResult.HttpError -> result
             is ApiResult.NetworkError -> result
@@ -474,7 +486,11 @@ class AuthorizationRepository internal constructor(
         }
     }
 
-    private suspend fun store(token: String, expectedEpoch: Long, requestSeq: Long): ApiResult<AuthorizationSnapshot> {
+    private suspend fun store(
+        token: String,
+        expectedEpoch: Long,
+        requestSeq: Long
+    ): ApiResult<AuthorizationSnapshot> {
         val parsed = AuthorizationSnapshot.parseAndVerify(token, publicKeySpkiBase64)
             ?: return ApiResult.InvalidResponse("Server returned an invalid signed snapshot")
         var storedNew = false
@@ -497,7 +513,14 @@ class AuthorizationRepository internal constructor(
             val olderIssuedAt = parsed.issuedAtEpochSeconds > 0L &&
                 currentIssuedAt > 0L &&
                 parsed.issuedAtEpochSeconds < currentIssuedAt
-            if (current != null && (staleSequence || olderIssuedAt)) {
+            // A different account's signed-in snapshot always replaces the previous account's
+            // decision (iat/sequence ordering only protects same-account responses). Same-account
+            // stale/out-of-order responses are ignored and return the stored decision.
+            val differentAccount = current != null &&
+                parsed.email.isNotBlank() &&
+                current.email.isNotBlank() &&
+                !parsed.email.equals(current.email, ignoreCase = true)
+            if (current != null && !differentAccount && (staleSequence || olderIssuedAt)) {
                 Log.w(TAG, "Ignoring out-of-order snapshot older than the stored decision")
                 current
             } else {

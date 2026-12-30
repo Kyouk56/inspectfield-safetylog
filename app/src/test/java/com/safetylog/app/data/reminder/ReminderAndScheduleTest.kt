@@ -161,6 +161,24 @@ class ReminderAndScheduleTest {
         assertEquals(2L, InspectionReminderManager.localDaysBetween(before, after, ny))
     }
 
+    @Test
+    fun staleReminderForMissingOrDisabledEquipmentIsNotDelivered() {
+        val enabledScheduled = EquipmentItem(
+            id = 5L,
+            tagId = "FE-5",
+            locationDescription = "Hall",
+            equipmentType = "10kg",
+            reminderEnabled = true,
+            nextReviewTimestamp = 1_700_000_000_000L
+        )
+        assertTrue(InspectionReminderManager.shouldDeliverReminder(enabledScheduled))
+        assertFalse(InspectionReminderManager.shouldDeliverReminder(null))
+        assertFalse(InspectionReminderManager.shouldDeliverReminder(enabledScheduled.copy(reminderEnabled = false)))
+        assertFalse(InspectionReminderManager.shouldDeliverReminder(enabledScheduled.copy(nextReviewTimestamp = 0L)))
+        // Notification id tracks the alarm base code (cancelReminder cancels this id).
+        assertEquals(AlarmCodes.base(5L), InspectionReminderManager.notificationId(5L))
+    }
+
     private fun utcMillis(tz: TimeZone, year: Int, month: Int, day: Int, hour: Int): Long =
         Calendar.getInstance(tz).apply {
             clear()

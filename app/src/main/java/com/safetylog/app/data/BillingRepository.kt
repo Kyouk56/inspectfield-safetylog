@@ -55,7 +55,9 @@ class BillingRepository private constructor(
     private val deferAcknowledgement: Boolean = defaultDeferAcknowledgement(),
     initialOnPurchaseVerified: ((productId: String, purchaseToken: String) -> Unit)? = null,
     initialObfuscatedAccountIdProvider: (() -> String?)? = null,
-    private val nowMs: () -> Long = { System.currentTimeMillis() }
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+    // Monotonic clock (unaffected by wall-clock steps) for acknowledgement timeout/in-flight checks.
+    private val elapsedMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) : PurchasesUpdatedListener {
 
     constructor(context: Context) : this(context, context.getSharedPreferences("safetylog_prefs", Context.MODE_PRIVATE), TestControls.isEnabled, SecureTokenStorage(context))
@@ -79,8 +81,9 @@ class BillingRepository private constructor(
         deferAcknowledgement: Boolean,
         nowMs: () -> Long = { System.currentTimeMillis() },
         onPurchaseVerified: ((productId: String, purchaseToken: String) -> Unit)? = null,
-        obfuscatedAccountIdProvider: (() -> String?)? = null
-    ) : this(null, prefs, debugMode, null, deferAcknowledgement, onPurchaseVerified, obfuscatedAccountIdProvider, nowMs)
+        obfuscatedAccountIdProvider: (() -> String?)? = null,
+        elapsedMs: () -> Long = { System.nanoTime() / 1_000_000L }
+    ) : this(null, prefs, debugMode, null, deferAcknowledgement, onPurchaseVerified, obfuscatedAccountIdProvider, nowMs, elapsedMs)
 
     /**
      * App-wired constructor: the verification hooks are supplied up front so they exist
@@ -227,6 +230,11 @@ class BillingRepository private constructor(
     // until Play answers OK; a lost callback (disconnect mid-call) is detected once this is
     // older than ACK_CALLBACK_TIMEOUT_MS and the scheduled retry re-sends the acknowledgement.
     private val ackSentAtMs: ConcurrentHashMap<String, Long> = ConcurrentHashMap()
+    // Monotonic-clock twins of the ack deadline/in-flight timestamps: a wall-clock step
+    // backward can no longer make the retry check skip ("not due") or the in-flight guard
+    // think a call was just sent, which previously stranded a purchase unacknowledged.
+    private val ackSentAtElapsedMs: ConcurrentHashMap<String, Long> = ConcurrentHashMap()
+    private val ackNextRetryAtElapsedMs: ConcurrentHashMap<String, Long> = ConcurrentHashMap()
     // Tokens the authorization server authoritatively rejected: Play keeps re-delivering
     // the unacknowledged purchase, which must not re-apply the rejected grant. Tracked for
     // this process as raw token -> account scopes that rejected it, and across process death
@@ -791,20 +799,31 @@ class BillingRepository private constructor(
             return
         }
         val now = nowMs()
-        val inFlightSince = ackSentAtMs[purchaseToken]
-        if (inFlightSince != null && now - inFlightSince < ACK_CALLBACK_TIMEOUT_MS) {
-            // A send is already in flight; rely on its callback or the scheduled retry.
+        val elapsed = elapsedMs()
+        val inFlightElapsed = ackSentAtElapsedMs[purchaseToken]
+        if (inFlightElapsed != null && elapsed - inFlightElapsed < ACK_CALLBACK_TIMEOUT_MS) {
+            // A send is already in flight; rely on its callback or the scheduled retry. Ensure
+            // the timeout retry is armed (re-arm if missing) so a skipped call never strands it.
+            if (!ackNextRetryAtMs.containsKey(purchaseToken) && !ackNextRetryAtElapsedMs.containsKey(purchaseToken)) {
+                ackNextRetryAtMs[purchaseToken] = now + ACK_CALLBACK_TIMEOUT_MS
+                ackNextRetryAtElapsedMs[purchaseToken] = elapsed + ACK_CALLBACK_TIMEOUT_MS
+                onAcknowledgementRetryNeeded?.invoke(purchaseToken, ACK_CALLBACK_TIMEOUT_MS)
+            }
             return
         }
         ackSentAtMs[purchaseToken] = now
+        ackSentAtElapsedMs[purchaseToken] = elapsed
         ackNextRetryAtMs[purchaseToken] = now + ACK_CALLBACK_TIMEOUT_MS
+        ackNextRetryAtElapsedMs[purchaseToken] = elapsed + ACK_CALLBACK_TIMEOUT_MS
         onAcknowledgementRetryNeeded?.invoke(purchaseToken, ACK_CALLBACK_TIMEOUT_MS)
         val onResult: (Boolean) -> Unit = { ok ->
             ackSentAtMs.remove(purchaseToken, now)
+            ackSentAtElapsedMs.remove(purchaseToken, elapsed)
             if (ok) {
                 pendingAckTokens.remove(purchaseToken)
                 ackAttempts.remove(purchaseToken)
                 ackNextRetryAtMs.remove(purchaseToken)
+                ackNextRetryAtElapsedMs.remove(purchaseToken)
             } else {
                 handleAcknowledgementFailure(purchaseToken)
             }
@@ -820,30 +839,38 @@ class BillingRepository private constructor(
     /** Puts a token whose acknowledgement failed back as pending and schedules a bounded retry. */
     private fun handleAcknowledgementFailure(purchaseToken: String) {
         ackSentAtMs.remove(purchaseToken)
+        ackSentAtElapsedMs.remove(purchaseToken)
         if (isRejectedToken(purchaseToken)) return
         pendingAckTokens.add(purchaseToken)
         val attempt = ackAttempts.merge(purchaseToken, 1, Int::plus) ?: 1
         val delayMs = verificationRetryDelayMs(attempt)
         if (delayMs == null) {
             ackNextRetryAtMs.remove(purchaseToken)
+            ackNextRetryAtElapsedMs.remove(purchaseToken)
             Log.w(TAG, "Purchase acknowledgement failed and its retry budget is spent")
             return
         }
         ackNextRetryAtMs[purchaseToken] = nowMs() + delayMs
+        ackNextRetryAtElapsedMs[purchaseToken] = elapsedMs() + delayMs
         Log.w(TAG, "Purchase acknowledgement failed; retry scheduled in ${delayMs}ms")
         onAcknowledgementRetryNeeded?.invoke(purchaseToken, delayMs)
     }
 
     /**
      * Re-sends a pending acknowledgement whose failure backoff or callback timeout has
-     * elapsed. Returns true when an acknowledgement was attempted, false when the token is
+     * elapsed (wall clock OR monotonic clock, so a wall-clock step backward cannot strand the
+     * purchase). Returns true when an acknowledgement was attempted, false when the token is
      * not pending, was rejected, or its retry is not due yet.
      */
     fun retryPendingAcknowledgement(purchaseToken: String): Boolean {
         if (purchaseToken.isBlank() || isRejectedToken(purchaseToken)) return false
         if (purchaseToken !in pendingAckTokens) return false
-        val dueAt = ackNextRetryAtMs[purchaseToken] ?: return false
-        if (nowMs() < dueAt) return false
+        val wallDue = ackNextRetryAtMs[purchaseToken]
+        val elapsedDue = ackNextRetryAtElapsedMs[purchaseToken]
+        if (wallDue == null && elapsedDue == null) return false
+        val dueByWall = wallDue != null && nowMs() >= wallDue
+        val dueByElapsed = elapsedDue != null && elapsedMs() >= elapsedDue
+        if (!dueByWall && !dueByElapsed) return false
         acknowledgePendingPurchase(purchaseToken)
         return true
     }
@@ -1077,7 +1104,9 @@ class BillingRepository private constructor(
         verificationNextRetryAtMs.remove(purchaseToken)
         ackAttempts.remove(purchaseToken)
         ackNextRetryAtMs.remove(purchaseToken)
+        ackNextRetryAtElapsedMs.remove(purchaseToken)
         ackSentAtMs.remove(purchaseToken)
+        ackSentAtElapsedMs.remove(purchaseToken)
     }
 
     /**
@@ -1221,7 +1250,9 @@ class BillingRepository private constructor(
             verificationNextRetryAtMs.remove(token)
             ackAttempts.remove(token)
             ackNextRetryAtMs.remove(token)
+            ackNextRetryAtElapsedMs.remove(token)
             ackSentAtMs.remove(token)
+            ackSentAtElapsedMs.remove(token)
         }
         val presentHashes = presentTokens.mapTo(HashSet()) { hashPurchaseToken(it) }
         val account = currentAccountScope()
@@ -1462,7 +1493,9 @@ class BillingRepository private constructor(
         verificationNextRetryAtMs.clear()
         ackAttempts.clear()
         ackNextRetryAtMs.clear()
+        ackNextRetryAtElapsedMs.clear()
         ackSentAtMs.clear()
+        ackSentAtElapsedMs.clear()
         trackedSkuByToken.clear()
         trackedAtByToken.clear()
         recalculateEntitlements()

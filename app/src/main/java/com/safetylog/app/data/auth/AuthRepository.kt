@@ -73,7 +73,8 @@ class AuthRepository(
     val securityTelemetry: Map<String, String>
         get() = _securityTelemetry.value
 
-    /** Application-lifetime scope used only for non-blocking background initialization. */
+    /** Completed once the persisted session identity has been restored off the main thread. */
+    private val initialUserLoad = kotlinx.coroutines.CompletableDeferred<Unit>()
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun runKeystoreDiagnostics(): KeystoreDiagnostics {
@@ -103,21 +104,36 @@ class AuthRepository(
         // EncryptedSharedPreferences and runs a SHA-256 integrity check, which would otherwise
         // stall the main thread of whichever caller first touches this repository.
         repoScope.launch {
-            // Resolve the Keystore-backed configuration before anything can read the caches.
-            refreshAuthConfig()
-            val persistedUser = secureStorage.loadUser()
-            if (persistedUser != null && persistedUser.isSessionActive) {
-                _currentUser.value = persistedUser
-                _assignedRole.value = secureStorage.getActiveRole(persistedUser.email)
-            } else {
-                if (persistedUser != null && !persistedUser.isSessionActive) {
-                    // Expired session; purge securely
-                    secureStorage.clearUser()
+            try {
+                // Resolve the Keystore-backed configuration before anything can read the caches.
+                refreshAuthConfig()
+                val persistedUser = secureStorage.loadUser()
+                if (persistedUser != null && persistedUser.isSessionActive) {
+                    _currentUser.value = persistedUser
+                    _assignedRole.value = secureStorage.getActiveRole(persistedUser.email)
+                } else {
+                    if (persistedUser != null && !persistedUser.isSessionActive) {
+                        // Expired session; purge securely
+                        secureStorage.clearUser()
+                    }
+                    _assignedRole.value = secureStorage.getActiveRole()
                 }
-                _assignedRole.value = secureStorage.getActiveRole()
+                refreshSecurityTelemetry()
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to restore persisted session identity", e)
+            } finally {
+                initialUserLoad.complete(Unit)
             }
-            refreshSecurityTelemetry()
         }
+    }
+
+    /**
+     * Awaits completion of the off-main persisted-identity restore. Startup uses this before
+     * the first Play query so purchase rejections/verification are scoped to the restored
+     * account (never recorded under the anonymous scope by mistake).
+     */
+    suspend fun awaitInitialUserLoad() {
+        initialUserLoad.await()
     }
 
     /**
@@ -374,18 +390,13 @@ class AuthRepository(
                             _assignedRole.value = authoritativeRole
                             AuthResult.Success(updated)
                         }
-                        is ApiResult.HttpError -> {
-                            clearLocalSession()
-                            AuthResult.Error("Authorization server rejected sign-in (HTTP ${result.code}): ${result.message}")
-                        }
-                        is ApiResult.NetworkError -> {
-                            clearLocalSession()
-                            AuthResult.Error("Could not verify sign-in with the authorization server: ${result.error.message ?: "network error"}")
-                        }
-                        is ApiResult.InvalidResponse -> {
-                            clearLocalSession()
-                            AuthResult.Error("Authorization server returned an invalid response; sign-in was not verified.")
-                        }
+                        // Failures leave the previously verified session untouched: the
+                        // candidate account's state was never persisted (reset only runs in
+                        // beforeStore on success), so a transient network/server error must
+                        // not sign out or wipe the existing account (matches the email path).
+                        is ApiResult.HttpError -> AuthResult.Error("Authorization server rejected sign-in (HTTP ${result.code}): ${result.message}")
+                        is ApiResult.NetworkError -> AuthResult.Error("Could not verify sign-in with the authorization server: ${result.error.message ?: "network error"}")
+                        is ApiResult.InvalidResponse -> AuthResult.Error("Authorization server returned an invalid response; sign-in was not verified.")
                     }
                 } else {
                     // Local/non-server mode: persist the session.

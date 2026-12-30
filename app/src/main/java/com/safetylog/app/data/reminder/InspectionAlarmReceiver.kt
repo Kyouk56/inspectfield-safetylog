@@ -29,75 +29,78 @@ class InspectionAlarmReceiver : BroadcastReceiver() {
 
         // All three PendingIntents share one base request code; their distinct Intent
         // actions keep them separate (D-10).
-        val reqCode = AlarmCodes.base(equipmentId)
+        val reqCode = InspectionReminderManager.notificationId(equipmentId)
         val notificationToken = InspectionReminderManager.getOrCreateNotificationToken(context)
-
-        fun buildActionPendingIntent(intentAction: String): PendingIntent {
-            val tapIntent = Intent(context, MainActivity::class.java).apply {
-                action = intentAction
-                putExtra("equipmentId", equipmentId)
-                putExtra(InspectionReminderManager.EXTRA_FROM_NOTIFICATION, true)
-                putExtra(InspectionReminderManager.EXTRA_NOTIFICATION_TOKEN, notificationToken)
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            }
-            return PendingIntent.getActivity(
-                context,
-                reqCode,
-                tapIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-        }
-
-        val mainPendingIntent = buildActionPendingIntent("ACTION_INSPECT_EQUIPMENT")
-        val inspectPendingIntent = buildActionPendingIntent("ACTION_INSPECT_NOW")
-        val historyPendingIntent = buildActionPendingIntent("ACTION_VIEW_HISTORY")
-
-        val title = "Inspection Due: $tagId ($equipmentType)"
-        val summary = "Scheduled review due at $location on $dueDate at $dueTime."
-        val bigText = "Mandatory safety compliance check required for $tagId ($equipmentType).\n" +
-                "Location: $location\n" +
-                "Scheduled Due: $dueDate • $dueTime\n" +
-                "Tap to complete checklist audit and sign."
-
-        val notification = NotificationCompat.Builder(context, InspectionReminderManager.CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle(title)
-            .setContentText(summary)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_REMINDER)
-            .setAutoCancel(true)
-            .setContentIntent(mainPendingIntent)
-            .addAction(R.drawable.ic_launcher_foreground, "Inspect Now", inspectPendingIntent)
-            .addAction(R.drawable.ic_launcher_foreground, "View History", historyPendingIntent)
-            .build()
-
-        try {
-            NotificationManagerCompat.from(context).notify(reqCode, notification)
-        } catch (_: SecurityException) {
-            // Permission revoked or not granted
-        }
-
-        // Persist the last-fired cycle/day so edits/reschedules cannot re-post the same
-        // reminder, then schedule the next follow-up (next day while overdue / next lead day).
         val dueTimestamp = intent.getLongExtra(InspectionReminderManager.EXTRA_DUE_TIMESTAMP, 0L)
         val reminderManager = InspectionReminderManager(context)
-        reminderManager.markReminderFired(equipmentId, dueTimestamp)
 
         val pendingResult = goAsync()
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO).launch {
             try {
                 kotlinx.coroutines.withTimeout(15_000L) {
+                    // Verify the asset still exists, is enabled and scheduled BEFORE posting:
+                    // a deleted/disabled asset's stale alarm must not show (or re-arm) a reminder.
                     val equipment = com.safetylog.app.data.SafetyLogDatabase.getDatabase(context)
                         .equipmentDao().getEquipmentById(equipmentId)
-                    if (equipment != null && equipment.reminderEnabled) {
-                        reminderManager.scheduleReminder(equipment)
-                    } else {
+                    if (!InspectionReminderManager.shouldDeliverReminder(equipment)) {
                         reminderManager.cancelReminder(equipmentId)
+                        return@withTimeout
                     }
+
+                    fun buildActionPendingIntent(intentAction: String): PendingIntent {
+                        val tapIntent = Intent(context, MainActivity::class.java).apply {
+                            action = intentAction
+                            putExtra("equipmentId", equipmentId)
+                            putExtra(InspectionReminderManager.EXTRA_FROM_NOTIFICATION, true)
+                            putExtra(InspectionReminderManager.EXTRA_NOTIFICATION_TOKEN, notificationToken)
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        }
+                        return PendingIntent.getActivity(
+                            context,
+                            reqCode,
+                            tapIntent,
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                        )
+                    }
+
+                    val mainPendingIntent = buildActionPendingIntent("ACTION_INSPECT_EQUIPMENT")
+                    val inspectPendingIntent = buildActionPendingIntent("ACTION_INSPECT_NOW")
+                    val historyPendingIntent = buildActionPendingIntent("ACTION_VIEW_HISTORY")
+
+                    val title = "Inspection Due: $tagId ($equipmentType)"
+                    val summary = "Scheduled review due at $location on $dueDate at $dueTime."
+                    val bigText = "Mandatory safety compliance check required for $tagId ($equipmentType).\n" +
+                            "Location: $location\n" +
+                            "Scheduled Due: $dueDate \u2022 $dueTime\n" +
+                            "Tap to complete checklist audit and sign."
+
+                    val notification = NotificationCompat.Builder(context, InspectionReminderManager.CHANNEL_ID)
+                        .setSmallIcon(R.drawable.ic_launcher_foreground)
+                        .setContentTitle(title)
+                        .setContentText(summary)
+                        .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
+                        .setPriority(NotificationCompat.PRIORITY_HIGH)
+                        .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                        .setAutoCancel(true)
+                        .setContentIntent(mainPendingIntent)
+                        .addAction(R.drawable.ic_launcher_foreground, "Inspect Now", inspectPendingIntent)
+                        .addAction(R.drawable.ic_launcher_foreground, "View History", historyPendingIntent)
+                        .build()
+
+                    try {
+                        NotificationManagerCompat.from(context).notify(reqCode, notification)
+                    } catch (_: SecurityException) {
+                        // Permission revoked or not granted
+                    }
+
+                    // Persist the last-fired cycle/day so edits/reschedules cannot re-post the
+                    // same reminder, then schedule the next follow-up (next day while overdue /
+                    // next lead day).
+                    reminderManager.markReminderFired(equipmentId, dueTimestamp)
+                    reminderManager.scheduleReminder(equipment!!)
                 }
             } catch (_: Exception) {
-                // Non-fatal: the alarm that fired already delivered its notification.
+                // Non-fatal: a DB failure leaves the notification absent rather than stale.
             } finally {
                 pendingResult.finish()
             }

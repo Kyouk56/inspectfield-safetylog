@@ -27,16 +27,10 @@ class EntitlementManagerTest {
             countToReturn++
             return 1L
         }
-        override suspend fun insertInspectionIfUnderQuota(record: InspectionRecord, startOfMonth: Long, limit: Int): Long? {
-            if (countToReturn >= limit) return null
-            countToReturn++
-            return 1L
-        }
         override suspend fun updateInspection(record: InspectionRecord) = Unit
         override suspend fun getInspectionBySyncId(syncId: String): InspectionRecord? = null
         override fun getInspectionsForEquipment(equipmentId: Long): Flow<List<InspectionRecord>> = flowOf(emptyList())
         override suspend fun countInspectionsSince(startOfMonth: Long): Int = countToReturn
-        override fun countInspectionsSinceFlow(startOfMonth: Long): Flow<Int> = flowOf(countToReturn)
         override suspend fun getInspectionsInRange(startDate: Long, endDate: Long): List<InspectionRecord> = emptyList()
         override fun getAllInspections(): Flow<List<InspectionRecord>> = flowOf(emptyList())
     }

@@ -72,6 +72,13 @@ class InspectionReminderManager(private val context: Context) {
             return prefs.getString("notification_secret", null)?.takeIf { it.isNotEmpty() } ?: token
         }
 
+        /** Notification id posted for an equipment reminder (same base code as its alarm). */
+        internal fun notificationId(equipmentId: Long): Int = AlarmCodes.base(equipmentId)
+
+        /** A reminder must only be posted for an existing, enabled, scheduled asset. */
+        internal fun shouldDeliverReminder(equipment: EquipmentItem?): Boolean =
+            equipment != null && equipment.reminderEnabled && equipment.nextReviewTimestamp > 0L
+
         /** Local calendar day key used to suppress duplicate same-day reminders. */
         internal fun localDayKey(millis: Long, timeZone: TimeZone = TimeZone.getDefault()): String {
             val cal = Calendar.getInstance(timeZone).apply { timeInMillis = millis }
@@ -310,11 +317,32 @@ class InspectionReminderManager(private val context: Context) {
     }
 
     /**
-     * Cancels any pending alarm for the given equipment ID and clears its fired state.
+     * Cancels any pending alarm and any posted reminder notification for the given equipment
+     * ID, and clears its fired state. Without cancelling the notification, a deleted asset's
+     * stale reminder stays in the shade after its alarm fires.
      */
     fun cancelReminder(equipmentId: Long) {
         cancelAlarmOnly(equipmentId)
+        cancelNotification(equipmentId)
         clearFiredState(equipmentId)
+    }
+
+    /** Cancels the posted reminder notification for [equipmentId] (safe if none exists). */
+    fun cancelNotification(equipmentId: Long) {
+        try {
+            NotificationManagerCompat.from(context).cancel(notificationId(equipmentId))
+        } catch (_: SecurityException) {
+            // Notification permission revoked; nothing to cancel.
+        }
+    }
+
+    /** Cancels every reminder notification posted by this app (used by Clear Local Data). */
+    fun cancelAllNotifications() {
+        try {
+            NotificationManagerCompat.from(context).cancelAll()
+        } catch (_: SecurityException) {
+            // Notification permission revoked; nothing to cancel.
+        }
     }
 
     private fun cancelAlarmOnly(equipmentId: Long) {

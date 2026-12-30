@@ -55,13 +55,6 @@ interface InspectionDao {
     @Insert
     suspend fun insertInspection(record: InspectionRecord): Long
 
-    /** D-11: atomic quota check + insert. Room runs the default body in one transaction. */
-    @Transaction
-    suspend fun insertInspectionIfUnderQuota(record: InspectionRecord, startOfMonth: Long, limit: Int): Long? {
-        if (countInspectionsSince(startOfMonth) >= limit) return null
-        return insertInspection(record)
-    }
-
     @Update
     suspend fun updateInspection(record: InspectionRecord)
 
@@ -73,9 +66,6 @@ interface InspectionDao {
 
     @Query("SELECT COUNT(*) FROM inspection_records WHERE timestamp >= :startOfMonth")
     suspend fun countInspectionsSince(startOfMonth: Long): Int
-
-    @Query("SELECT COUNT(*) FROM inspection_records WHERE timestamp >= :startOfMonth")
-    fun countInspectionsSinceFlow(startOfMonth: Long): Flow<Int>
 
     @Query("""
         SELECT * FROM inspection_records 

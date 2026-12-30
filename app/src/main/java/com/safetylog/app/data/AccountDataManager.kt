@@ -111,6 +111,8 @@ class AccountDataManager(
         collector.run("reminders") {
             val all = database.equipmentDao().getAllEquipment()
             all.forEach { equipment -> reminderManager.cancelReminder(equipment.id) }
+            // Also clear any posted reminder notification whose asset row is already gone.
+            reminderManager.cancelAllNotifications()
         }
 
         // Revokes the session, clears the secure token/session snapshot and resets per-account

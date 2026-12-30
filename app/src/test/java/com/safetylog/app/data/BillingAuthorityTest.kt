@@ -764,7 +764,14 @@ class BillingAuthorityTest {
     @Test
     fun failedAcknowledgementRePendsTokenAndSchedulesBoundedRetry() {
         var now = 1_000_000_000_000L
-        val repo = BillingRepository(FakePrefs(), debugMode = false, deferAcknowledgement = true, nowMs = { now })
+        var elapsed = 1_000_000L
+        val repo = BillingRepository(
+            FakePrefs(),
+            debugMode = false,
+            deferAcknowledgement = true,
+            nowMs = { now },
+            elapsedMs = { elapsed }
+        )
         val acknowledged = mutableListOf<String>()
         val retries = mutableListOf<Pair<String, Long>>()
         var ackSucceeds = false
@@ -783,6 +790,7 @@ class BillingAuthorityTest {
         assertFalse("retry is not due before its delay", repo.retryPendingAcknowledgement("tok-ack"))
 
         now += 30_000L
+        elapsed += 30_000L
         ackSucceeds = true
         assertTrue(repo.retryPendingAcknowledgement("tok-ack"))
         assertEquals(listOf("tok-ack", "tok-ack"), acknowledged)
@@ -796,7 +804,14 @@ class BillingAuthorityTest {
     @Test
     fun acknowledgementFailuresExhaustABoundedRetryBudget() {
         var now = 1_000_000_000_000L
-        val repo = BillingRepository(FakePrefs(), debugMode = false, deferAcknowledgement = true, nowMs = { now })
+        var elapsed = 1_000_000L
+        val repo = BillingRepository(
+            FakePrefs(),
+            debugMode = false,
+            deferAcknowledgement = true,
+            nowMs = { now },
+            elapsedMs = { elapsed }
+        )
         val retries = mutableListOf<Long>()
         repo.onPurchaseVerified = { _, _ -> }
         repo.acknowledgementSender = { _, onResult -> onResult(false) }
@@ -808,12 +823,15 @@ class BillingAuthorityTest {
 
         // Each scheduled retry consumes one step of the bounded budget: 2m, 5m, then done.
         now += 30_000L
+        elapsed += 30_000L
         assertTrue(repo.retryPendingAcknowledgement("tok-ack-budget"))
         assertEquals(listOf(60_000L, 30_000L, 60_000L, 120_000L), retries)
         now += 120_000L
+        elapsed += 120_000L
         assertTrue(repo.retryPendingAcknowledgement("tok-ack-budget"))
         assertEquals(listOf(60_000L, 30_000L, 60_000L, 120_000L, 60_000L, 300_000L), retries)
         now += 300_000L
+        elapsed += 300_000L
         assertTrue(repo.retryPendingAcknowledgement("tok-ack-budget"))
         assertEquals("budget spent: no further failure retry is scheduled", listOf(60_000L, 30_000L, 60_000L, 120_000L, 60_000L, 300_000L, 60_000L), retries)
         assertFalse(repo.retryPendingAcknowledgement("tok-ack-budget"))
@@ -823,7 +841,14 @@ class BillingAuthorityTest {
     @Test
     fun lostAcknowledgementCallbackIsRetriedAfterTheCallbackTimeout() {
         var now = 1_000_000_000_000L
-        val repo = BillingRepository(FakePrefs(), debugMode = false, deferAcknowledgement = true, nowMs = { now })
+        var elapsed = 1_000_000L
+        val repo = BillingRepository(
+            FakePrefs(),
+            debugMode = false,
+            deferAcknowledgement = true,
+            nowMs = { now },
+            elapsedMs = { elapsed }
+        )
         val sent = mutableListOf<String>()
         val retries = mutableListOf<Pair<String, Long>>()
         repo.onPurchaseVerified = { _, _ -> }
@@ -846,15 +871,53 @@ class BillingAuthorityTest {
 
         // Before the callback timeout nothing is retried.
         now += BillingRepository.ACK_CALLBACK_TIMEOUT_MS - 1
+        elapsed += BillingRepository.ACK_CALLBACK_TIMEOUT_MS - 1
         assertFalse(repo.retryPendingAcknowledgement("tok-lost"))
         assertEquals(1, sent.size)
 
         // Past the timeout with no callback, the retry re-sends the acknowledgement.
         now += 1
+        elapsed += 1
         assertTrue(repo.retryPendingAcknowledgement("tok-lost"))
         assertEquals(listOf("tok-lost", "tok-lost"), sent)
         assertTrue("an OK acknowledgement clears the pending token", repo.pendingAcknowledgementTokens().isEmpty())
         assertFalse(repo.retryPendingAcknowledgement("tok-lost"))
+    }
+
+    @Test
+    fun wallClockStepBackDoesNotStrandPendingAcknowledgementRetry() {
+        var now = 1_000_000_000_000L
+        var elapsed = 1_000_000L
+        val repo = BillingRepository(
+            FakePrefs(),
+            debugMode = false,
+            deferAcknowledgement = true,
+            nowMs = { now },
+            elapsedMs = { elapsed }
+        )
+        val sent = mutableListOf<String>()
+        repo.onPurchaseVerified = { _, _ -> }
+        repo.acknowledgementSender = { token, onResult ->
+            sent += token
+            // First call loses its callback; the retry succeeds.
+            if (sent.size >= 2) onResult(true)
+        }
+        repo.onAcknowledgementRetryNeeded = { _, _ -> }
+
+        repo.handleRecognizedPurchase(listOf(BillingRepository.SKU_INDIVIDUAL_PRO), "tok-back", isAcknowledged = false)
+        repo.acknowledgePendingPurchase("tok-back")
+        assertEquals(1, sent.size)
+
+        // The wall clock jumps backward an hour while monotonic time passes the timeout:
+        // the retry must still be considered due and the in-flight guard must not block it.
+        now -= 3_600_000L
+        elapsed += BillingRepository.ACK_CALLBACK_TIMEOUT_MS + 1
+        assertTrue(
+            "monotonic elapsed time must trigger the timeout retry even when wall time steps back",
+            repo.retryPendingAcknowledgement("tok-back")
+        )
+        assertEquals(listOf("tok-back", "tok-back"), sent)
+        assertTrue(repo.pendingAcknowledgementTokens().isEmpty())
     }
 
     @Test

@@ -59,6 +59,11 @@ class TeamSyncEngine(
         context.getSharedPreferences("safetylog_sync_prefs", Context.MODE_PRIVATE)
     private val outboxPrefs: SharedPreferences =
         context.applicationContext.getSharedPreferences("safetylog_sync_outbox", Context.MODE_PRIVATE)
+    // Serializes every read-modify-write of the outbox JSON (concurrent post-save writes/removals).
+    private val outbox = LockedOutbox(
+        readJson = { outboxPrefs.getString(OUTBOX_KEY, null) },
+        writeJson = { outboxPrefs.edit().putString(OUTBOX_KEY, it).apply() }
+    )
 
     companion object {
         private const val KEY_CUSTOM_REST_ENDPOINT = "sync_rest_endpoint"
@@ -746,26 +751,17 @@ class TeamSyncEngine(
     }
 
     /** Number of failed inspection dispatches waiting for retry. */
-    fun pendingOutboxCount(): Int = SyncOutboxCodec.list(outboxPrefs.getString(OUTBOX_KEY, null)).size
+    fun pendingOutboxCount(): Int = outbox.list().size
 
     private fun currentAccountEmail(): String =
         try { secureStorage.loadUser()?.email.orEmpty() } catch (_: Exception) { "" }
 
     internal fun enqueueOutboxEntry(id: String, payloadJson: String, owner: String = currentAccountEmail()) {
-        val updated = SyncOutboxCodec.enqueue(
-            existingJson = outboxPrefs.getString(OUTBOX_KEY, null),
-            id = id,
-            payloadJson = payloadJson,
-            nowMillis = System.currentTimeMillis(),
-            owner = owner
-        )
-        outboxPrefs.edit().putString(OUTBOX_KEY, updated).apply()
+        outbox.enqueue(id, payloadJson, owner)
     }
 
     internal fun removeOutboxEntry(id: String) {
-        val existing = outboxPrefs.getString(OUTBOX_KEY, null) ?: return
-        val updated = SyncOutboxCodec.remove(existing, id)
-        outboxPrefs.edit().putString(OUTBOX_KEY, updated).apply()
+        outbox.remove(id)
     }
 
     /**
@@ -778,11 +774,7 @@ class TeamSyncEngine(
         val currentEmail = currentAccountEmail()
         // No signed-in account: do not dispatch account-tagged payloads anywhere.
         if (currentEmail.isBlank()) return@withContext 0
-        val existingRaw = outboxPrefs.getString(OUTBOX_KEY, null)
-        val filtered = SyncOutboxCodec.dropMismatchedOwners(existingRaw, currentEmail)
-        if (filtered != (existingRaw ?: "")) {
-            outboxPrefs.edit().putString(OUTBOX_KEY, filtered).apply()
-        }
+        val filtered = outbox.dropMismatchedOwners(currentEmail)
         val entries = SyncOutboxCodec.list(filtered)
         if (entries.isEmpty()) return@withContext 0
         var sent = 0

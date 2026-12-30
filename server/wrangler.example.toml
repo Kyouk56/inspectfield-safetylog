@@ -9,10 +9,10 @@ id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
 
 [vars]
 # Must match the Web Client ID the Android app sends with its Google ID token.
-WEB_CLIENT_ID = "413064728802-16l026coaf3klbrf4gcua6v0qk2dqo44.apps.googleusercontent.com"
+WEB_CLIENT_ID = "your-web-client-id.apps.googleusercontent.com"
 ANDROID_PACKAGE = "com.safetylog.inspection.app"
 # Comma-separated list of verified Google accounts allowed to hold the OWNER role.
-OWNER_EMAILS = "owner@example.com,hexenginelabs@gmail.com"
+OWNER_EMAILS = "owner@example.com,owner2@example.com"
 # How long a signed authorization snapshot stays valid (default 15 min, clamped 60..86400). The app
 # may keep using a cached snapshot for read-only entitlements for up to 24h after it expires
 # (bounded client-side offline grace); privileged mutations always require an unexpired snapshot.

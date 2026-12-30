@@ -25,4 +25,28 @@ class KeystoreVaultChipTest {
         assertEquals(KeystoreVaultChip.ACTIVE, keystoreVaultChip(diag(true)))
         assertEquals(KeystoreVaultChip.FAILED, keystoreVaultChip(diag(false)))
     }
+
+    @Test
+    fun thrownSelfTestMapsToFailedNotUntested() {
+        assertEquals(
+            KeystoreVaultChip.FAILED,
+            keystoreVaultChipFromResult { throw IllegalStateException("keystore unavailable") }
+        )
+        assertEquals(
+            KeystoreVaultChip.ACTIVE,
+            keystoreVaultChipFromResult { diag(true) }
+        )
+        assertEquals(
+            KeystoreVaultChip.UNTESTED,
+            keystoreVaultChipFromResult { null }
+        )
+    }
+
+    @Test
+    fun chipLabelsAreShortAndAccurate() {
+        assertEquals("TESTING…", keystoreChipLabel(null))
+        assertEquals("ACTIVE", keystoreChipLabel(KeystoreVaultChip.ACTIVE))
+        assertEquals("FAILED", keystoreChipLabel(KeystoreVaultChip.FAILED))
+        assertEquals("NOT TESTED", keystoreChipLabel(KeystoreVaultChip.UNTESTED))
+    }
 }

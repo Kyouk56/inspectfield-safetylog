@@ -118,6 +118,139 @@ class InspectionUiStateTest {
         assertFalse(InspectionUiState().upgradePending)
     }
 
+    @Test
+    fun adBannerPaywallLaunchNeverArmsPendingUpgrade() {
+        // Opening the paywall from an ad banner never hit the quota wall: no quota request.
+        assertFalse(
+            InspectionViewModel.shouldArmPendingUpgrade(
+                releaseBuild = true,
+                quotaBlockedSaveRequested = false,
+                tier = SubscriptionTier.INDIVIDUAL_PRO
+            )
+        )
+        assertFalse(
+            InspectionViewModel.shouldArmPendingUpgrade(
+                releaseBuild = true,
+                quotaBlockedSaveRequested = false,
+                tier = SubscriptionTier.ENTERPRISE
+            )
+        )
+    }
+
+    @Test
+    fun adFreePurchaseNeverArmsPendingUpgrade() {
+        assertFalse(
+            InspectionViewModel.shouldArmPendingUpgrade(
+                releaseBuild = true,
+                quotaBlockedSaveRequested = true,
+                tier = SubscriptionTier.AD_FREE
+            )
+        )
+        assertFalse(
+            InspectionViewModel.shouldArmPendingUpgrade(
+                releaseBuild = true,
+                quotaBlockedSaveRequested = true,
+                tier = SubscriptionTier.FREE
+            )
+        )
+        // Test builds never arm (the synchronous test save path handles it).
+        assertFalse(
+            InspectionViewModel.shouldArmPendingUpgrade(
+                releaseBuild = false,
+                quotaBlockedSaveRequested = true,
+                tier = SubscriptionTier.INDIVIDUAL_PRO
+            )
+        )
+        // Only a quota-blocked save request for a Pro-type tier arms the release resume.
+        assertTrue(
+            InspectionViewModel.shouldArmPendingUpgrade(
+                releaseBuild = true,
+                quotaBlockedSaveRequested = true,
+                tier = SubscriptionTier.INDIVIDUAL_PRO
+            )
+        )
+        assertTrue(
+            InspectionViewModel.shouldArmPendingUpgrade(
+                releaseBuild = true,
+                quotaBlockedSaveRequested = true,
+                tier = SubscriptionTier.ENTERPRISE
+            )
+        )
+    }
+
+    @Test
+    fun validationOrQuotaBlocksKeepPendingUpgradeUntilProAtEntry() {
+        // Not Pro yet (validation failed / quota blocked): pending must be kept for resume.
+        assertFalse(
+            InspectionViewModel.shouldClearPendingUpgradeOnSave(isProEntitlement = false, upgradePending = true)
+        )
+        assertTrue(
+            InspectionViewModel.shouldClearPendingUpgradeOnSave(isProEntitlement = true, upgradePending = true)
+        )
+        assertFalse(
+            InspectionViewModel.shouldClearPendingUpgradeOnSave(isProEntitlement = true, upgradePending = false)
+        )
+    }
+
+    @Test
+    fun purchaseCancelRejectionAndErrorsClearPendingUpgrade() {
+        val armed = 5L
+        assertTrue(
+            InspectionViewModel.shouldClearPendingUpgrade(
+                com.safetylog.app.data.PurchaseFlowResult(
+                    code = com.android.billingclient.api.BillingClient.BillingResponseCode.USER_CANCELED,
+                    sequence = 6L
+                ),
+                armed
+            )
+        )
+        assertTrue(
+            InspectionViewModel.shouldClearPendingUpgrade(
+                com.safetylog.app.data.PurchaseFlowResult(
+                    code = com.safetylog.app.data.BillingRepository.PURCHASE_FLOW_VERIFICATION_REJECTED,
+                    sequence = 6L
+                ),
+                armed
+            )
+        )
+        assertTrue(
+            InspectionViewModel.shouldClearPendingUpgrade(
+                com.safetylog.app.data.PurchaseFlowResult(
+                    code = com.android.billingclient.api.BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE,
+                    sequence = 6L
+                ),
+                armed
+            )
+        )
+        // OK / stale events from before arming never clear the pending save.
+        assertFalse(
+            InspectionViewModel.shouldClearPendingUpgrade(
+                com.safetylog.app.data.PurchaseFlowResult(
+                    code = com.android.billingclient.api.BillingClient.BillingResponseCode.OK,
+                    sequence = 6L
+                ),
+                armed
+            )
+        )
+        assertFalse(
+            InspectionViewModel.shouldClearPendingUpgrade(
+                com.safetylog.app.data.PurchaseFlowResult(
+                    code = com.android.billingclient.api.BillingClient.BillingResponseCode.USER_CANCELED,
+                    sequence = 5L
+                ),
+                armed
+            )
+        )
+        assertFalse(InspectionViewModel.shouldClearPendingUpgrade(null, armed))
+    }
+
+    @Test
+    fun pendingTimeoutClearsOnlyTheAttemptThatArmedIt() {
+        assertTrue(InspectionViewModel.shouldClearPendingOnTimeout(token = 2, currentToken = 2, upgradePending = true))
+        assertFalse(InspectionViewModel.shouldClearPendingOnTimeout(token = 1, currentToken = 2, upgradePending = true))
+        assertFalse(InspectionViewModel.shouldClearPendingOnTimeout(token = 2, currentToken = 2, upgradePending = false))
+    }
+
     private fun passedState() = InspectionUiState(
         isPressureOk = true,
         isHoseIntact = true,

@@ -36,6 +36,23 @@ import java.util.concurrent.ConcurrentHashMap
 internal enum class AcknowledgementPlan { ACKNOWLEDGE_NOW, DEFER_UNTIL_VERIFIED, DO_NOT_ACKNOWLEDGE }
 
 /**
+ * Latest Play purchase-flow outcome (additive UI signal): the BillingResponseCode from
+ * onPurchasesUpdated, or [BillingRepository.PURCHASE_FLOW_VERIFICATION_REJECTED] when the
+ * authorization server authoritatively rejects a verified purchase. Monotonic [sequence]
+ * lets observers ignore events that predate when they started waiting.
+ */
+data class PurchaseFlowResult(
+    val code: Int,
+    val sequence: Long,
+    val productId: String? = null
+) {
+    val isUserCancelled: Boolean get() = code == BillingClient.BillingResponseCode.USER_CANCELED
+    val isOk: Boolean get() = code == BillingClient.BillingResponseCode.OK
+    val isVerificationRejected: Boolean
+        get() = code == BillingRepository.PURCHASE_FLOW_VERIFICATION_REJECTED
+}
+
+/**
  * A server-rejected purchase remembered across process death: SKU, rejection time and the
  * account scope it was rejected for (a rejection under one app account must never block
  * the legitimate owner of the same Play purchase on the same device).
@@ -169,6 +186,16 @@ class BillingRepository private constructor(
     // Effective Tier: dynamically locks down to Free (or Ad-Free if lifetime owned) when subscription is cancelled or payment fails
     private val _effectiveTier = MutableStateFlow(calculateEffectiveTier(_currentTier.value, _paymentStatus.value, _hasOneTimeAdFree.value))
     val effectiveTier: StateFlow<SubscriptionTier> = _effectiveTier.asStateFlow()
+
+    // Additive UI signal of the latest Play purchase-flow outcome (cancel/error/verification
+    // rejection). Observers compare sequence numbers; the repository owns no coroutine scope.
+    private val purchaseFlowSequence = java.util.concurrent.atomic.AtomicLong(0L)
+    private val _purchaseFlowResult = MutableStateFlow<PurchaseFlowResult?>(null)
+    val purchaseFlowResult: StateFlow<PurchaseFlowResult?> = _purchaseFlowResult.asStateFlow()
+
+    private fun emitPurchaseFlowResult(code: Int, productId: String? = null) {
+        _purchaseFlowResult.value = PurchaseFlowResult(code, purchaseFlowSequence.incrementAndGet(), productId)
+    }
 
     // Backward-compatible flow: true only for a paid *subscription* in good standing.
     // AD_FREE is the lifetime ad-removal license and must not unlock Pro-only quotas.
@@ -644,6 +671,8 @@ class BillingRepository private constructor(
                 }
             }
         }
+        // Always publish the flow outcome so UIs waiting on a purchase can clear on cancel/error.
+        emitPurchaseFlowResult(billingResult.responseCode, purchases?.firstOrNull()?.products?.firstOrNull())
     }
 
     private fun handleValidPurchase(purchase: Purchase) {
@@ -984,6 +1013,7 @@ class BillingRepository private constructor(
             SKU_ENTERPRISE_SEAT -> if (_currentTier.value == SubscriptionTier.ENTERPRISE) revertUnverifiedPurchase()
             else -> revertUnverifiedPurchase()
         }
+        emitPurchaseFlowResult(PURCHASE_FLOW_VERIFICATION_REJECTED, productId.ifBlank { null })
     }
 
     private fun trackTokenSku(purchaseToken: String, sku: String) {
@@ -1668,6 +1698,8 @@ class BillingRepository private constructor(
     }
 
     companion object {
+        /** PurchaseFlowResult code used when the server authoritatively rejects a purchase. */
+        const val PURCHASE_FLOW_VERIFICATION_REJECTED = -1001
         private const val TAG = "BillingRepository"
         private const val MAX_RECONNECT_ATTEMPTS = 5
         private const val MAX_ENTERPRISE_SEATS = 100_000

@@ -203,9 +203,8 @@ fun InspectionFormScreen(
                 InspectionSavedSyncBanner(banner)
             }
 
-            // Release Play purchase pending: the save resumes automatically once Google Play
-            // confirms the upgrade; if the purchase was cancelled, reopening/dismissing the
-            // Pro sheet clears this note.
+            // Release Play purchase pending: the save resumes automatically once the purchase
+            // is verified by the server; cancellation, rejection, timeout or Dismiss clears it.
             if (uiState.upgradePending) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -214,7 +213,7 @@ fun InspectionFormScreen(
                     border = BorderStroke(1.dp, SafetyAmber)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
@@ -225,12 +224,16 @@ fun InspectionFormScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Purchase pending — this inspection saves automatically once Google Play confirms the upgrade. Cancelled? Dismiss the Pro sheet to clear.",
+                            text = "Purchase pending — this inspection saves automatically once your purchase is verified. If you cancel or verification fails, this clears.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 3,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
+                        TextButton(onClick = { viewModel.clearUpgradePending() }) {
+                            Text("Dismiss", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }

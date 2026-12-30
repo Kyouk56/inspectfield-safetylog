@@ -49,6 +49,23 @@ internal fun keystoreVaultChip(diag: com.safetylog.app.data.auth.KeystoreDiagnos
     else -> KeystoreVaultChip.FAILED
 }
 
+/** Maps a thrown self-test to FAILED rather than a misleading "not tested". */
+internal fun keystoreVaultChipFromResult(
+    runSelfTest: () -> com.safetylog.app.data.auth.KeystoreDiagnostics?
+): KeystoreVaultChip = try {
+    keystoreVaultChip(runSelfTest())
+} catch (_: Exception) {
+    KeystoreVaultChip.FAILED
+}
+
+/** Short chip labels so large fonts cannot clip the card title beside the chip. */
+internal fun keystoreChipLabel(chip: KeystoreVaultChip?): String = when (chip) {
+    null -> "TESTING…"
+    KeystoreVaultChip.ACTIVE -> "ACTIVE"
+    KeystoreVaultChip.FAILED -> "FAILED"
+    KeystoreVaultChip.UNTESTED -> "NOT TESTED"
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SettingsDeveloperSandboxCard(
@@ -313,7 +330,7 @@ internal fun SettingsIdentityVaultCard(
         key1 = app
     ) {
         value = withContext(Dispatchers.IO) {
-            keystoreVaultChip(runCatching { app?.authRepository?.runKeystoreDiagnostics() }.getOrNull())
+            keystoreVaultChipFromResult { app?.authRepository?.runKeystoreDiagnostics() }
         }
     }
 
@@ -384,15 +401,10 @@ internal fun SettingsIdentityVaultCard(
                 Surface(
                     shape = RoundedCornerShape(8.dp),
                     color = vaultChipColor.copy(alpha = 0.15f),
-                    modifier = Modifier.widthIn(max = 112.dp)
+                    modifier = Modifier.widthIn(max = 140.dp)
                 ) {
                     Text(
-                        text = when (currentChip) {
-                            null -> "TESTING…"
-                            KeystoreVaultChip.ACTIVE -> "AES-256 ACTIVE"
-                            KeystoreVaultChip.FAILED -> "FAILED"
-                            KeystoreVaultChip.UNTESTED -> "NOT TESTED"
-                        },
+                        text = keystoreChipLabel(currentChip),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = vaultChipColor,

@@ -18,6 +18,31 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/**
+ * Billing-gate role resolution mirroring the Dashboard: the cached signed snapshot wins
+ * within its offline grace; a rejected session is USER; a release build with the server
+ * configured but no authoritative snapshot never trusts a stale local role (USER). Test
+ * builds keep local role fallback.
+ */
+internal fun resolveBillingGateRole(
+    serverConfigured: Boolean,
+    snapshot: AuthorizationSnapshot?,
+    localRole: UserRole?,
+    sessionRejected: Boolean,
+    testControlsEnabled: Boolean,
+    nowEpochSeconds: Long
+): UserRole {
+    if (serverConfigured && sessionRejected) return UserRole.USER
+    val authoritative = AuthorizationPolicy.cachedAuthoritativeSnapshot(
+        serverConfigured = serverConfigured,
+        snapshot = snapshot,
+        nowEpochSeconds = nowEpochSeconds
+    )
+    if (authoritative != null) return authoritative.role
+    if (serverConfigured && !testControlsEnabled) return UserRole.USER
+    return localRole ?: UserRole.USER
+}
+
 @Immutable
 data class AuthUiState(
     val currentUser: AuthUser? = null,
@@ -316,16 +341,13 @@ class AuthViewModel(
             localPaymentStatus = repository.paymentStatus.value,
             nowEpochSeconds = now
         )
-        val role = AuthorizationPolicy.resolveReadOnlyRole(
+        val role = resolveBillingGateRole(
             serverConfigured = serverConfigured,
-            snapshot = AuthorizationPolicy.cachedAuthoritativeSnapshot(
-                serverConfigured = serverConfigured,
-                snapshot = signedSnapshot,
-                nowEpochSeconds = now
-            ),
+            snapshot = signedSnapshot,
             localRole = authRepository.currentUser.value?.role,
-            nowEpochSeconds = now,
-            sessionRejected = sessionRejected
+            sessionRejected = sessionRejected,
+            testControlsEnabled = com.safetylog.app.util.TestControls.isEnabled,
+            nowEpochSeconds = now
         )
         return !PaywallPolicy.corporateBillingRestricted(
             tier = status.tier,

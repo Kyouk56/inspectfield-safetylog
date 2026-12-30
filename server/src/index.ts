@@ -69,7 +69,8 @@ const MAX_FIELD_LENGTHS: Record<string, number> = {
 const DEFAULT_REFRESH_GRACE_SECONDS = 86400;
 const DEFAULT_MAX_SESSION_SECONDS = 30 * 86400;
 // Per-account email login failure lockout tiers (mirrors the app's backoff ladder).
-const LOGIN_BACKOFF_TIERS: Array<{ failures: number; lockSeconds: number }> = [
+// Sorted descending; lockSecondsForFailures reads this as the single source of the ladder.
+const LOGIN_LOCKOUT_TIERS: Array<{ failures: number; lockSeconds: number }> = [
   { failures: 15, lockSeconds: 900 },
   { failures: 10, lockSeconds: 120 },
   { failures: 5, lockSeconds: 30 },
@@ -80,6 +81,10 @@ const LOGIN_FAILURE_TTL_SECONDS = 3600;
 const DELETION_TOMBSTONE_PREFIX = "deleted:";
 const DELETION_COMPLETE_PREFIX = "deleted_done:";
 const DELETION_PENDING_PREFIX = "deleted_pending:";
+// Credential revocation marker (DELETE /v1/admin/credential): separate from the account
+// deletion tombstone so it invalidates snapshots on every route without enabling the
+// account-deletion repeat/no-op branch.
+const REVOCATION_MARKER_PREFIX = "revoked:";
 const DELETION_TOMBSTONE_TTL_SECONDS = 90 * 86400;
 // Per-account purchase-token binding index: `purchase_token_by_email:<emailHash>:<tokenHash>`.
 // Deletion only lists this small per-account prefix (10 pages x 1000 keys) and never reads
@@ -234,6 +239,24 @@ async function deletionTombstoneKey(email: string): Promise<string> {
   return `${DELETION_TOMBSTONE_PREFIX}${await sha256Hex(email.trim().toLowerCase())}`;
 }
 
+async function revocationMarkerKey(email: string): Promise<string> {
+  return `${REVOCATION_MARKER_PREFIX}${await sha256Hex(email.trim().toLowerCase())}`;
+}
+
+/** Epoch seconds of an inspector-credential revocation, or null when none exists. */
+async function readRevocationMarker(env: Env, email: string): Promise<number | null> {
+  const raw = await env.AUTH_REGISTRY.get(await revocationMarkerKey(email), { cacheTtl: KV_MIN_CACHE_TTL_SECONDS });
+  if (raw === null) return null;
+  const epochSeconds = Number(raw);
+  return Number.isFinite(epochSeconds) && epochSeconds > 0 ? Math.floor(epochSeconds) : null;
+}
+
+async function writeRevocationMarker(env: Env, email: string, epochSeconds: number): Promise<void> {
+  await env.AUTH_REGISTRY.put(await revocationMarkerKey(email), String(epochSeconds), {
+    expirationTtl: DELETION_TOMBSTONE_TTL_SECONDS,
+  });
+}
+
 /** Epoch seconds of a completed account deletion, or null when no tombstone exists. */
 async function readDeletionTombstone(env: Env, email: string): Promise<number | null> {
   const raw = await env.AUTH_REGISTRY.get(await deletionTombstoneKey(email), { cacheTtl: KV_MIN_CACHE_TTL_SECONDS });
@@ -310,20 +333,51 @@ async function clearDeletionPending(env: Env, emailHash: string): Promise<void> 
   await env.AUTH_REGISTRY.delete(deletionPendingKey(emailHash));
 }
 
+interface FreshSignInMarkers {
+  deletedAt: number | null;
+  revokedAt: number | null;
+}
+
 /**
- * authTime for a fresh explicit sign-in. The tombstone is never cleared (old snapshots stay
- * rejected until the tombstone's 90-day TTL), so a sign-in in the same second as the deletion
- * must land strictly after it: authTime = max(now, tombstone + 1). A fresh sign-in also cancels
- * any pending partial-deletion sweep, so an old pre-deletion snapshot can never resume it over
- * the re-created account's state.
+ * Completes any interrupted account deletion before a fresh explicit sign-in is processed.
+ *
+ * A deletion whose sweep failed mid-way leaves its tombstone without a matching completion
+ * marker. The sweep is COMPLETED here (before credentials are read or claims are built), so no
+ * partially deleted data (role, entitlement, roster row, bindings, login counter) leaks into
+ * the re-created account. An orphan pending marker (pending written, tombstone never written)
+ * never touched account data and is simply dropped. The tombstone and revocation marker are
+ * never cleared; the caller computes authTime strictly after them.
  */
-async function freshAuthTime(env: Env, email: string, nowSeconds: number): Promise<number> {
-  const deletedAt = await readDeletionTombstone(env, email);
-  if (deletedAt === null) return nowSeconds;
-  // Unconditional delete (a KV write) only for accounts that have a deletion tombstone, so a
-  // pending marker written moments ago can never hide behind a cached read.
-  await clearDeletionPending(env, await sha256Hex(email.trim().toLowerCase()));
-  return nowSeconds <= deletedAt ? deletedAt + 1 : nowSeconds;
+async function prepareFreshSignIn(env: Env, email: string): Promise<FreshSignInMarkers> {
+  const normalized = email.trim().toLowerCase();
+  const emailHash = await sha256Hex(normalized);
+  const pending = await readDeletionPending(env, emailHash);
+  const deletedAt = await readDeletionTombstone(env, normalized);
+  const revokedAt = await readRevocationMarker(env, normalized);
+
+  if (deletedAt !== null) {
+    const completedAt = await readDeletionComplete(env, emailHash);
+    if (completedAt !== deletedAt) {
+      // Finish the interrupted deletion sweep before the new account starts.
+      await deleteAccountData(env, normalized);
+      await writeDeletionComplete(env, emailHash, deletedAt);
+    }
+    // Clear the pending marker (and any stale one) now that the sweep is complete; the
+    // unconditional delete only happens for accounts that have a deletion tombstone so a
+    // marker written moments ago can never hide behind a cached read.
+    await clearDeletionPending(env, emailHash);
+  } else if (pending) {
+    // Orphan pending from a deletion that failed before its tombstone was written: nothing was
+    // deleted yet, so just drop the marker.
+    await clearDeletionPending(env, emailHash);
+  }
+  return { deletedAt, revokedAt };
+}
+
+/** authTime for a fresh sign-in: strictly after the newest tombstone/revocation marker. */
+function freshAuthTime(nowSeconds: number, markers: FreshSignInMarkers): number {
+  const floor = Math.max(markers.deletedAt ?? 0, markers.revokedAt ?? 0);
+  return nowSeconds <= floor ? floor + 1 : nowSeconds;
 }
 
 /** Per-account email login failure state; only failed password attempts write to KV. */
@@ -346,11 +400,14 @@ async function readLoginFailures(env: Env, key: string): Promise<{ failures: num
 
 function lockSecondsForFailures(failures: number): number {
   // Lock only when a threshold is crossed (5 -> 30s, 10 -> 2m, 15 -> 15m, and every failure
-  // past 15 re-arms 15m). A failure between thresholds after an expired lock does not re-lock,
-  // so the count accumulates toward the next tier while idle TTL expiry resets it.
-  if (failures >= 15) return 900;
-  if (failures === 10) return 120;
-  if (failures === 5) return 30;
+  // past the top threshold re-arms its duration). A failure between thresholds after an
+  // expired lock does not re-lock, so the count accumulates toward the next tier while idle
+  // TTL expiry resets it.
+  const highest = LOGIN_LOCKOUT_TIERS[0];
+  if (highest && failures >= highest.failures) return highest.lockSeconds;
+  for (const tier of LOGIN_LOCKOUT_TIERS) {
+    if (failures === tier.failures) return tier.lockSeconds;
+  }
   return 0;
 }
 
@@ -404,11 +461,18 @@ async function requireSnapshot(
       throw new UnauthorizedError("Session revoked");
     }
   }
+  const authTime = payload.authTime ?? payload.iat;
+  // An inspector-credential revocation invalidates every snapshot issued before it on every
+  // route, including the account-deletion path (a revoked credential's old snapshot must not
+  // reach DELETE /v1/account). Kept in a separate marker from the account-deletion tombstone.
+  const revokedAt = await readRevocationMarker(env, payload.email);
+  if (revokedAt !== null && typeof authTime === "number" && authTime <= revokedAt) {
+    throw new UnauthorizedError("account_deleted");
+  }
   if (!options.allowDeleted) {
     // A completed account deletion invalidates every snapshot issued before it on every route.
     // The tombstone is retained for its TTL; a fresh sign-in gets an authTime strictly after it.
     const deletedAt = await readDeletionTombstone(env, payload.email);
-    const authTime = payload.authTime ?? payload.iat;
     if (deletedAt !== null && typeof authTime === "number" && authTime <= deletedAt) {
       throw new UnauthorizedError("account_deleted");
     }
@@ -492,8 +556,10 @@ async function exchange(request: Request, env: Env): Promise<Response> {
 
   const identity = await verifyGoogleIdToken(idToken, env.WEB_CLIENT_ID, nonce);
   // Google sessions carry authTime (for the absolute session ceiling and the deletion
-  // tombstone) and never a sessionVersion. The tombstone is kept; authTime lands after it.
-  const authTime = await freshAuthTime(env, identity.email, Math.floor(Date.now() / 1000));
+  // tombstone) and never a sessionVersion. Any interrupted deletion is completed first; the
+  // tombstone is kept and authTime lands after it.
+  const markers = await prepareFreshSignIn(env, identity.email);
+  const authTime = freshAuthTime(Math.floor(Date.now() / 1000), markers);
   const claims = await registryFor(env).claimsFor(identity, ttlSeconds(env), null, { authTime });
   const snapshot = await issueSnapshot(claims, env);
   return json(env, request, { snapshot, expiresAt: claims.exp, email: claims.email, role: claims.role });
@@ -514,6 +580,9 @@ async function emailSignIn(request: Request, env: Env): Promise<Response> {
   // The failure count accumulates across expired locks (so the 10- and 15-failure tiers are
   // reachable); only the KV record's idle TTL expiry or a successful sign-in resets it.
   const priorFailures = failureState.failures;
+  // Complete any interrupted deletion BEFORE reading the credential, so a leftover credential
+  // from a partially failed deletion cannot sign in and partial data never reaches claims.
+  const markers = await prepareFreshSignIn(env, email);
   const registry = registryFor(env);
   const credential = await getCredential(env.AUTH_REGISTRY, email);
   if (!credential) {
@@ -535,7 +604,7 @@ async function emailSignIn(request: Request, env: Env): Promise<Response> {
     }
   }
   // The deletion tombstone is kept; this fresh sign-in lands strictly after it.
-  const authTime = await freshAuthTime(env, email, now);
+  const authTime = freshAuthTime(now, markers);
   const overrideRole = (registry.isOwner(email) || (await registry.hasRoleEntry(email))) ? null : credential.role;
   const claims = await registry.claimsFor(
     { email, subject: `email:${email}`, name: null },
@@ -566,12 +635,17 @@ async function removeCredentialForOwner(request: Request, env: Env): Promise<Res
   if (caller.role !== "OWNER") return json(env, request, { error: "owner_only" }, 403);
   const body = await readBody(request);
   const email = stringField(body, "email").toLowerCase();
-  // Monotonic tombstone written BEFORE the destructive writes, so every already-issued snapshot
-  // for the email stops working now (including a same-second fresh sign-in at tombstone + 1)
-  // even if a later credential/role write fails mid-way; a retry repeats it idempotently.
+  // Monotonic revocation marker written BEFORE the destructive writes, so every already-issued
+  // snapshot for the email stops working now (including a same-second fresh sign-in at a
+  // marker + 1) even if a later credential/role write fails mid-way; a retry repeats it
+  // idempotently. It is a separate key from the account-deletion tombstone, so it never puts
+  // DELETE /v1/account into its repeat/no-op branch; it is monotonic over the deletion
+  // tombstone too so same-second sign-ins after a deletion are covered.
   const now = Math.floor(Date.now() / 1000);
-  const previous = await readDeletionTombstone(env, email);
-  await writeDeletionTombstone(env, email, nextTombstoneEpoch(now, previous));
+  const previousRevocation = await readRevocationMarker(env, email);
+  const previousDeletion = await readDeletionTombstone(env, email);
+  const base = Math.max(previousRevocation ?? 0, previousDeletion ?? 0);
+  await writeRevocationMarker(env, email, nextTombstoneEpoch(now, base));
   await deleteCredential(env.AUTH_REGISTRY, email);
   await registryFor(env).setRole(email, "USER", caller.email);
   return json(env, request, { ok: true, email });
@@ -900,7 +974,12 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
 
   const tokenHash = await sha256Hex(purchaseToken);
   const bindingKey = `purchase_token:${tokenHash}`;
-  const preBindingReject = replayRejection(env, request, await env.AUTH_REGISTRY.get(bindingKey), callerEmail);
+  const preBindingReject = replayRejection(
+    env,
+    request,
+    await env.AUTH_REGISTRY.get(bindingKey, { cacheTtl: KV_MIN_CACHE_TTL_SECONDS }),
+    callerEmail
+  );
   if (preBindingReject) return preBindingReject;
 
   // Android sets Play's obfuscatedAccountId to sha256Hex(lowercased email).
@@ -917,7 +996,7 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
   }
 
   // KV is eventually consistent: another account may have bound this token while Play was queried.
-  const rawBindingAfterVerify = await env.AUTH_REGISTRY.get(bindingKey);
+  const rawBindingAfterVerify = await env.AUTH_REGISTRY.get(bindingKey, { cacheTtl: KV_MIN_CACHE_TTL_SECONDS });
   const postReplayReject = replayRejection(env, request, rawBindingAfterVerify, callerEmail);
   if (postReplayReject) return postReplayReject;
   const bindingAfterVerify = parsePurchaseBinding(rawBindingAfterVerify);
@@ -1115,12 +1194,14 @@ async function deleteAccount(request: Request, env: Env): Promise<Response> {
     return json(env, request, { ok: true, deleted });
   }
 
-  // Monotonic tombstone (and pending marker naming this initiator) written before the sweeps:
-  // >= now, strictly past any earlier tombstone, and >= this caller's authTime so the snapshot
-  // that triggered the deletion is invalidated too.
+  // Pending marker written BEFORE the tombstone: if the pending write fails no tombstone was
+  // written either, so a retry still takes this normal path and deletes the data (a tombstone
+  // without a pending marker would make every retry look like an unrelated repeat no-op). The
+  // tombstone is monotonic: >= now, strictly past any earlier tombstone, and >= this caller's
+  // authTime so the snapshot that triggered the deletion is invalidated too.
   const nextTombstone = nextTombstoneEpoch(now, existingTombstone, authTime);
-  await writeDeletionTombstone(env, callerEmail, nextTombstone);
   await writeDeletionPending(env, emailHash, { deletedAt: nextTombstone, authTime });
+  await writeDeletionTombstone(env, callerEmail, nextTombstone);
   const deleted = await deleteAccountData(env, callerEmail);
   await writeDeletionComplete(env, emailHash, nextTombstone);
   await clearDeletionPending(env, emailHash);

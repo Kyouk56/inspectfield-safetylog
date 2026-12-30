@@ -80,7 +80,7 @@ defaults instead of parsing as `0`; set values are then clamped to the listed ra
 | `POST` | `/v1/auth/refresh` | snapshot bearer | Re-check registry, return fresh snapshot; rejects revoked/rotated inspector credentials (`sessionVersion` mismatch, keeping the credential-role fallback used at sign-in), sessions older than `MAX_SESSION_SECONDS`, and pre-deletion snapshots (`401 account_deleted`) |
 | `GET` | `/v1/me` | snapshot bearer | Return decoded authoritative claims |
 | `POST` | `/v1/admin/credential` | OWNER snapshot | `{email, password, role}` — create/replace an inspector login (min 12 chars, never OWNER); a replacement bumps its `sessionVersion`, invalidating old snapshots on every authenticated route |
-| `DELETE` | `/v1/admin/credential` | OWNER snapshot | `{email}` — revoke an inspector login and write a deletion tombstone (all existing snapshots for that email, Google-subject included, rejected immediately with `401 account_deleted`) |
+| `DELETE` | `/v1/admin/credential` | OWNER snapshot | `{email}` — revoke an inspector login and write a monotonic credential-revocation marker `revoked:<emailHash>` (separate from the account-deletion tombstone); all existing snapshots for that email, Google-subject included, are rejected immediately on every route with `401 account_deleted` |
 | `POST` | `/v1/admin/role` | OWNER snapshot | `{email, role}` — OWNER cannot be assigned here |
 | `POST` | `/v1/admin/entitlement` | OWNER / ACCOUNT_ADMIN snapshot | `{email, tier, paymentStatus?, seats?}` — Enterprise seats are provisioned here (not derived from Play) |
 | `PUT` | `/v1/admin/team` | OWNER / ACCOUNT_ADMIN / MANAGER snapshot | `{members: [...]}` — max 100 members and 16 KiB serialized roster (`400 team_too_large`), duplicate emails and non-boolean `isActive` rejected (`400 invalid_members`); MANAGER cannot create/edit/disable/remove ACCOUNT_ADMIN rows; non-OWNER callers cannot drop/alter OWNER-allowlisted rows (`403 owner_role_forbidden`) |
@@ -177,7 +177,8 @@ demotes or disables an existing one.
   refresh. Legacy snapshots without `sessionVersion` keep working while the credential exists.
   A monotonic `cred_seq:<emailHash>` key survives credential deletion and account deletion, so
   a re-provisioned credential continues the version sequence and pre-deletion tokens stay
-  rejected (by the tombstone, then by the version check).
+  rejected (the version check in `requireSnapshot` runs first, then the deletion tombstone /
+  credential-revocation marker checks).
 
 ### Team roster limits and role precedence
 
@@ -208,7 +209,8 @@ advances the count without re-locking until the next threshold, and the record's
 `expirationTtl` is the reset.
 
 KV consistency: sensitive per-account reads (credential, role, entitlement, team roster,
-deletion tombstone/completion/pending, login failures, limiter counters) pass `cacheTtl: 30`,
+deletion tombstone/completion/pending, revocation markers, login failures, limiter counters,
+purchase-token binding reads) pass `cacheTtl: 30`,
 the platform minimum. KV is still eventually consistent — a write can take up to the cache /
 propagation window (tens of seconds) to be visible in another colo, so a rotation, deletion or
 role change may be honored slightly later by a request served elsewhere. Strong consistency
@@ -225,25 +227,31 @@ lists only that prefix and never reads binding values, bounded to 10 passes × 1
 legacy unindexed bindings are not swept), and the login-failure counter. It first writes a
 monotonic `deleted:<emailHash>` tombstone = `max(now, previous + 1, caller authTime)` (epoch
 seconds, 90-day TTL) and only then runs the sweeps. Every authenticated route
-(`requireSnapshot`) rejects snapshots with `authTime` (or legacy `iat`) `<=` that epoch with
-`401 {error:"account_deleted"}`; the credential `sessionVersion` check runs even on DELETE, so
-a rotated snapshot gets `401 Session revoked` and can never delete re-provisioned state. The
-tombstone is **never cleared**: a fresh Google exchange (or email sign-in after an OWNER
-re-provisions the credential) gets `authTime = max(now, tombstone + 1)` and starts a clean
-`USER`/`FREE` account, while pre-deletion snapshots stay rejected until the tombstone expires.
-`DELETE /v1/admin/credential` writes the same monotonic tombstone (`max(now, previous + 1)`,
-invalidating all snapshots for the email, Google-subject included, even a same-second fresh
-sign-in landed at tombstone + 1), and the tombstone is written **before** the credential delete
-and role reset so a mid-way failure never leaves old snapshots valid (retry is idempotent).
-Cleanup of an account is non-atomic: the tombstone and a pending marker
-`deleted_pending:<emailHash>` = `{deletedAt, authTime}` are written first; a mid-sweep failure
-returns 5xx, and a retry with the same snapshot (matching pending authTime) finishes the sweeps
-under the same tombstone epoch, writes `deleted_done:<emailHash>` and clears the pending
-marker. A fresh sign-in after a partial failure clears the pending marker (cancelling the
-sweep), so an old pre-deletion snapshot's repeat finds no matching pending marker and returns
-zero counts without touching the re-created account. A repeat with a snapshot whose `authTime
-<= tombstone` after completion likewise makes no account-state writes (the delete rate-limit
-bucket is still updated first, so spamming can 429) and returns zero counts. The monotonic
+(`requireSnapshot`) rejects snapshots with `authTime` (or legacy `iat`) `<=` the tombstone or
+`<=` the credential-revocation marker `revoked:<emailHash>` with `401
+{error:"account_deleted"}`; the credential `sessionVersion` check runs even on DELETE, so a
+rotated snapshot gets `401 Session revoked` and can never delete re-provisioned state. Both
+markers are **never cleared**: a fresh Google exchange (or email sign-in after an OWNER
+re-provisions the credential) gets `authTime = max(now, tombstone + 1, revocation + 1)` and
+starts a clean `USER`/`FREE` account, while pre-deletion snapshots stay rejected until the
+markers expire. `DELETE /v1/admin/credential` writes the separate monotonic revocation marker
+(`max(now, previousRevocation + 1, deletionTombstone + 1)`) **before** the credential delete
+and role reset, so a mid-way failure never leaves old snapshots valid (retry idempotent); it
+invalidates all snapshots for the email (Google-subject included) and is enforced by
+`requireSnapshot` even on `DELETE /v1/account` — an old snapshot cannot get a 200 no-op from
+the account-deletion repeat branch, and the branch itself consults only `deleted:`. Cleanup of
+an account is non-atomic: the pending marker `deleted_pending:<emailHash>` = `{deletedAt,
+authTime}` is written **before** the tombstone (so a failed pending write leaves no tombstone
+and the retry still deletes normally); a mid-sweep failure returns 5xx, and a retry with the
+same snapshot (matching pending authTime) finishes the sweeps under the same tombstone epoch,
+writes `deleted_done:<emailHash>` and clears the pending marker. A fresh sign-in after a
+partial failure **completes the interrupted sweep** (credential/role/entitlement/roster
+row/bindings/login counter) before reading credentials or building claims, so the new account
+starts clean and no partially deleted data leaks; an orphan pending marker whose tombstone was
+never written is simply dropped. Old pre-deletion snapshots then get the zero-count no-op. A
+repeat with a snapshot whose `authTime <= tombstone` after completion likewise makes no
+account-state writes (the delete rate-limit bucket is still updated first, so spamming can
+429) and returns zero counts. The monotonic
 `cred_seq:<emailHash>` key is retained so re-provisioned credentials never reuse a
 `sessionVersion`. OWNER-allowlisted accounts lose stored data but stay `OWNER` via
 `OWNER_EMAILS`. The Worker stores no company OAuth/config keys to clear. Response is

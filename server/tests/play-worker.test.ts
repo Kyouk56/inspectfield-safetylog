@@ -145,7 +145,7 @@ function mockPlay(options: PlayMockOptions): { tokenCalls: number; playAuth: str
 
 test("Play subscriptionsv2 maps ACTIVE and IN_GRACE_PERIOD and reads the matching line item expiry", async () => {
   resetPlayAccessTokenCache();
-  const expiryActive = "2027-03-01T12:00:00.000Z";
+  const expiryActive = "2030-03-01T12:00:00.000Z";
   const mock = mockPlay({
     purchase: {
       subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",

@@ -107,3 +107,6 @@ Builds: opt-in sandbox debug (-PenableTestControls=true, local auth) and signed 
 - Final artifacts after agy repairs (supersede earlier cycle-2 hashes; prod cert da57baf0...b227, v29/1.0.26):
   - AAB 14,557,912 B SHA-256 36507A6D1D281FA02D69C851679BFAC9078E91C67FFA4977CBC188845F5D9AE7
   - APK 8,180,060 B SHA-256 BECF53369DFB57897F5DE6335859B68E2A7F7971C36BFFBC1C234AA7C29B3233
+
+## Push + CI/Pages (2026-12-30)
+- Pushed commit 2e8b8eb to origin/main. CI run 52799305885 SUCCESS 3/3 (server + Android debug + release validation with docs badge gate and ci-smoke artifact); Pages run 52799302501 SUCCESS -> live policy page Version 1.0.26 (Build 29), Dec 30, 2026. Pending: Worker deploy (observability), Play alpha upload, tester outreach.

@@ -207,3 +207,10 @@ User rules: full granular code review + repair -> DevOps review + repair -> UAT 
   2) AuthViewModel.canMutateNow null-app fallback localFallbackAllowed now TestControls.isEnabled && !serverConfigured.
   3) Corporate billing restriction card in Settings uses authoritativeRole.title (not preview role).
 - Re-verified: Android 385/385 tests (54 suites); validateReleaseConfig/assembleRelease/bundleRelease PASS; server typecheck exit 0 + 135/135 tests; wrangler dry-run PASS; rebuilt signed release smoke on emulator (0 of 5 free assets registered, Register -> Sign In, 0 FATAL). Final artifacts: AAB 14,557,912 B SHA-256 36507A6D1D281FA02D69C851679BFAC9078E91C67FFA4977CBC188845F5D9AE7; APK 8,180,060 B SHA-256 BECF53369DFB57897F5DE6335859B68E2A7F7971C36BFFBC1C234AA7C29B3233; prod cert da57baf0...b227; v29/1.0.26; release/ overwritten. Pending user confirmation: commit/push main + CI/Pages, Worker deploy with observability config, Play alpha upload, paused tester outreach.
+
+## 2026-12-30 - Pushed v1.0.26 (29) to main; CI + Pages green
+- Commit 2e8b8eb pushed to origin/main (49 files, untracked test/doc files + staged machine-local deletions included).
+- GitHub Actions CI run 52799305885 SUCCESS 3/3 (Server typecheck + 135 tests + wrangler dry-run; Android compile + 385 unit tests + debug APK; Android release validation + signed R8 APK/AAB with docs version-badge gate, jarsigner/AAB manifest check, ci-smoke artifact upload).
+- GitHub Pages run 52799302501 SUCCESS -> live https://kyouk56.github.io/inspectfield-safetylog/ serves Version 1.0.26 (Build 29), Last Updated December 30, 2026, with device-local quota disclosure.
+- Artifacts pushed: release/InspectField-SafetyLog-v1.0.26-build29-release.aab (14,557,912 B, SHA-256 36507A6D1D281FA02D69C851679BFAC9078E91C67FFA4977CBC188845F5D9AE7) and .apk (8,180,060 B, SHA-256 BECF53369DFB57897F5DE6335859B68E2A7F7971C36BFFBC1C234AA7C29B3233); prod cert da57baf0...b227.
+- Still pending user confirmation: Worker deploy with observability config; Play alpha upload of 1.0.26 (29); resume paused tester outreach (group email + Reddit swaps).

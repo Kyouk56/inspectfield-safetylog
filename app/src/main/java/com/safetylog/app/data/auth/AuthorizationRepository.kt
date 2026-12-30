@@ -207,22 +207,7 @@ class AuthorizationRepository internal constructor(
         val seq = nextRequestSequence()
         val signInSeq = signInSequence.incrementAndGet()
         return when (val result = api.exchange(idToken, nonce)) {
-            is ApiResult.Success -> {
-                val signInEpoch = sessionEpoch.get()
-                if (signInSeq < lastStoredSignInSequence.get()) {
-                    // A sign-in started later already stored its decision: never clear/overwrite
-                    // it; same-account stale responses return the stored decision, cross-account
-                    // ones are rejected.
-                    return store(result.value, signInEpoch, seq)
-                }
-                // New session epoch BEFORE beforeStore/store: an in-flight refresh for the
-                // previous account fails its epoch check and can never overwrite this one.
-                val newEpoch = beginNewSignInSession()
-                lastStoredSignInSequence.set(signInSeq)
-                beforeStore?.invoke()
-                // Only a sign-in may replace a different account's stored decision.
-                store(result.value, newEpoch, seq, allowAccountReplace = true)
-            }
+            is ApiResult.Success -> storeSignInResult(result.value, signInSeq, seq, beforeStore)
             is ApiResult.HttpError -> result
             is ApiResult.NetworkError -> result
             is ApiResult.InvalidResponse -> result
@@ -241,20 +226,57 @@ class AuthorizationRepository internal constructor(
         val seq = nextRequestSequence()
         val signInSeq = signInSequence.incrementAndGet()
         return when (val result = api.signInWithEmail(email, password)) {
-            is ApiResult.Success -> {
-                val signInEpoch = sessionEpoch.get()
-                if (signInSeq < lastStoredSignInSequence.get()) {
-                    return store(result.value, signInEpoch, seq)
-                }
-                val newEpoch = beginNewSignInSession()
-                lastStoredSignInSequence.set(signInSeq)
-                beforeStore?.invoke()
-                store(result.value, newEpoch, seq, allowAccountReplace = true)
-            }
+            is ApiResult.Success -> storeSignInResult(result.value, signInSeq, seq, beforeStore)
             is ApiResult.HttpError -> result
             is ApiResult.NetworkError -> result
             is ApiResult.InvalidResponse -> result
         }
+    }
+
+    /**
+     * Applies a successful server sign-in response AT MOST ONCE and only after the returned
+     * token parses/verifies locally. The previous snapshot is cleared, [beforeStore] (prior
+     * account state reset) runs, and [lastStoredSignInSequence] advances ONLY for a snapshot
+     * that is valid and actually stored: an invalid token or a superseded attempt leaves the
+     * previous session (snapshot, persisted token, billing/account state) untouched.
+     */
+    private suspend fun storeSignInResult(
+        token: String,
+        signInSeq: Long,
+        requestSeq: Long,
+        beforeStore: (() -> Unit)?
+    ): ApiResult<AuthorizationSnapshot> {
+        // Validate BEFORE any destructive step (epoch bump, snapshot clear, beforeStore wipe).
+        val parsed = AuthorizationSnapshot.parseAndVerify(token, publicKeySpkiBase64)
+            ?: return ApiResult.InvalidResponse("Server returned an invalid signed snapshot")
+
+        if (signInSeq < lastStoredSignInSequence.get()) {
+            // A newer sign-in already stored its decision. Never store/reset for this older
+            // attempt: if a snapshot exists, delegate to store() (same-account returns current,
+            // cross-account drops); if none exists, the newer attempt is still applying, so
+            // this older sign-in cannot safely store without its own reset -> reject.
+            if (_snapshot.value != null) {
+                return store(token, sessionEpoch.get(), requestSeq, preParsed = parsed)
+            }
+            return ApiResult.InvalidResponse("Sign-in superseded by a newer sign-in attempt")
+        }
+
+        // Valid snapshot: start the new session epoch (drops in-flight previous-account
+        // responses), wipe previous in-memory snapshot, reset prior account state, then store.
+        val newEpoch = beginNewSignInSession()
+        beforeStore?.invoke()
+        if (sessionEpoch.get() != newEpoch) {
+            // A concurrent sign-out / newer session superseded us before the store; do not
+            // touch the new session with this sign-in's snapshot.
+            return ApiResult.InvalidResponse("Session changed before the snapshot was stored")
+        }
+        val outcome = store(token, newEpoch, requestSeq, allowAccountReplace = true, preParsed = parsed)
+        if (outcome is ApiResult.Success && outcome.value.token == token) {
+            // Only advance after THIS sign-in snapshot was actually stored, so concurrent
+            // older sign-ins cannot skip their own session reset.
+            lastStoredSignInSequence.updateAndGet { current -> maxOf(current, signInSeq) }
+        }
+        return outcome
     }
 
     suspend fun refresh(): ApiResult<AuthorizationSnapshot> = refreshMutex.withLock {
@@ -354,7 +376,14 @@ class AuthorizationRepository internal constructor(
     suspend fun deleteAccount(): AccountDeletionOutcome {
         val current = _snapshot.value
             ?: return AccountDeletionOutcome.InvalidResponse("No authorization snapshot")
+        val epoch = sessionEpoch.get()
         val outcome = api.deleteAccount(current.token)
+        if (sessionEpoch.get() != epoch) {
+            // A sign-out / sign-in replaced the session while DELETE was in flight: never
+            // clear the NEW session with a stale deletion result.
+            Log.w(TAG, "Ignoring stale account-deletion outcome after the session changed")
+            return AccountDeletionOutcome.InvalidResponse("Session changed before the account deletion result was applied")
+        }
         when (outcome) {
             is AccountDeletionOutcome.Deleted, AccountDeletionOutcome.AlreadyDeleted -> clear()
             is AccountDeletionOutcome.HttpError ->
@@ -526,9 +555,10 @@ class AuthorizationRepository internal constructor(
         token: String,
         expectedEpoch: Long,
         requestSeq: Long,
-        allowAccountReplace: Boolean = false
+        allowAccountReplace: Boolean = false,
+        preParsed: AuthorizationSnapshot? = null
     ): ApiResult<AuthorizationSnapshot> {
-        val parsed = AuthorizationSnapshot.parseAndVerify(token, publicKeySpkiBase64)
+        val parsed = preParsed ?: AuthorizationSnapshot.parseAndVerify(token, publicKeySpkiBase64)
             ?: return ApiResult.InvalidResponse("Server returned an invalid signed snapshot")
         var storedNew = false
         var droppedStale = false

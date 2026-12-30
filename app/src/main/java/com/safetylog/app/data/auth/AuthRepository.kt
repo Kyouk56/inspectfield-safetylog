@@ -77,17 +77,16 @@ class AuthRepository(
     private val initialUserLoad = kotlinx.coroutines.CompletableDeferred<Unit>()
 
     /**
-     * Email of the account currently being server-validated during sign-in. Billing hooks
-     * (onSnapshotStored -> Play queryPurchases) fire while the snapshot is stored, BEFORE
-     * AuthRepository publishes the new user; exposing this candidate keeps Play callbacks /
-     * rejection scoping on the new account instead of the previous/null ("anon") user.
+     * Account email billing callbacks should scope to: the sign-in candidate while a
+     * server-validated sign-in is being stored (set inside beforeStore), otherwise the
+     * published user's email. Pending takes precedence over the stale previous user until the
+     * new user is published and the pending override is cleared.
      */
-    @Volatile
-    private var pendingBillingAccountEmail: String? = null
+    private val billingAccountEmailTracker = BillingAccountEmailTracker()
 
-    /** Account email billing callbacks should scope to (signed-in user or sign-in candidate). */
     fun currentBillingAccountEmail(): String? =
-        _currentUser.value?.email?.takeIf { it.isNotBlank() } ?: pendingBillingAccountEmail
+        billingAccountEmailTracker.resolve(_currentUser.value?.email)
+
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun runKeystoreDiagnostics(): KeystoreDiagnostics {
@@ -386,8 +385,8 @@ class AuthRepository(
                 // signed decision. If the server cannot verify the session, do not leave an
                 // unverified session pretending to be signed in.
                 if (ServerAuthorization.isConfigured && authorizationRepository != null) {
+                    var pendingSet = false
                     val result = try {
-                        pendingBillingAccountEmail = userEmail
                         authorizationRepository.exchange(
                             googleIdToken,
                             rawNonce,
@@ -395,10 +394,17 @@ class AuthRepository(
                             // verified this account and BEFORE the snapshot is stored / the
                             // onSnapshotStored hook queries Play: failed sign-ins never reset, and
                             // the old account's pending Play work is cleared before any query.
-                            beforeStore = { resetAccountStateForSignIn(userEmail) }
+                            beforeStore = {
+                                // Scope billing callbacks to the new account while its snapshot is
+                                // stored/hook fires (published user is still the previous/null one).
+                                billingAccountEmailTracker.beginPending(userEmail)
+                                pendingSet = true
+                                resetAccountStateForSignIn(userEmail)
+                            }
                         )
-                    } finally {
-                        pendingBillingAccountEmail = null
+                    } catch (e: Exception) {
+                        if (pendingSet) billingAccountEmailTracker.clearPending()
+                        throw e
                     }
                     when (result) {
                         is ApiResult.Success -> {
@@ -407,15 +413,26 @@ class AuthRepository(
                             secureStorage.saveUser(updated)
                             _currentUser.value = updated
                             _assignedRole.value = authoritativeRole
+                            // Clear only AFTER the new user is published.
+                            if (pendingSet) billingAccountEmailTracker.clearPending()
                             AuthResult.Success(updated)
                         }
                         // Failures leave the previously verified session untouched: the
                         // candidate account's state was never persisted (reset only runs in
                         // beforeStore on success), so a transient network/server error must
                         // not sign out or wipe the existing account (matches the email path).
-                        is ApiResult.HttpError -> AuthResult.Error("Authorization server rejected sign-in (HTTP ${result.code}): ${result.message}")
-                        is ApiResult.NetworkError -> AuthResult.Error("Could not verify sign-in with the authorization server: ${result.error.message ?: "network error"}")
-                        is ApiResult.InvalidResponse -> AuthResult.Error("Authorization server returned an invalid response; sign-in was not verified.")
+                        is ApiResult.HttpError -> {
+                            if (pendingSet) billingAccountEmailTracker.clearPending()
+                            AuthResult.Error("Authorization server rejected sign-in (HTTP ${result.code}): ${result.message}")
+                        }
+                        is ApiResult.NetworkError -> {
+                            if (pendingSet) billingAccountEmailTracker.clearPending()
+                            AuthResult.Error("Could not verify sign-in with the authorization server: ${result.error.message ?: "network error"}")
+                        }
+                        is ApiResult.InvalidResponse -> {
+                            if (pendingSet) billingAccountEmailTracker.clearPending()
+                            AuthResult.Error("Authorization server returned an invalid response; sign-in was not verified.")
+                        }
                     }
                 } else {
                     // Local/non-server mode: persist the session.
@@ -467,15 +484,20 @@ class AuthRepository(
                 if (password.isNullOrBlank()) {
                     return@withContext AuthResult.Error("Inspector password is required.")
                 }
+                var pendingSet = false
                 val result = try {
-                    pendingBillingAccountEmail = resolvedEmail
                     authorizationRepository.signInWithEmail(
                         resolvedEmail,
                         password,
-                        beforeStore = { resetAccountStateForSignIn(resolvedEmail) }
+                        beforeStore = {
+                            billingAccountEmailTracker.beginPending(resolvedEmail)
+                            pendingSet = true
+                            resetAccountStateForSignIn(resolvedEmail)
+                        }
                     )
-                } finally {
-                    pendingBillingAccountEmail = null
+                } catch (e: Exception) {
+                    if (pendingSet) billingAccountEmailTracker.clearPending()
+                    throw e
                 }
                 return@withContext when (result) {
                     is ApiResult.Success -> {
@@ -491,11 +513,22 @@ class AuthRepository(
                         secureStorage.saveUser(local)
                         _currentUser.value = local
                         _assignedRole.value = snapshot.role
+                        // Clear the pending billing scope only AFTER publishing the new user.
+                        if (pendingSet) billingAccountEmailTracker.clearPending()
                         AuthResult.Success(local)
                     }
-                    is ApiResult.HttpError -> AuthResult.Error("Sign-in failed: ${result.message}")
-                    is ApiResult.InvalidResponse -> AuthResult.Error("Sign-in failed: invalid server response")
-                    is ApiResult.NetworkError -> AuthResult.Error("Sign-in requires a connection to the authorization server.")
+                    is ApiResult.HttpError -> {
+                        if (pendingSet) billingAccountEmailTracker.clearPending()
+                        AuthResult.Error("Sign-in failed: ${result.message}")
+                    }
+                    is ApiResult.InvalidResponse -> {
+                        if (pendingSet) billingAccountEmailTracker.clearPending()
+                        AuthResult.Error("Sign-in failed: invalid server response")
+                    }
+                    is ApiResult.NetworkError -> {
+                        if (pendingSet) billingAccountEmailTracker.clearPending()
+                        AuthResult.Error("Sign-in requires a connection to the authorization server.")
+                    }
                 }
             }
 

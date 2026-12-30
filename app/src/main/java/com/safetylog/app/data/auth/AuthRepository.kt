@@ -357,11 +357,12 @@ class AuthRepository(
                 // signed decision. If the server cannot verify the session, do not leave an
                 // unverified session pretending to be signed in.
                 if (ServerAuthorization.isConfigured && authorizationRepository != null) {
-                    // Switching from a different signed-in account must not carry its
-                    // billing/roster/webhook state into the new session.
-                    resetAccountStateForSignIn(userEmail)
                     when (val result = authorizationRepository.exchange(googleIdToken, rawNonce)) {
                         is ApiResult.Success -> {
+                            // Reset only AFTER the server verified the account and BEFORE
+                            // publishing it: a failed sign-in must never wipe the currently
+                            // persisted account's billing/roster/sync state.
+                            resetAccountStateForSignIn(userEmail)
                             val authoritativeRole = result.value.role
                             val updated = user.copy(role = authoritativeRole)
                             secureStorage.saveUser(updated)
@@ -432,12 +433,12 @@ class AuthRepository(
                 if (password.isNullOrBlank()) {
                     return@withContext AuthResult.Error("Inspector password is required.")
                 }
-                // Wipe the previous account's billing/sync state BEFORE the server call:
-                // store() triggers onSnapshotStored (Play query) during sign-in, and it must
-                // run after a reset, not against the old account (matches the Google path).
-                resetAccountStateForSignIn(resolvedEmail)
                 return@withContext when (val result = authorizationRepository.signInWithEmail(resolvedEmail, password)) {
                     is ApiResult.Success -> {
+                        // Reset only after the server validated the password and before
+                        // publishing the new account: a failed sign-in must never wipe the
+                        // still-persisted previous account's billing/roster/sync state.
+                        resetAccountStateForSignIn(resolvedEmail)
                         val snapshot = result.value
                         val local = createSandboxUser(
                             displayName = resolvedName,

@@ -33,8 +33,9 @@ data class AccountDeletionAndClearResult(
     val outcome: AccountDeletionOutcome,
     val localClear: ClearLocalDataResult?
 ) {
+    /** True when the server confirmed the account is gone (incl. account_deleted tombstone). */
     val serverDeleted: Boolean
-        get() = outcome is AccountDeletionOutcome.Deleted || outcome is AccountDeletionOutcome.AlreadyDeleted
+        get() = AccountDataManager.isAccountGone(outcome)
 }
 
 /**
@@ -80,15 +81,16 @@ class AccountDataManager(
 ) {
 
     /**
-     * Deletes the server account and clears all local account data on success. On failure
-     * (network/HTTP/invalid) local data is left intact so the user can retry.
+     * Deletes the server account and clears all local account data when the server confirms
+     * deletion or reports the account_deleted tombstone (any status carrying that code).
+     * On failure (network/HTTP/invalid) local data is left intact so the user can retry.
      */
     suspend fun deleteAccountAndClearLocalData(): AccountDeletionAndClearResult = withContext(Dispatchers.IO) {
         val outcome = authRepository.deleteAccount()
-        when (outcome) {
-            is AccountDeletionOutcome.Deleted, AccountDeletionOutcome.AlreadyDeleted ->
-                AccountDeletionAndClearResult(outcome, clearLocalData())
-            else -> AccountDeletionAndClearResult(outcome, null)
+        if (isAccountGone(outcome)) {
+            AccountDeletionAndClearResult(outcome, clearLocalData())
+        } else {
+            AccountDeletionAndClearResult(outcome, null)
         }
     }
 
@@ -156,6 +158,18 @@ class AccountDataManager(
     }
 
     companion object {
+        /**
+         * True when the server confirmed the account is gone: a confirmed deletion, an
+         * AlreadyDeleted tombstone, or any HttpError carrying the account_deleted code/message.
+         * The caller must then wipe local data (and the policy never claims "erased" without it).
+         */
+        internal fun isAccountGone(outcome: AccountDeletionOutcome): Boolean = when (outcome) {
+            is AccountDeletionOutcome.Deleted, AccountDeletionOutcome.AlreadyDeleted -> true
+            is AccountDeletionOutcome.HttpError ->
+                outcome.errorCode == "account_deleted" || outcome.message == "account_deleted"
+            else -> false
+        }
+
         /** SharedPreferences files owned by account/vault data (theme prefs excluded). */
         internal val ACCOUNT_PREFS = listOf(
             "safetylog_sync_prefs",

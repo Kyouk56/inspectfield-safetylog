@@ -37,12 +37,53 @@ class AccountDataPolicyTest {
     }
 
     @Test
-    fun accountDeletedErrorCodeOnAnyStatusIsTreatedAsAlreadyDeleted() {
-        val result = AccountDataPolicy.accountDeletionResult(
-            AccountDeletionOutcome.HttpError(401, "account_deleted", "account_deleted")
+    fun accountDeletedErrorCodeOnAnyStatusRequiresLocalWipeForSuccess() {
+        // Any status carrying account_deleted is account-gone for the local-wipe path...
+        val outcome = AccountDeletionOutcome.HttpError(409, "account_deleted", "account_deleted")
+        assertTrue(com.safetylog.app.data.AccountDataManager.isAccountGone(outcome))
+        assertTrue(
+            com.safetylog.app.data.AccountDeletionAndClearResult(outcome, null).serverDeleted
         )
-        assertTrue(result.success)
-        assertTrue(result.message.contains("already deleted"))
+        // ...but policy never claims success/erased without a successful local wipe.
+        val withoutWipe = AccountDataPolicy.accountDeletionResult(
+            com.safetylog.app.data.AccountDeletionAndClearResult(outcome, null)
+        )
+        assertFalse(withoutWipe.success)
+        assertTrue(withoutWipe.message.contains("not cleared"))
+
+        val partialWipe = AccountDataPolicy.accountDeletionResult(
+            com.safetylog.app.data.AccountDeletionAndClearResult(
+                outcome,
+                com.safetylog.app.data.ClearLocalDataResult(false, listOf("database"))
+            )
+        )
+        assertFalse(partialWipe.success)
+        assertTrue(partialWipe.message.contains("could not be cleared"))
+        assertTrue(partialWipe.message.contains("database"))
+
+        val withWipe = AccountDataPolicy.accountDeletionResult(
+            com.safetylog.app.data.AccountDeletionAndClearResult(
+                outcome,
+                com.safetylog.app.data.ClearLocalDataResult.SUCCESS
+            )
+        )
+        assertTrue(withWipe.success)
+        assertTrue(withWipe.message.contains("already deleted"))
+        assertTrue(withWipe.message.contains("erased"))
+    }
+
+    @Test
+    fun nonTombstoneHttpErrorsAreNotAccountGone() {
+        assertFalse(
+            com.safetylog.app.data.AccountDataManager.isAccountGone(
+                AccountDeletionOutcome.HttpError(401, "unauthorized")
+            )
+        )
+        assertFalse(
+            com.safetylog.app.data.AccountDataManager.isAccountGone(
+                AccountDeletionOutcome.NetworkError(java.io.IOException("offline"))
+            )
+        )
     }
 
     @Test

@@ -51,7 +51,12 @@ object AccountDataPolicy {
     fun accountDeletionResult(result: AccountDeletionAndClearResult): AccountDeletionResult {
         val base = accountDeletionResult(result.outcome)
         if (!base.success) return base
-        val local = result.localClear ?: return base
+        val local = result.localClear
+            ?: return AccountDeletionResult(
+                success = false,
+                message = "The account is gone from the account service, but local data on this device " +
+                    "was not cleared. Use Clear Local Data to erase it."
+            )
         if (local.success) return base
         val detail = if (local.failures.isEmpty()) "some local data" else local.failures.joinToString(", ")
         return AccountDeletionResult(
@@ -71,7 +76,8 @@ object AccountDataPolicy {
             message = "This account was already deleted on the account service. Local data on this device was erased."
         )
         is AccountDeletionOutcome.HttpError -> when {
-            // Defensive: an active deletion tombstone can arrive as any status with the code.
+            // Active deletion tombstone arriving as any status: AccountDataManager treats it
+            // as account-gone and performs the local wipe before this result is shown.
             outcome.errorCode == "account_deleted" || outcome.message == "account_deleted" ->
                 AccountDeletionResult(
                     success = true,

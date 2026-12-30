@@ -3154,3 +3154,38 @@ test("deleting an inspector credential also invalidates Google snapshots for tha
     assert.equal((await res.json() as { error: string }).error, "account_deleted");
   }
 });
+
+test("a same-second credential delete advances the tombstone past a tombstone+1 fresh sign-in", async () => {
+  const { kv, store } = storeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
+  const tombstoneKey = `deleted:${await digestHex("edge@example.com")}`;
+  const futureTombstone = Math.floor(Date.now() / 1000) + 50;
+  await kv.put(tombstoneKey, String(futureTombstone));
+  await setCredential(kv, "edge@example.com", "password1234", "USER");
+
+  // Fresh sign-in lands at tombstone + 1 and is valid.
+  const signIn = await req(env, "/v1/auth/email", "POST", { email: "edge@example.com", password: "password1234" }, undefined, { "CF-Connecting-IP": "203.0.113.116" });
+  assert.equal(signIn.status, 200);
+  const freshToken = (await signIn.json() as { snapshot: string }).snapshot;
+  assert.equal((await readSnapshot(freshToken, env))?.authTime, futureTombstone + 1);
+  assert.equal((await req(env, "/v1/me", "GET", undefined, freshToken)).status, 200);
+  const googleToken = await issueSnapshot(claims({
+    sub: "google-edge", email: "edge@example.com", role: "USER", authTime: futureTombstone + 1,
+  }), env);
+
+  // Same-second credential revoke must write tombstone >= tombstone+1 (monotonic), not 'now'.
+  const removed = await req(env, "/v1/admin/credential", "DELETE", { email: "edge@example.com" }, ownerTok);
+  assert.equal(removed.status, 200);
+  assert.equal(store.get(tombstoneKey), String(futureTombstone + 1), "tombstone advances monotonically past the fresh authTime");
+
+  for (const [token, path, method] of [
+    [freshToken, "/v1/me", "GET"],
+    [freshToken, "/v1/auth/refresh", "POST"],
+    [googleToken, "/v1/me", "GET"],
+  ] as const) {
+    const res = await req(env, path, method, undefined, token, { "CF-Connecting-IP": "203.0.113.116" });
+    assert.equal(res.status, 401, `${method} ${path}`);
+    assert.equal((await res.json() as { error: string }).error, "account_deleted");
+  }
+});

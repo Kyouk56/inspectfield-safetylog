@@ -244,6 +244,15 @@ async function writeDeletionTombstone(env: Env, email: string, epochSeconds: num
   });
 }
 
+/**
+ * Monotonic tombstone epoch: strictly past any existing tombstone, never below now (or the
+ * caller's authTime floor), so a same-second revoke/delete always invalidates a tombstone+1
+ * fresh sign-in instead of writing a lower epoch.
+ */
+function nextTombstoneEpoch(nowSeconds: number, existing: number | null, floorEpoch = 0): number {
+  return Math.max(nowSeconds, (existing ?? 0) + 1, floorEpoch);
+}
+
 function deletionCompleteKey(emailHash: string): string {
   return `${DELETION_COMPLETE_PREFIX}${emailHash}`;
 }
@@ -511,8 +520,11 @@ async function removeCredentialForOwner(request: Request, env: Env): Promise<Res
   const email = stringField(body, "email").toLowerCase();
   await deleteCredential(env.AUTH_REGISTRY, email);
   await registryFor(env).setRole(email, "USER", caller.email);
-  // Tombstone so already-issued email snapshots stop working immediately, not just on refresh.
-  await writeDeletionTombstone(env, email, Math.floor(Date.now() / 1000));
+  // Monotonic tombstone so every already-issued snapshot for the email stops working now,
+  // including a same-second fresh sign-in that landed at an existing tombstone + 1.
+  const now = Math.floor(Date.now() / 1000);
+  const previous = await readDeletionTombstone(env, email);
+  await writeDeletionTombstone(env, email, nextTombstoneEpoch(now, previous));
   return json(env, request, { ok: true, email });
 }
 
@@ -1049,7 +1061,7 @@ async function deleteAccount(request: Request, env: Env): Promise<Response> {
 
   // Monotonic tombstone written before the sweeps: >= now, strictly past any earlier tombstone,
   // and >= this caller's authTime so the snapshot that triggered the deletion is invalidated too.
-  const nextTombstone = Math.max(now, (existingTombstone ?? 0) + 1, authTime);
+  const nextTombstone = nextTombstoneEpoch(now, existingTombstone, authTime);
   await writeDeletionTombstone(env, callerEmail, nextTombstone);
   const deleted = await deleteAccountData(env, callerEmail);
   await writeDeletionComplete(env, emailHash, nextTombstone);

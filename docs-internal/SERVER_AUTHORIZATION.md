@@ -343,9 +343,10 @@ this route (with **Clear Local Data**); the policy text is maintained separately
   snapshots stay rejected on read and refresh routes. The fresh sign-in starts a clean account
   (default `USER`/`FREE`, no roster row, no entitlement). After deletion the credential is
   gone, so email sign-in fails until an OWNER re-provisions it. `DELETE
-  /v1/admin/credential` writes the same tombstone, so revoking an inspector login invalidates
-  **all** snapshots for that email immediately — Google-subject snapshots included, not only
-  email-subject ones (revocation is email-scoped).
+  /v1/admin/credential` writes the same monotonic tombstone (`max(now, previous + 1)`), so
+  revoking an inspector login invalidates **all** snapshots for that email immediately — Google-
+  subject snapshots included, and even a same-second fresh sign-in that landed at an existing
+  tombstone + 1.
 - **Rotated credentials cannot use DELETE:** the credential `sessionVersion` check in
   `requireSnapshot` runs even on the deletion path, so a snapshot invalidated by a password
   rotation is rejected `401 Session revoked` and can never delete the re-provisioned
@@ -361,8 +362,10 @@ this route (with **Clear Local Data**); the policy text is maintained separately
   enforces the version on every authenticated route.
 - **Idempotent repeat:** a completed deletion records `deleted_done:<emailHash>` = the tombstone
   epoch. Calling DELETE again with a snapshot whose `authTime` is `<=` that tombstone epoch
-  when the completion marker matches returns `200` with all-`false`/`0` values and performs **no
-  writes at all** (tombstone and any later re-created account state are untouched). This
+  when the completion marker matches returns `200` with all-`false`/`0` values and makes **no
+  account-state writes** — the tombstone and any later re-created account state are untouched
+  (the per-account delete rate-limit bucket is still updated before this check, so spamming
+  the repeat can return `429` with `Retry-After`). This
   includes an old pre-deletion Google token after a fresh sign-in re-created the account.
   Response contains booleans/counts only, no PII:
   `{ ok: true, deleted: { credential, role, entitlement, rosterMember, bindings } }` where

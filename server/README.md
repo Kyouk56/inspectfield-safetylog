@@ -218,12 +218,14 @@ a rotated snapshot gets `401 Session revoked` and can never delete re-provisione
 tombstone is **never cleared**: a fresh Google exchange (or email sign-in after an OWNER
 re-provisions the credential) gets `authTime = max(now, tombstone + 1)` and starts a clean
 `USER`/`FREE` account, while pre-deletion snapshots stay rejected until the tombstone expires.
-`DELETE /v1/admin/credential` writes the same tombstone (it invalidates all snapshots for the
-email, Google-subject included). Cleanup is non-atomic: the tombstone is written first, a
+`DELETE /v1/admin/credential` writes the same monotonic tombstone (`max(now, previous + 1)`,
+invalidating all snapshots for the email, Google-subject included, even a same-second fresh
+sign-in landed at tombstone + 1). Cleanup is non-atomic: the tombstone is written first, a
 mid-sweep failure returns 5xx and a retry with the same snapshot finishes the sweeps under the
 same tombstone epoch, then writes `deleted_done:<emailHash>`; a repeat with a snapshot whose
-`authTime <= tombstone` after completion performs no writes and returns zero counts (so an old
-token cannot wipe a re-created account or move the tombstone). The monotonic
+`authTime <= tombstone` after completion makes no account-state writes (the delete rate-limit
+bucket is still updated first, so spamming can 429) and returns zero counts (so an old token
+cannot wipe a re-created account or move the tombstone). The monotonic
 `cred_seq:<emailHash>` key is retained so re-provisioned credentials never reuse a
 `sessionVersion`. OWNER-allowlisted accounts lose stored data but stay `OWNER` via
 `OWNER_EMAILS`. The Worker stores no company OAuth/config keys to clear. Response is

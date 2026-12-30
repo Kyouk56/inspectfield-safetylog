@@ -42,9 +42,9 @@ fun PaywallBottomSheet(
     paymentStatus: PaymentStatus = PaymentStatus.ACTIVE,
     userRole: UserRole = UserRole.USER,
     initialEnterpriseSeats: Int = 5,
-    // False when the privileged-mutation gate is closed (offline / stale snapshot / rejected
-    // session): the sheet disables billing actions and shows why instead of silently no-oping.
-    canMutate: Boolean = true,
+    // Fail-closed: false unless a caller explicitly passes its privileged-mutation gate
+    // (offline / stale snapshot / rejected session disables billing actions and shows why).
+    canMutate: Boolean = false,
     mutationBlockedMessage: String = PAYWALL_MUTATION_BLOCKED_MESSAGE,
     // Returns false when the action was refused (gate/role); callers must keep the sheet open.
     onSelectTier: (SubscriptionTier, Int) -> Boolean = { _, _ -> true },

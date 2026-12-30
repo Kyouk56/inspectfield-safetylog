@@ -450,6 +450,14 @@ internal fun SettingsTeamSyncCard(
                                 onShowPaywall()
                                 return@Button
                             }
+                            if (!uiState.userRole.canManageSettings) {
+                                Toast.makeText(
+                                    context,
+                                    "Permission Denied: Only Admins and Managers can run a cloud backup",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                return@Button
+                            }
                             if (cloudDriveUriInput.isBlank()) {
                                 onLaunchDocumentTree()
                                 return@Button
@@ -585,6 +593,14 @@ internal fun SettingsTeamSyncCard(
                         onClick = {
                             if (!uiState.canShareBetweenAccounts) {
                                 onShowPaywall()
+                                return@Button
+                            }
+                            if (!uiState.userRole.canManageSettings) {
+                                Toast.makeText(
+                                    context,
+                                    "Permission Denied: Only Admins and Managers can test the webhook",
+                                    Toast.LENGTH_SHORT
+                                ).show()
                                 return@Button
                             }
                             if (webhookUrlInput.isBlank()) {

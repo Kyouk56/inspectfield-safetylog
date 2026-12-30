@@ -282,12 +282,17 @@ class AuthViewModel(
         }
     }
 
-    fun launchBillingFlow(activity: android.app.Activity, tier: SubscriptionTier, seats: Int = 5) {
-        if (billingRepository != null) {
-            billingRepository.launchBillingFlow(activity, tier, seats)
-        } else {
+    /**
+     * Returns false when Play billing could not launch so the paywall stays open with the
+     * unavailable-billing toast. Debug builds treat the local simulation fallback as success.
+     */
+    fun launchBillingFlow(activity: android.app.Activity, tier: SubscriptionTier, seats: Int = 5): Boolean {
+        val repository = billingRepository
+        if (repository == null) {
             setSubscriptionTier(tier, seats)
+            return com.safetylog.app.util.TestControls.isEnabled
         }
+        return repository.launchBillingFlow(activity, tier, seats) || com.safetylog.app.util.TestControls.isEnabled
     }
 
     fun cancelSubscription() {

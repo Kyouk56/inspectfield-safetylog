@@ -232,9 +232,10 @@ fun AuthScreen(
             },
             onLaunchBilling = { act, tier, seats ->
                 if (!canMutate) return@PaywallBottomSheet false
-                viewModel.launchBillingFlow(act, tier, seats)
-                showPaywall = false
-                true
+                val launched = viewModel.launchBillingFlow(act, tier, seats)
+                // Keep the sheet open on failure; PaywallBottomSheet shows the unavailable toast.
+                if (launched) showPaywall = false
+                launched
             },
             onCancelSubscription = {
                 if (canMutate) viewModel.cancelSubscription()

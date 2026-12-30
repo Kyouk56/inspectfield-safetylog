@@ -1,21 +1,81 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Premium flat-vector emblem on a 24 grid, scaled 2.5x and centered in the safe zone. -->
     <group
-        android:scaleX="0.65"
-        android:scaleY="0.65"
-        android:translateX="18.9"
-        android:translateY="18.9">
-        <!-- Shield -->
+        android:scaleX="2.5"
+        android:scaleY="2.5"
+        android:translateX="24"
+        android:translateY="24">
+        <!-- Shield body: warm amber-to-ember gradient with softly rounded corners. -->
+        <path android:pathData="M12,2 L20.3,4.9 C20.56,4.98 20.7,5.18 20.7,5.44 V11.35 C20.7,16.3 17.0,20.35 12.36,22.26 C12.13,22.36 11.87,22.36 11.64,22.26 C7.0,20.35 3.3,16.3 3.3,11.35 V5.44 C3.3,5.18 3.44,4.98 3.7,4.9 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="5"
+                    android:startY="2"
+                    android:endX="19.5"
+                    android:endY="22">
+                    <item android:offset="0" android:color="#FFFFD08A" />
+                    <item android:offset="0.4" android:color="#FFF97316" />
+                    <item android:offset="1" android:color="#FFB93E0A" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <!-- Clipped gloss + inner shading for depth (no hard edges, no shadow blur). -->
+        <group>
+            <clip-path android:pathData="M12,2 L20.3,4.9 C20.56,4.98 20.7,5.18 20.7,5.44 V11.35 C20.7,16.3 17.0,20.35 12.36,22.26 C12.13,22.36 11.87,22.36 11.64,22.26 C7.0,20.35 3.3,16.3 3.3,11.35 V5.44 C3.3,5.18 3.44,4.98 3.7,4.9 Z" />
+            <path android:pathData="M2,1 H22 V10 C18.2,6.8 13,6.1 8.2,6.9 C6.2,7.2 3.9,7.8 2,8.7 Z">
+                <aapt:attr name="android:fillColor">
+                    <gradient
+                        android:type="linear"
+                        android:startX="12"
+                        android:startY="2"
+                        android:endX="12"
+                        android:endY="10">
+                        <item android:offset="0" android:color="#38FFFFFF" />
+                        <item android:offset="1" android:color="#00FFFFFF" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+            <path android:pathData="M2,13 H22 V24 H2 Z">
+                <aapt:attr name="android:fillColor">
+                    <gradient
+                        android:type="linear"
+                        android:startX="12"
+                        android:startY="12.5"
+                        android:endX="12"
+                        android:endY="22.5">
+                        <item android:offset="0" android:color="#00000000" />
+                        <item android:offset="1" android:color="#38000000" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+        </group>
+        <!-- Fine inner hairline for a machined rim. -->
         <path
-            android:fillColor="#EA580C"
-            android:pathData="M54,12 L84,24 C84,60 54,84 54,84 C54,84 24,60 24,24 Z" />
-        <!-- Inner check -->
+            android:fillColor="#00000000"
+            android:strokeColor="#66FFFFFF"
+            android:strokeWidth="0.45"
+            android:pathData="M12,3.15 L19.55,5.72 V11.35 C19.55,15.8 16.15,19.45 12.15,21.2 C8.15,19.45 4.45,15.8 4.45,11.35 V5.72 Z" />
+        <!-- Clean check mark: soft embossed shadow underneath, crisp white stroke on top. -->
         <path
-            android:fillColor="#FFFFFF"
-            android:pathData="M48,58 L36,46 L40,42 L48,50 L68,30 L72,34 Z" />
+            android:fillColor="#00000000"
+            android:strokeColor="#667C2D12"
+            android:strokeWidth="2.5"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:pathData="M7.4,12.15 L10.4,15.15 L16.6,8.65" />
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="2.5"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:pathData="M7.4,11.7 L10.4,14.7 L16.6,8.2" />
     </group>
 </vector>

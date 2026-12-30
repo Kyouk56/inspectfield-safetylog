@@ -114,3 +114,9 @@ Builds: opt-in sandbox debug (-PenableTestControls=true, local auth) and signed 
 ## Worker deploy + Play alpha submission (2026-12-30)
 - Worker safetylog-auth deployed: version 702eb00a-0e82-4203-8e07-d938ec8982cc (observability logs enabled in wrangler.toml); /health 200.
 - Play alpha release 29 (1.0.26) uploaded (AAB 14,557,912 B), v1.0.26 notes, 100% rollout, submitted: Publishing overview shows Changes in review / quick checks running.
+
+## 2026-12-30 - v1.0.27 (Build 30): premium icon + splash refresh
+- Design iterations: removed rejected halo/shadow/rim; removed failed Hex Engine Labs watermark (avatar too detailed/dark; collapsed to smudge, then a dot); reverted flame-tipped check that looked like a stray brush stroke.
+- Final design: deep navy gradient tile with soft warm radial glow (12%) + subtle glass sheen; layered amber->ember shield with clipped gloss/shade and fine inner rim; clean white embossed check (round caps); matching in-app splash lockup (dark emblem tile + title/subtitle/progress), monochrome/themed shield-with-check-cutout launcher layer, dedicated status-bar notification icon, dashboard brand mark cutout glyph.
+- Files: ic_launcher_background.xml/ic_launcher_foreground.xml (premium vectors), ic_launcher_monochrome.xml, ic_brand_mark.xml, ic_notification.xml, mipmap adaptive XMLs, MainActivity splash, DashboardScreen header, InspectionReminderManager/InspectionAlarmReceiver notification icons.
+- Verification: 385/385 Android tests; assembleDebug/assembleRelease/bundleRelease + validateReleaseConfig PASS; emulator-5554 release install launches to dashboard (0 of 5 free assets registered), no FATAL; artifacts AAB 14,565,098 B SHA-256 4B501175AB36B54BC5754A6F7A8AF5C0284D966F1FFE52E61706F236992FD5FA; APK 8,185,912 B SHA-256 1F0340D39D8BAB40F4830AD495013B5D9E4AFCC8698C7CBDE3EF55D31D0B6C88; prod cert da57baf0...b227; saved release/InspectField-SafetyLog-v1.0.27-build30-release.{aab,apk}.

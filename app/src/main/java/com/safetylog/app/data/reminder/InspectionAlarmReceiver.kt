@@ -75,7 +75,7 @@ class InspectionAlarmReceiver : BroadcastReceiver() {
                             "Tap to complete checklist audit and sign."
 
                     val notification = NotificationCompat.Builder(context, InspectionReminderManager.CHANNEL_ID)
-                        .setSmallIcon(R.drawable.ic_launcher_foreground)
+                        .setSmallIcon(R.drawable.ic_notification)
                         .setContentTitle(title)
                         .setContentText(summary)
                         .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
@@ -83,8 +83,8 @@ class InspectionAlarmReceiver : BroadcastReceiver() {
                         .setCategory(NotificationCompat.CATEGORY_REMINDER)
                         .setAutoCancel(true)
                         .setContentIntent(mainPendingIntent)
-                        .addAction(R.drawable.ic_launcher_foreground, "Inspect Now", inspectPendingIntent)
-                        .addAction(R.drawable.ic_launcher_foreground, "View History", historyPendingIntent)
+                        .addAction(R.drawable.ic_notification, "Inspect Now", inspectPendingIntent)
+                        .addAction(R.drawable.ic_notification, "View History", historyPendingIntent)
                         .build()
 
                     try {

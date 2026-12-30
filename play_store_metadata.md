@@ -62,9 +62,9 @@ Perform unlimited inspections free and register up to 5 new safety assets per ca
 
 ---
 
-## 4. Release Notes / What's New (v1.0.26 - Build 29)
+## 4. Release Notes / What's New (v1.0.27 - Build 30)
 
-- Free tier corrected: unlimited inspections, up to 5 new asset registrations per calendar month (Pro: unlimited assets)
-- Verified Owner accounts now default to the Owner role and can preview lower roles in Settings > Role Preview
-- Fixed the Role & Permissions dialog and equipment permissions so standard free users can register assets again
-- Asset registration quota is enforced when registering a new asset, with an upgrade prompt at the monthly limit
+- New premium app icon and splash screen: deep navy tile, layered amber shield and crisp white check
+- Refreshed Android themed (monochrome) icon, notification icon and dashboard brand mark
+- Startup screen polish with updated lockup, typography and progress styling
+- Includes all v1.0.26 free-tier and Owner role fixes

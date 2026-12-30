@@ -121,7 +121,7 @@ fun DashboardScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Shield,
+                                painter = androidx.compose.ui.res.painterResource(com.safetylog.app.R.drawable.ic_brand_mark),
                                 contentDescription = null,
                                 tint = Color.White,
                                 modifier = Modifier.size(24.dp)

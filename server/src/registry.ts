@@ -104,10 +104,21 @@ export class Registry {
     return raw !== null;
   }
 
+  /**
+   * Default roster key is stable (`team:default`, independent of OWNER_EMAILS) so editing the
+   * owner allowlist can never switch to an empty roster and silently drop roster-derived roles.
+   * An explicit per-owner scope keeps its hashed key.
+   */
   private async teamScopeKey(ownerEmail?: string): Promise<string> {
-    const scope = (ownerEmail ?? "").trim().toLowerCase() || [...this.ownerEmails].sort().join(",");
-    const digest = await this.sha256Hex(scope || "default");
-    return `team:${digest}`;
+    const explicit = (ownerEmail ?? "").trim().toLowerCase();
+    if (explicit) return `team:${await this.sha256Hex(explicit)}`;
+    return "team:default";
+  }
+
+  /** Pre-stable key (hash of sorted OWNER_EMAILS); read only as a fallback when no stable roster exists. */
+  private async legacyTeamScopeKey(): Promise<string> {
+    const scope = [...this.ownerEmails].sort().join(",") || "default";
+    return `team:${await this.sha256Hex(scope)}`;
   }
 
   async roleFor(email: string): Promise<UserRole> {
@@ -153,7 +164,11 @@ export class Registry {
   }
 
   async getTeam(ownerEmail?: string): Promise<TeamMemberClaim[]> {
-    const raw = await this.kv.get(await this.teamScopeKey(ownerEmail));
+    let raw = await this.kv.get(await this.teamScopeKey(ownerEmail));
+    if (raw === null && (ownerEmail ?? "").trim() === "") {
+      // Legacy roster written under the old owner-set-hashed key.
+      raw = await this.kv.get(await this.legacyTeamScopeKey());
+    }
     if (!raw) return [];
     try {
       const parsed = JSON.parse(raw);

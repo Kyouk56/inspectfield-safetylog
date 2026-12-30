@@ -74,13 +74,17 @@ const LOGIN_BACKOFF_TIERS: Array<{ failures: number; lockSeconds: number }> = [
   { failures: 5, lockSeconds: 30 },
 ];
 const LOGIN_FAILURE_TTL_SECONDS = 3600;
-// Account-deletion tombstone outlives any refresh chain (max 30d session ceiling) so an old
-// snapshot can never be refreshed after deletion, while a fresh explicit sign-in clears it.
+// Account-deletion tombstone outlives any refresh chain (max 30d session ceiling) so old
+// snapshots stay rejected; it is never cleared, and fresh sign-ins land strictly after it.
 const DELETION_TOMBSTONE_PREFIX = "deleted:";
+const DELETION_COMPLETE_PREFIX = "deleted_done:";
 const DELETION_TOMBSTONE_TTL_SECONDS = 90 * 86400;
-// Purchase-token binding sweep on account deletion: 10 pages x 1000 keys caps KV reads.
-const BINDING_SCAN_MAX_PAGES = 10;
-const BINDING_SCAN_PAGE_SIZE = 1000;
+// Per-account purchase-token binding index: `purchase_token_by_email:<emailHash>:<tokenHash>`.
+// Deletion only lists this small per-account prefix (10 pages x 1000 keys) and never reads
+// binding values, instead of scanning every binding in the namespace.
+const BINDING_INDEX_PREFIX = "purchase_token_by_email:";
+const BINDING_INDEX_MAX_PAGES = 10;
+const BINDING_INDEX_PAGE_SIZE = 1000;
 const DEFAULT_AUTH_RATE_LIMIT_MAX = 20;
 const DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECONDS = 60;
 const DEFAULT_PURCHASE_VERIFY_RATE_LIMIT_MAX = 20;
@@ -234,8 +238,26 @@ async function readDeletionTombstone(env: Env, email: string): Promise<number | 
   return Number.isFinite(epochSeconds) && epochSeconds > 0 ? Math.floor(epochSeconds) : null;
 }
 
-async function writeDeletionTombstone(env: Env, email: string, nowSeconds: number): Promise<void> {
-  await env.AUTH_REGISTRY.put(await deletionTombstoneKey(email), String(nowSeconds), {
+async function writeDeletionTombstone(env: Env, email: string, epochSeconds: number): Promise<void> {
+  await env.AUTH_REGISTRY.put(await deletionTombstoneKey(email), String(epochSeconds), {
+    expirationTtl: DELETION_TOMBSTONE_TTL_SECONDS,
+  });
+}
+
+function deletionCompleteKey(emailHash: string): string {
+  return `${DELETION_COMPLETE_PREFIX}${emailHash}`;
+}
+
+/** Tombstone epoch the last completed deletion wrote, or null when no deletion finished. */
+async function readDeletionComplete(env: Env, emailHash: string): Promise<number | null> {
+  const raw = await env.AUTH_REGISTRY.get(deletionCompleteKey(emailHash), { cacheTtl: 0 });
+  if (raw === null) return null;
+  const epochSeconds = Number(raw);
+  return Number.isFinite(epochSeconds) && epochSeconds > 0 ? Math.floor(epochSeconds) : null;
+}
+
+async function writeDeletionComplete(env: Env, emailHash: string, epochSeconds: number): Promise<void> {
+  await env.AUTH_REGISTRY.put(deletionCompleteKey(emailHash), String(epochSeconds), {
     expirationTtl: DELETION_TOMBSTONE_TTL_SECONDS,
   });
 }
@@ -314,25 +336,24 @@ async function requireSnapshot(
   if (!token) throw new UnauthorizedError("Missing bearer token");
   const payload = await readSnapshot(token, env, { expiredGraceSeconds: allowExpiredGraceSeconds });
   if (!payload) throw new UnauthorizedError("Invalid or expired authorization snapshot");
+  // A password rotation bumps the credential sessionVersion: snapshots carrying an older
+  // version are invalid on every authenticated route, including the account-deletion repeat
+  // path (a mismatched credential is never allowed to delete the re-provisioned state). A
+  // missing credential is inert here; credential removal writes a tombstone.
+  if (payload.sub.startsWith("email:") && payload.sessionVersion !== undefined) {
+    const email = payload.sub.slice("email:".length).trim().toLowerCase();
+    const credential = email ? await getCredential(env.AUTH_REGISTRY, email) : null;
+    if (credential && payload.sessionVersion !== credential.sessionVersion) {
+      throw new UnauthorizedError("Session revoked");
+    }
+  }
   if (!options.allowDeleted) {
-    // A completed account deletion invalidates every snapshot issued before it on every route
-    // (only the idempotent DELETE /v1/account itself opts out). The tombstone is retained for
-    // its TTL; a fresh sign-in gets an authTime strictly after it.
+    // A completed account deletion invalidates every snapshot issued before it on every route.
+    // The tombstone is retained for its TTL; a fresh sign-in gets an authTime strictly after it.
     const deletedAt = await readDeletionTombstone(env, payload.email);
     const authTime = payload.authTime ?? payload.iat;
     if (deletedAt !== null && typeof authTime === "number" && authTime <= deletedAt) {
       throw new UnauthorizedError("account_deleted");
-    }
-    // A password rotation bumps the credential sessionVersion: snapshots carrying an older
-    // version are invalid on every route, not only on refresh. Legacy snapshots without a
-    // sessionVersion keep working while the credential exists (credential removal writes a
-    // tombstone, so a deleted login's tokens are already rejected above).
-    if (payload.sub.startsWith("email:") && payload.sessionVersion !== undefined) {
-      const email = payload.sub.slice("email:".length).trim().toLowerCase();
-      const credential = email ? await getCredential(env.AUTH_REGISTRY, email) : null;
-      if (credential && payload.sessionVersion !== credential.sessionVersion) {
-        throw new UnauthorizedError("Session revoked");
-      }
     }
   }
   return payload;
@@ -760,6 +781,16 @@ function serializePurchaseBinding(email: string, productId: string): string {
   return JSON.stringify({ email, productId });
 }
 
+/**
+ * Stores a token binding plus its per-account alias, so account deletion can find every binding
+ * by listing the small `purchase_token_by_email:<emailHash>:` prefix instead of scanning values.
+ */
+async function putPurchaseBinding(env: Env, email: string, tokenHash: string, productId: string): Promise<void> {
+  await env.AUTH_REGISTRY.put(`purchase_token:${tokenHash}`, serializePurchaseBinding(email, productId));
+  const emailHash = await sha256Hex(email.trim().toLowerCase());
+  await env.AUTH_REGISTRY.put(`${BINDING_INDEX_PREFIX}${emailHash}:${tokenHash}`, productId);
+}
+
 /** Rejects a token bound to another account (403 replay). */
 function replayRejection(env: Env, request: Request, raw: string | null, callerEmail: string): Response | null {
   const binding = parsePurchaseBinding(raw);
@@ -885,7 +916,7 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
       }
     }
     if (keptInForce) {
-      await env.AUTH_REGISTRY.put(bindingKey, serializePurchaseBinding(callerEmail, productId));
+      await putPurchaseBinding(env, callerEmail, tokenHash, productId);
       const claims = await registry.claimsFor(
         { email: caller.email, subject: caller.sub, name: caller.name },
         ttlSeconds(env),
@@ -922,7 +953,7 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
       "play_store"
     );
   }
-  await env.AUTH_REGISTRY.put(bindingKey, serializePurchaseBinding(callerEmail, productId));
+  await putPurchaseBinding(env, callerEmail, tokenHash, productId);
 
   const claims = await registry.claimsFor(
     { email: caller.email, subject: caller.sub, name: caller.name },
@@ -934,43 +965,43 @@ async function verifyPurchase(request: Request, env: Env): Promise<Response> {
 }
 
 /**
- * Deletes every purchase-token binding owned by the account (JSON `{email, productId}` and
- * legacy bare-email bindings alike). Bounded: at most BINDING_SCAN_MAX_PAGES list pages.
+ * Deletes purchase-token bindings via the per-account index (`purchase_token_by_email:`), so
+ * deletion only lists that small prefix and never reads binding values. Bindings written
+ * before the index existed (no alias) are not swept; there are none expected in production.
+ * Bounded: at most BINDING_INDEX_MAX_PAGES list pages x 1000 keys.
  */
 async function deletePurchaseBindingsForEmail(env: Env, callerEmail: string): Promise<number> {
+  const emailHash = await sha256Hex(callerEmail);
+  const prefix = `${BINDING_INDEX_PREFIX}${emailHash}:`;
   let removed = 0;
-  let cursor: string | undefined;
-  for (let page = 0; page < BINDING_SCAN_MAX_PAGES; page += 1) {
-    const result = await env.AUTH_REGISTRY.list({
-      prefix: "purchase_token:",
-      limit: BINDING_SCAN_PAGE_SIZE,
-      cursor,
-    });
+  // Each pass lists from the start and deletes everything it sees, so a KV cursor can never
+  // point past keys removed during pagination (bounded to MAX_PAGES x PAGE_SIZE keys).
+  for (let page = 0; page < BINDING_INDEX_MAX_PAGES; page += 1) {
+    const result = await env.AUTH_REGISTRY.list({ prefix, limit: BINDING_INDEX_PAGE_SIZE });
+    if (result.keys.length === 0) break;
     for (const key of result.keys) {
-      const binding = parsePurchaseBinding(await env.AUTH_REGISTRY.get(key.name));
-      if (binding && binding.email === callerEmail) {
-        await env.AUTH_REGISTRY.delete(key.name);
+      const tokenHash = key.name.slice(prefix.length);
+      if (tokenHash) {
+        await env.AUTH_REGISTRY.delete(`purchase_token:${tokenHash}`);
         removed += 1;
       }
+      await env.AUTH_REGISTRY.delete(key.name);
     }
     if (result.list_complete) break;
-    cursor = result.cursor;
   }
   return removed;
 }
 
-/**
- * Self-service account deletion (Google Play data-deletion requirement). Deletes only the data
- * keyed by the caller's verified snapshot email — never another account's — and writes a
- * tombstone so snapshots issued before the deletion are rejected on every authenticated route.
- */
-async function deleteAccount(request: Request, env: Env): Promise<Response> {
-  // allowDeleted keeps the repeat call idempotent after the tombstone exists.
-  const caller = await requireSnapshot(request, env, 0, { allowDeleted: true });
-  const callerEmail = caller.email.trim().toLowerCase();
-  const limited = await enforceRateLimit(env, request, "account_delete_rate", callerEmail, authRateLimitConfig(env));
-  if (limited) return limited;
+interface DeletionCounts {
+  credential: boolean;
+  role: boolean;
+  entitlement: boolean;
+  rosterMember: boolean;
+  bindings: number;
+}
 
+/** One destructive sweep of the account's stored data; safe to repeat after a partial failure. */
+async function deleteAccountData(env: Env, callerEmail: string): Promise<DeletionCounts> {
   const registry = registryFor(env);
   const credential = (await getCredential(env.AUTH_REGISTRY, callerEmail)) !== null;
   await deleteCredential(env.AUTH_REGISTRY, callerEmail);
@@ -980,9 +1011,49 @@ async function deleteAccount(request: Request, env: Env): Promise<Response> {
   const bindings = await deletePurchaseBindingsForEmail(env, callerEmail);
   // Login failure counters are account-scoped KV data too.
   await env.AUTH_REGISTRY.delete(`login_fail:${await sha256Hex(callerEmail)}`);
-  await writeDeletionTombstone(env, callerEmail, Math.floor(Date.now() / 1000));
+  return { credential, role, entitlement, rosterMember, bindings };
+}
 
-  return json(env, request, { ok: true, deleted: { credential, role, entitlement, rosterMember, bindings } });
+/**
+ * Self-service account deletion (Google Play data-deletion requirement). Deletes only the data
+ * keyed by the caller's verified snapshot email — never another account's — and writes a
+ * monotonic tombstone BEFORE the sweeps so snapshots issued before the deletion are rejected on
+ * every authenticated route immediately, even if a sweep fails mid-way.
+ */
+async function deleteAccount(request: Request, env: Env): Promise<Response> {
+  // allowDeleted lets the repeat path apply its own tombstone/completion rules below; the
+  // credential sessionVersion check in requireSnapshot still rejects rotated credentials.
+  const caller = await requireSnapshot(request, env, 0, { allowDeleted: true });
+  const callerEmail = caller.email.trim().toLowerCase();
+  const limited = await enforceRateLimit(env, request, "account_delete_rate", callerEmail, authRateLimitConfig(env));
+  if (limited) return limited;
+
+  const emailHash = await sha256Hex(callerEmail);
+  const now = Math.floor(Date.now() / 1000);
+  const authTimeRaw = caller.authTime ?? caller.iat;
+  const authTime = typeof authTimeRaw === "number" && Number.isFinite(authTimeRaw) ? Math.floor(authTimeRaw) : now;
+  const existingTombstone = await readDeletionTombstone(env, callerEmail);
+
+  if (existingTombstone !== null && authTime <= existingTombstone) {
+    const completedAt = await readDeletionComplete(env, emailHash);
+    if (completedAt === existingTombstone) {
+      // Idempotent repeat from a pre-deletion snapshot: reads only, nothing modified, and the
+      // tombstone stays exactly as it was (a later fresh account is untouched).
+      return json(env, request, { ok: true, deleted: { credential: false, role: false, entitlement: false, rosterMember: false, bindings: 0 } });
+    }
+    // The tombstone came from an attempt that failed mid-sweep: finish it under the same epoch.
+    const deleted = await deleteAccountData(env, callerEmail);
+    await writeDeletionComplete(env, emailHash, existingTombstone);
+    return json(env, request, { ok: true, deleted });
+  }
+
+  // Monotonic tombstone written before the sweeps: >= now, strictly past any earlier tombstone,
+  // and >= this caller's authTime so the snapshot that triggered the deletion is invalidated too.
+  const nextTombstone = Math.max(now, (existingTombstone ?? 0) + 1, authTime);
+  await writeDeletionTombstone(env, callerEmail, nextTombstone);
+  const deleted = await deleteAccountData(env, callerEmail);
+  await writeDeletionComplete(env, emailHash, nextTombstone);
+  return json(env, request, { ok: true, deleted });
 }
 
 export default {

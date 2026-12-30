@@ -148,15 +148,37 @@ test("verifyPassword returns false on malformed stored hashes", async () => {
   assert.equal(await verifyPassword({ ...record, hash: "!!!" }, "correct horse battery"), false);
 });
 
-test("team storage is isolated per owner set and preserves addedEpochMs", async () => {
+test("default team roster uses a stable key independent of OWNER_EMAILS; explicit owner scopes stay isolated", async () => {
   const kv = fakeKv();
   const regA = new Registry(kv, ["ownerA@example.com"]);
   const regB = new Registry(kv, ["ownerB@example.com"]);
   await regA.setTeam([{ id: "1", email: "m@example.com", name: "M", role: "USER", isActive: true, addedEpochMs: 123 }]);
-  assert.equal((await regB.getTeam()).length, 0);
-  const stored = await regA.getTeam();
+  // Changing OWNER_EMAILS must not switch to an empty roster: both registries see `team:default`.
+  const stored = await regB.getTeam();
   assert.equal(stored.length, 1);
   assert.equal(stored[0]?.addedEpochMs, 123);
+  assert.ok((await regA.getTeam()).every((member) => member.email === "m@example.com"));
+
+  // Explicit per-owner scopes keep their own hashed keys.
+  await regA.setTeam([{ id: "s1", email: "scoped@example.com", name: "S", role: "MANAGER" }], "ownerA@example.com");
+  assert.equal((await regA.getTeam("ownerA@example.com")).length, 1);
+  assert.equal((await regB.getTeam("ownerB@example.com")).length, 0);
+  assert.equal((await regB.getTeam()).length, 1, "explicit scope does not touch the default roster");
+});
+
+test("a legacy owner-set-hashed roster is read as fallback until a stable roster is written", async () => {
+  const kv = fakeKv();
+  const reg = new Registry(kv, ["ownerA@example.com", "ownerB@example.com"]);
+  const legacyKey = `team:${await reg.sha256Hex("ownera@example.com,ownerb@example.com")}`;
+  await kv.put(legacyKey, JSON.stringify([
+    { id: "l1", email: "legacy@example.com", name: "Legacy", role: "MANAGER", isActive: true, addedEpochMs: 5 },
+  ]));
+  const fallback = await reg.getTeam();
+  assert.equal(fallback.length, 1);
+  assert.equal(fallback[0]?.email, "legacy@example.com");
+
+  await reg.setTeam([{ id: "n1", email: "new@example.com", name: "New", role: "USER" }]);
+  assert.deepEqual((await reg.getTeam()).map((member) => member.email), ["new@example.com"], "stable key wins once written");
 });
 
 test("registry rejects malformed team members", async () => {
@@ -198,7 +220,7 @@ test("registry bounds addedEpochMs to 13 digits and falls back to now", async ()
   assert.equal(stored[4]?.addedEpochMs, 1700000000123);
 
   // A poisoned stored record with an out-of-range value is dropped instead of echoed in the snapshot.
-  await kv.put(`team:${await reg.sha256Hex("default")}`, JSON.stringify([
+  await kv.put("team:default", JSON.stringify([
     { id: "1", email: "a@example.com", name: "A", role: "USER", isActive: true, addedEpochMs: 1e300 },
     { id: "2", email: "b@example.com", name: "B", role: "USER", isActive: true, addedEpochMs: 1700000000123 },
   ]));
@@ -544,7 +566,7 @@ test("claimsFor derives effective role from active roster membership, falling ba
   assert.equal((await registry.claimsFor(identity("owner@example.com"), 900)).role, "OWNER");
 
   // A poisoned roster OWNER row for a non-owner is clamped, never granted.
-  await kv.put(`team:${await registry.sha256Hex("owner@example.com")}`, JSON.stringify([
+  await kv.put("team:default", JSON.stringify([
     { id: "3", email: "sneaky@example.com", name: "S", role: "OWNER", isActive: true, addedEpochMs: 1 },
   ]));
   assert.equal((await registry.claimsFor(identity("sneaky@example.com"), 900)).role, "USER");
@@ -581,7 +603,7 @@ test("boundTeamForSnapshot truncates an oversized stored roster deterministicall
   }));
   // The member beyond the snapshot cutoff is a roster MANAGER: role still derives from the full roster.
   huge.push({ id: "last", email: "manager@example.com", name: "Mgr", role: "MANAGER", isActive: true, addedEpochMs: 1 });
-  await kv.put(`team:${await registry.sha256Hex("owner@example.com")}`, JSON.stringify(huge));
+  await kv.put("team:default", JSON.stringify(huge));
 
   const claims = await registry.claimsFor({ email: "manager@example.com", subject: "google-mgr", name: null }, 900);
   assert.equal(claims.role, "MANAGER");
@@ -650,7 +672,7 @@ test("registry deletion helpers remove only the target account and preserve OWNE
     { id: "w", email: "owner@example.com", name: "Owner", role: "USER", isActive: true },
   ]);
   // Poison an OWNER-role roster row for another account; deletion must leave it alone.
-  await kv.put(`team:${await registry.sha256Hex("owner@example.com")}`, JSON.stringify([
+  await kv.put("team:default", JSON.stringify([
     { id: "b", email: "buyer@example.com", name: "Buyer", role: "MANAGER", isActive: true },
     { id: "o", email: "other@example.com", name: "Other", role: "ACCOUNT_ADMIN", isActive: true },
     { id: "w", email: "owner@example.com", name: "Owner", role: "USER", isActive: true },
@@ -682,4 +704,22 @@ test("registry deletion helpers remove only the target account and preserve OWNE
   assert.equal(await registry.removeFromTeam("owner@example.com"), true);
   const after = await registry.getTeam();
   assert.deepEqual(after.map((member) => member.email).sort(), ["other@example.com", "root@example.com"]);
+});
+
+test("changing OWNER_EMAILS keeps roster-derived roles (stable team key)", async () => {
+  const kv = fakeKv();
+  const before = new Registry(kv, ["ownerA@example.com"]);
+  await before.setTeam([
+    { id: "1", email: "manager@example.com", name: "Manager", role: "MANAGER", isActive: true },
+    { id: "2", email: "admin@example.com", name: "Admin", role: "ACCOUNT_ADMIN", isActive: true },
+  ]);
+  // A deployment whose OWNER_EMAILS list changed (different set) still reads the same roster.
+  const after = new Registry(kv, ["ownerA@example.com", "ownerB@example.com"]);
+  const managerClaims = await after.claimsFor({ email: "manager@example.com", subject: "google-m", name: null }, 900);
+  assert.equal(managerClaims.role, "MANAGER");
+  const adminClaims = await after.claimsFor({ email: "admin@example.com", subject: "google-a", name: null }, 900);
+  assert.equal(adminClaims.role, "ACCOUNT_ADMIN");
+  // Removing the only owner from the list does not hide the roster either.
+  const emptyOwners = new Registry(kv, []);
+  assert.equal((await emptyOwners.claimsFor({ email: "manager@example.com", subject: "google-m", name: null }, 900)).role, "MANAGER");
 });

@@ -113,7 +113,7 @@ curl -X POST https://<worker>/v1/admin/entitlement \
 | `POST` | `/v1/auth/refresh` | snapshot bearer | re-read registry, issue fresh snapshot; carries `authTime`/`sessionVersion` unchanged |
 | `GET` | `/v1/me` | snapshot bearer | decoded authoritative claims |
 | `POST` | `/v1/admin/credential` | OWNER snapshot | `{email, password, role}` — create/replace an inspector login (min 12 chars, never OWNER); replacing bumps `sessionVersion`, invalidating old snapshots on every authenticated route (`401 Session revoked`) |
-| `DELETE` | `/v1/admin/credential` | OWNER snapshot | `{email}` — revoke an inspector login and write a deletion tombstone, so already-issued email snapshots are rejected immediately (`401 account_deleted`) |
+| `DELETE` | `/v1/admin/credential` | OWNER snapshot | `{email}` — revoke an inspector login and write a deletion tombstone, so every snapshot previously issued for that email (email- and Google-subject) is rejected immediately (`401 account_deleted`) |
 | `POST` | `/v1/admin/role` | OWNER snapshot | assign a non-owner role (preserves credential `sessionVersion`) |
 | `POST` | `/v1/admin/entitlement` | OWNER/ACCOUNT_ADMIN snapshot | set tier, status, seats (Enterprise seats are provisioned here) |
 | `PUT` | `/v1/admin/team` | OWNER/ACCOUNT_ADMIN/MANAGER snapshot | replace roster (max 100 members, 16 KiB JSON) |
@@ -140,8 +140,10 @@ Session model:
   `401 Session revoked` — a password rotation invalidates existing snapshots immediately, not
   only their refresh chain. Legacy snapshots without `sessionVersion` stay valid while the
   credential exists (default version `0`); a removed credential is covered by the tombstone
-  below. `/v1/auth/refresh` additionally requires the credential to exist (`401 Credential
-  revoked`) and the version to match.
+  below. This check also runs on the account-deletion route (before its `allowDeleted` shortcut
+  is applied), so a rotated-away snapshot can never delete the re-provisioned state.
+  `/v1/auth/refresh` additionally requires the credential to exist (`401 Credential revoked`)
+  and the version to match.
 
 Server-side hardening on these routes (all fail closed):
 
@@ -174,7 +176,12 @@ Server-side hardening on these routes (all fail closed):
   cannot be fetched/parsed (network error, non-2xx, no usable keys) — never a 500; malformed,
   badly signed, expired, wrong-audience/nonce tokens stay `401`. When Google returns an array
   `aud` claim, `azp` must equal `WEB_CLIENT_ID`.
-- Team roster authorization: effective snapshot role precedence is `OWNER_EMAILS` (always
+- Team roster authorization: the default roster is stored under a stable `team:default` key,
+  independent of `OWNER_EMAILS`, so changing the owner allowlist can never switch to an empty
+  roster and silently drop roster-derived roles. A roster written by an older deployment under
+  the previous owner-set-hashed key is read as a fallback until a stable roster is written; an
+  explicit per-owner scope argument (not used by the routes) keeps its hashed key. Effective
+  snapshot role precedence is `OWNER_EMAILS` (always
   `OWNER`) → ACTIVE roster row role (promotion/demotion/deactivation in `PUT /v1/admin/team`
   changes the next snapshot; an inactive member contributes no role) → inspector credential
   role (email sign-in/refresh with no role KV entry; refresh uses the same credential-role
@@ -311,24 +318,38 @@ this route (with **Clear Local Data**); the policy text is maintained separately
      with role `OWNER` are never touched). This Worker stores no company OAuth/config keys —
      the registry only holds role/entitlement/team/credential/bindings/login-failure keys — so
      nothing else account-scoped exists to clear here.
-  4. purchase-token bindings (`purchase_token:*`) whose stored email matches — both
-     `{email, productId}` records and legacy bare-email records. Bounded scan: at most 10 KV
-     list pages × 1000 keys.
+  4. purchase-token bindings via the per-account index (`purchase_token_by_email:<emailHash>:<tokenHash>`):
+     every binding write stores the binding (`purchase_token:<tokenHash>` = `{email, productId}`)
+     plus this alias, so deletion lists only the small per-account prefix and deletes each
+     alias and its `purchase_token:<tokenHash>` without ever reading binding values. Bounded:
+     at most 10 list passes × 1000 keys, re-listing from the start after each page is deleted
+     (so a KV cursor never skips keys removed during pagination). Legacy bindings written
+     before the index existed (no alias) are not swept — none are expected in production, and
+     any token re-verified later is rewritten with its alias.
   5. the per-account login-failure counter (`login_fail:<hash>`).
-- **Tombstone:** writes `deleted:<emailHash>` = epoch seconds (TTL 90 days). `requireSnapshot`
-  checks it on **every authenticated route** (`/v1/me`, `/v1/auth/refresh`, all `/v1/admin/*`
-  writes, `/v1/purchases/verify`): any snapshot whose `authTime` (or legacy `iat`) is `<=` the
-  tombstone epoch is rejected immediately with `401 {error: "account_deleted"}`, so a
-  pre-deletion token cannot call write endpoints until its `exp` either. Only the idempotent
-  `DELETE /v1/account` repeat opts out of the tombstone check. The tombstone is **never
-  cleared** by a fresh sign-in (it expires via its 90-day TTL): `POST /v1/auth/exchange` and a
-  re-provisioned `POST /v1/auth/email` give the new snapshot `authTime = max(now, tombstone + 1)`,
-  so a fresh sign-in — including one in the same second as the deletion — passes while old
-  pre-deletion snapshots stay rejected on read and refresh routes. The fresh sign-in starts a
-  clean account (default `USER`/`FREE`, no roster row, no entitlement). After deletion the
-  credential is gone, so email sign-in fails until an OWNER re-provisions it. `DELETE
+- **Tombstone:** writes a monotonic `deleted:<emailHash>` = epoch seconds (TTL 90 days)
+  **before** the destructive sweeps: `max(now, previousTombstone + 1, caller authTime)`. So an
+  old token is invalidated even if a sweep fails mid-way, a concurrent/slow deletion can never
+  land its tombstone after a later re-sign-in, and a deletion in the same second as a
+  `tombstone + 1` login still advances the tombstone past that fresh snapshot.
+  `requireSnapshot` checks the tombstone on **every authenticated route** (`/v1/me`,
+  `/v1/auth/refresh`, all `/v1/admin/*` writes, `/v1/purchases/verify`): any snapshot whose
+  `authTime` (or legacy `iat`) is `<=` the tombstone epoch is rejected immediately with
+  `401 {error: "account_deleted"}`. Only the `DELETE /v1/account` repeat path opts out of the
+  tombstone rejection (see below). The tombstone is **never cleared** by a fresh sign-in (it
+  expires via its 90-day TTL): `POST /v1/auth/exchange` and a re-provisioned
+  `POST /v1/auth/email` give the new snapshot `authTime = max(now, tombstone + 1)`, so a fresh
+  sign-in — including one in the same second as the deletion — passes while old pre-deletion
+  snapshots stay rejected on read and refresh routes. The fresh sign-in starts a clean account
+  (default `USER`/`FREE`, no roster row, no entitlement). After deletion the credential is
+  gone, so email sign-in fails until an OWNER re-provisions it. `DELETE
   /v1/admin/credential` writes the same tombstone, so revoking an inspector login invalidates
-  its existing email snapshots immediately.
+  **all** snapshots for that email immediately — Google-subject snapshots included, not only
+  email-subject ones (revocation is email-scoped).
+- **Rotated credentials cannot use DELETE:** the credential `sessionVersion` check in
+  `requireSnapshot` runs even on the deletion path, so a snapshot invalidated by a password
+  rotation is rejected `401 Session revoked` and can never delete the re-provisioned
+  credential, role, entitlement, roster row or bindings.
 - **OWNER allowlist:** allowlisted accounts can still delete their stored credential /
   entitlement / roster row / bindings, but the `OWNER` role itself comes from `OWNER_EMAILS`
   configuration, so a subsequent Google sign-in is `OWNER` again with fresh default state.
@@ -338,14 +359,21 @@ this route (with **Clear Local Data**); the policy text is maintained separately
   can never be revived by a delete/re-create cycle: the tombstone rejects it while it lives
   and the version check rejects it afterwards (`401 Session revoked`), and `requireSnapshot`
   enforces the version on every authenticated route.
-- **Idempotent:** calling it again with a still-valid snapshot returns `200` with `false`/`0`
-  values; the tombstone epoch is refreshed. Response contains booleans/counts only, no PII:
+- **Idempotent repeat:** a completed deletion records `deleted_done:<emailHash>` = the tombstone
+  epoch. Calling DELETE again with a snapshot whose `authTime` is `<=` that tombstone epoch
+  when the completion marker matches returns `200` with all-`false`/`0` values and performs **no
+  writes at all** (tombstone and any later re-created account state are untouched). This
+  includes an old pre-deletion Google token after a fresh sign-in re-created the account.
+  Response contains booleans/counts only, no PII:
   `{ ok: true, deleted: { credential, role, entitlement, rosterMember, bindings } }` where
   `bindings` is the number of removed bindings.
-- **Partial failure:** cleanup is a sequence of KV operations and is not atomic; if one fails
-  mid-way the route returns a 5xx and the tombstone may not be written yet. Repeating the
-  request is safe — every delete is idempotent, the binding sweep is bounded to 10 list pages
-  × 1000 keys, and the retry completes the remaining deletes and writes the tombstone.
+- **Partial failure:** cleanup is a sequence of KV operations and is not atomic. The tombstone
+  is written first; if a sweep fails the route returns a 5xx and no completion marker is
+  written. Retrying with the same snapshot sees the tombstone epoch but a non-matching
+  completion marker, finishes the remaining deletes under that same tombstone epoch (never
+  advancing it) and then writes the completion marker; only after that does a repeat become the
+  no-op above. A new deletion of a re-created account (snapshot `authTime > tombstone`) advances
+  the tombstone monotonically and rewrites the completion marker for the new epoch.
 
 ## Offline behavior
 

@@ -85,7 +85,7 @@ defaults instead of parsing as `0`; set values are then clamped to the listed ra
 | `POST` | `/v1/admin/entitlement` | OWNER / ACCOUNT_ADMIN snapshot | `{email, tier, paymentStatus?, seats?}` — Enterprise seats are provisioned here (not derived from Play) |
 | `PUT` | `/v1/admin/team` | OWNER / ACCOUNT_ADMIN / MANAGER snapshot | `{members: [...]}` — max 100 members and 16 KiB serialized roster (`400 team_too_large`), duplicate emails and non-boolean `isActive` rejected (`400 invalid_members`); MANAGER cannot create/edit/disable/remove ACCOUNT_ADMIN rows; non-OWNER callers cannot drop/alter OWNER-allowlisted rows (`403 owner_role_forbidden`) |
 | `POST` | `/v1/purchases/verify` | snapshot bearer | `{purchaseToken, productId}` → verify with Play, update entitlement |
-| `DELETE` | `/v1/account` | snapshot bearer | self-service account deletion: removes credential, role, entitlement (incl. AD_FREE), roster row, purchase-token bindings, login-failure counter; writes a 90-day `deleted:<emailHash>` tombstone. No email parameter; `POST /v1/account/delete` is an alias. Returns `{ok, deleted:{credential, role, entitlement, rosterMember, bindings}}` |
+| `DELETE` | `/v1/account` | snapshot bearer | self-service account deletion: removes credential, role, entitlement (incl. AD_FREE), roster row, purchase-token bindings, login-failure counter; writes a monotonic `deleted:<emailHash>` tombstone (TTL `max(90d, session ceiling + refresh grace + 60)`). No email parameter; `POST /v1/account/delete` is an alias. Returns `{ok, deleted:{credential, role, entitlement, rosterMember, bindings}}` |
 | `POST` | `/v1/account/delete` | snapshot bearer | alias of `DELETE /v1/account` |
 
 All authenticated responses are `Cache-Control: no-store`. Every response — wildcard CORS and
@@ -224,9 +224,13 @@ lifetime AD_FREE marker), the caller's team roster row(s) (other rows and `OWNER
 purchase-token bindings found via the per-account index
 (`purchase_token_by_email:<emailHash>:<tokenHash>`, written alongside every binding; deletion
 lists only that prefix and never reads binding values, bounded to 10 passes × 1000 keys —
-legacy unindexed bindings are not swept), and the login-failure counter. It first writes a
-monotonic `deleted:<emailHash>` tombstone = `max(now, previous + 1, caller authTime)` (epoch
-seconds, 90-day TTL) and only then runs the sweeps. Every authenticated route
+legacy unindexed bindings are not swept), and the login-failure counter. Order: first the
+pending marker `deleted_pending:<emailHash>` = `{deletedAt, authTime}`, then the monotonic
+`deleted:<emailHash>` tombstone = `max(now, previous + 1, caller authTime)` (epoch seconds),
+then the destructive sweeps, then `deleted_done:<emailHash>` and pending cleanup. Marker TTL is
+`max(90 days, MAX_SESSION_SECONDS + REFRESH_GRACE_SECONDS + 60)` so it always outlives any
+snapshot it invalidates (a long `MAX_SESSION_SECONDS` cannot let old markers expire first).
+Every authenticated route
 (`requireSnapshot`) rejects snapshots with `authTime` (or legacy `iat`) `<=` the tombstone or
 `<=` the credential-revocation marker `revoked:<emailHash>` with `401
 {error:"account_deleted"}`; the credential `sessionVersion` check runs even on DELETE, so a
@@ -247,8 +251,10 @@ same snapshot (matching pending authTime) finishes the sweeps under the same tom
 writes `deleted_done:<emailHash>` and clears the pending marker. A fresh sign-in after a
 partial failure **completes the interrupted sweep** (credential/role/entitlement/roster
 row/bindings/login counter) before reading credentials or building claims, so the new account
-starts clean and no partially deleted data leaks; an orphan pending marker whose tombstone was
-never written is simply dropped. Old pre-deletion snapshots then get the zero-count no-op. A
+starts clean and no partially deleted data leaks — only when the pending marker matches the
+tombstone epoch; a legacy tombstone without a pending marker stays enforcing snapshot rejection
+but never triggers a destructive sweep over a re-created account. An orphan pending marker
+whose tombstone was never written is simply dropped. Old pre-deletion snapshots then get the zero-count no-op. A
 repeat with a snapshot whose `authTime <= tombstone` after completion likewise makes no
 account-state writes (the delete rate-limit bucket is still updated first, so spamming can
 429) and returns zero counts. The monotonic

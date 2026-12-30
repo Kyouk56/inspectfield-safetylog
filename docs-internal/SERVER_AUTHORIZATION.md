@@ -176,8 +176,9 @@ Server-side hardening on these routes (all fail closed):
   re-lock until the next threshold is crossed. The KV record expires after 1h without failures
   (`expirationTtl`), which is the idle reset.
 - KV consistency: per-account sensitive reads (credential, role, entitlement, team roster,
-  deletion tombstone/completion/pending, login failures, limiter counters) pass
-  `cacheTtl: 30`, the platform minimum. KV is still eventually consistent: a write can take
+  deletion tombstone/completion/pending, credential-revocation markers `revoked:`,
+  purchase-token bindings/index reads `purchase_token:`/`purchase_token_by_email:`, login
+  failures, limiter counters) pass `cacheTtl: 30`, the platform minimum. KV is still eventually consistent: a write can take
   up to the cache/propagation window (tens of seconds) to be visible in another colo — e.g. a
   password rotation, deletion or role change may be honored slightly later by a request served
   from a different region. Strong consistency would require a Durable Object (or another
@@ -346,7 +347,9 @@ this route (with **Clear Local Data**); the policy text is maintained separately
      any token re-verified later is rewritten with its alias.
   5. the per-account login-failure counter (`login_fail:<hash>`).
 - **Tombstone and revocation marker:** account deletion writes a monotonic
-  `deleted:<emailHash>` = epoch seconds (TTL 90 days) **before** the destructive sweeps:
+  `deleted:<emailHash>` = epoch seconds **before** the destructive sweeps (marker TTL =
+  `max(90 days, MAX_SESSION_SECONDS + REFRESH_GRACE_SECONDS + 60)`, so a long configured
+  session ceiling can never outlive the marker):
   `max(now, previousTombstone + 1, caller authTime)`. Credential revocation
   (`DELETE /v1/admin/credential`) writes a **separate** monotonic `revoked:<emailHash>` marker
   (`max(now, previousRevocation + 1, deletionTombstone + 1)`) — never the deletion tombstone —
@@ -359,7 +362,7 @@ this route (with **Clear Local Data**); the policy text is maintained separately
   tombstone check is skipped on the `DELETE /v1/account` path (its own repeat/no-op branch
   consults `deleted:` + completion/pending, never `revoked:`); an old pre-deletion snapshot
   calling DELETE after a credential revocation therefore gets `401`, never a 200 no-op. Both
-  markers are **never cleared** by a fresh sign-in (they expire via their 90-day TTL):
+  markers are **never cleared** by a fresh sign-in (they expire via their configured TTL):
   `POST /v1/auth/exchange` and a re-provisioned `POST /v1/auth/email` give the new snapshot
   `authTime = max(now, tombstone + 1, revocationMarker + 1)`, so a fresh sign-in — including
   one in the same second as the deletion/revocation — passes while old snapshots stay rejected.
@@ -401,8 +404,12 @@ this route (with **Clear Local Data**); the policy text is maintained separately
   sign-in** after the partial failure first **completes the interrupted sweep** (deletes the
   leftover credential/role/entitlement/roster row/bindings/login counter, writes the completion
   marker and clears the pending marker) before reading credentials or building claims, so the
-  new account starts clean and no partially deleted data leaks into it; an orphan pending
-  marker whose tombstone was never written touched no data and is simply dropped. After that,
+  new account starts clean and no partially deleted data leaks into it — but only when the
+  pending marker matches the tombstone epoch. A legacy tombstone without a pending marker (from
+  a pre-pending build) or a leftover marker for a different epoch never triggers a destructive
+  sweep: it stays in place enforcing snapshot rejection, and the re-created account is left
+  alone. An orphan pending marker whose tombstone was never written touched no data and is
+  simply dropped. After that,
   an old pre-deletion snapshot's repeat finds the completion marker (or no matching pending
   marker) and returns the idempotent no-op above. A new deletion of a re-created account
   (snapshot `authTime > tombstone`) advances the tombstone monotonically and writes a new

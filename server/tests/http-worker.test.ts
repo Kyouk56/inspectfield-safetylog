@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import worker, { Env, authRateLimitConfig, maxSessionSeconds, purchaseVerifyRateLimitConfig, refreshGraceSeconds, ttlSeconds } from "../src/index";
+import worker, { Env, authRateLimitConfig, markerTtlSeconds, maxSessionSeconds, purchaseVerifyRateLimitConfig, refreshGraceSeconds, ttlSeconds } from "../src/index";
 import { deleteCredential, getCredential, setCredential } from "../src/credentials";
 import { issueSnapshot, readSnapshot } from "../src/snapshot";
 import { EntitlementClaim, SnapshotPayload } from "../src/types";
@@ -3642,4 +3642,110 @@ test("/v1/purchases/verify returns 503 and writes nothing when Play omits the su
     globalThis.fetch = originalFetch;
     resetPlayAccessTokenCache();
   }
+});
+
+test("deletion and revocation marker TTLs outlive a long configured session ceiling plus refresh grace", async () => {
+  const store = new Map<string, string>();
+  const putOptions: Array<{ key: string; options: unknown }> = [];
+  const kv = {
+    get: async (key: string) => store.get(key) ?? null,
+    put: async (key: string, value: string, options?: unknown) => {
+      putOptions.push({ key, options });
+      store.set(key, value);
+    },
+    delete: async (key: string) => { store.delete(key); },
+    list: async (options?: { prefix?: string | null }) => {
+      const prefix = options?.prefix ?? "";
+      const keys = [...store.keys()].filter((key) => key.startsWith(prefix)).sort().map((name) => ({ name }));
+      return { list_complete: true, keys, cacheStatus: null };
+    },
+  } as unknown as KVNamespace;
+  const env: Env = {
+    ...makeEnv(kv, "owner@example.com"),
+    MAX_SESSION_SECONDS: "31536000",
+    REFRESH_GRACE_SECONDS: "604800",
+  };
+
+  // Default config keeps the 90-day floor.
+  assert.equal(markerTtlSeconds(makeEnv()), 90 * 86400);
+  assert.equal(markerTtlSeconds(env), maxSessionSeconds(env) + refreshGraceSeconds(env) + 60);
+  const floor = maxSessionSeconds(env) + refreshGraceSeconds(env) + 60;
+
+  const ownerTok = await issueSnapshot(claims({ email: "owner@example.com", role: "OWNER" }), env);
+  await setCredential(kv, "tech@example.com", "password1234", "USER");
+  putOptions.length = 0;
+  assert.equal((await req(env, "/v1/admin/credential", "DELETE", { email: "tech@example.com" }, ownerTok)).status, 200);
+  const revocationPut = putOptions.find((put) => put.key.startsWith("revoked:"));
+  assert.ok(revocationPut, "revocation marker written");
+  assert.ok(
+    (revocationPut.options as { expirationTtl?: number }).expirationTtl! >= floor,
+    "revocation marker TTL must cover the session ceiling plus grace"
+  );
+
+  const buyerSnapshot = await issueSnapshot(claims({
+    sub: "google-buyer", email: "buyer@example.com", role: "USER", authTime: Math.floor(Date.now() / 1000) - 10,
+  }), env);
+  putOptions.length = 0;
+  assert.equal((await req(env, "/v1/account", "DELETE", undefined, buyerSnapshot, { "CF-Connecting-IP": "203.0.113.130" })).status, 200);
+  for (const prefix of ["deleted_pending:", "deleted:", "deleted_done:"]) {
+    const put = putOptions.find((entry) => entry.key.startsWith(prefix));
+    assert.ok(put, `${prefix} marker written`);
+    assert.ok(
+      (put.options as { expirationTtl?: number }).expirationTtl! >= floor,
+      `${prefix} marker TTL must cover the session ceiling plus grace`
+    );
+  }
+});
+
+test("a legacy deletion tombstone without a pending marker never triggers a destructive sweep on fresh sign-in", async () => {
+  const { kv, store } = storeKv();
+  const env = makeEnv(kv, "owner@example.com");
+  const registry = new Registry(kv, ["owner@example.com"]);
+  const buyerHash = await digestHex("buyer@example.com");
+  const oldDeletion = Math.floor(Date.now() / 1000) - 100;
+  // Legacy tombstone: no deleted_pending / deleted_done markers (pre-pending build).
+  await kv.put(`deleted:${buyerHash}`, String(oldDeletion));
+
+  // The account was re-created since (fresh state granted by the OWNER).
+  await registry.setRole("buyer@example.com", "MANAGER", "owner@example.com");
+  await registry.setEntitlement("buyer@example.com", { tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 5 }, "owner");
+  await registry.setTeam([{ id: "b1", email: "buyer@example.com", name: "Buyer", role: "MANAGER", isActive: true }]);
+
+  resetGoogleJwksCache();
+  const fixture = await googleExchangeFixture();
+  const now = Math.floor(Date.now() / 1000);
+  try {
+    const nonce = "nonce-legacy-tombstone";
+    const exchange = await req(env, "/v1/auth/exchange", "POST", {
+      idToken: await fixture.sign({
+        iss: "https://accounts.google.com", aud: "web-client-id", sub: "google-buyer",
+        email: "buyer@example.com", email_verified: true, iat: now - 5, exp: now + 600, nonce,
+      }),
+      nonce,
+    });
+    assert.equal(exchange.status, 200);
+    const snapshot = await readSnapshot((await exchange.json() as { snapshot: string }).snapshot, env);
+    assert.equal(snapshot?.role, "MANAGER", "re-created account state is not wiped");
+    assert.equal(snapshot?.tier, "ENTERPRISE");
+    assert.ok(typeof snapshot?.authTime === "number" && snapshot.authTime > oldDeletion);
+  } finally {
+    fixture.restore();
+    resetGoogleJwksCache();
+  }
+  // The fresh state survived intact and no completion marker was fabricated.
+  assert.equal(await registry.hasRoleEntry("buyer@example.com"), true);
+  assert.deepEqual(await registry.entitlementFor("buyer@example.com"), {
+    tier: "ENTERPRISE", paymentStatus: "ACTIVE", seats: 5,
+  });
+  assert.deepEqual((await registry.getTeam()).map((member) => member.email), ["buyer@example.com"]);
+  assert.equal(store.has(`deleted_done:${buyerHash}`), false);
+  assert.equal(store.get(`deleted:${buyerHash}`), String(oldDeletion), "legacy tombstone stays in place");
+
+  // The old tombstone still rejects snapshots issued before it.
+  const preDeletion = await issueSnapshot(claims({
+    sub: "google-buyer", email: "buyer@example.com", role: "USER", authTime: oldDeletion - 10,
+  }), env);
+  const stale = await req(env, "/v1/me", "GET", undefined, preDeletion);
+  assert.equal(stale.status, 401);
+  assert.equal((await stale.json() as { error: string }).error, "account_deleted");
 });

@@ -76,8 +76,8 @@ const LOGIN_LOCKOUT_TIERS: Array<{ failures: number; lockSeconds: number }> = [
   { failures: 5, lockSeconds: 30 },
 ];
 const LOGIN_FAILURE_TTL_SECONDS = 3600;
-// Account-deletion tombstone outlives any refresh chain (max 30d session ceiling) so old
-// snapshots stay rejected; it is never cleared, and fresh sign-ins land strictly after it.
+// Account-deletion tombstone outlives any refresh chain so old snapshots stay rejected; it is
+// never cleared, and fresh sign-ins land strictly after it.
 const DELETION_TOMBSTONE_PREFIX = "deleted:";
 const DELETION_COMPLETE_PREFIX = "deleted_done:";
 const DELETION_PENDING_PREFIX = "deleted_pending:";
@@ -172,6 +172,18 @@ export function maxSessionSeconds(env: Env): number {
   return envInt(env.MAX_SESSION_SECONDS, DEFAULT_MAX_SESSION_SECONDS, 60, 31536000);
 }
 
+/**
+ * TTL for every deletion/revocation marker. Markers must outlive any snapshot they invalidate,
+ * including refresh grace, so a long MAX_SESSION_SECONDS (clamped up to 365d) can never let a
+ * pre-deletion/pre-revocation snapshot become valid again after the marker expires.
+ */
+export function markerTtlSeconds(env: Env): number {
+  return Math.max(
+    DELETION_TOMBSTONE_TTL_SECONDS,
+    maxSessionSeconds(env) + refreshGraceSeconds(env) + 60
+  );
+}
+
 export interface AuthRateLimitConfig {
   max: number;
   windowSeconds: number;
@@ -253,7 +265,7 @@ async function readRevocationMarker(env: Env, email: string): Promise<number | n
 
 async function writeRevocationMarker(env: Env, email: string, epochSeconds: number): Promise<void> {
   await env.AUTH_REGISTRY.put(await revocationMarkerKey(email), String(epochSeconds), {
-    expirationTtl: DELETION_TOMBSTONE_TTL_SECONDS,
+    expirationTtl: markerTtlSeconds(env),
   });
 }
 
@@ -267,7 +279,7 @@ async function readDeletionTombstone(env: Env, email: string): Promise<number | 
 
 async function writeDeletionTombstone(env: Env, email: string, epochSeconds: number): Promise<void> {
   await env.AUTH_REGISTRY.put(await deletionTombstoneKey(email), String(epochSeconds), {
-    expirationTtl: DELETION_TOMBSTONE_TTL_SECONDS,
+    expirationTtl: markerTtlSeconds(env),
   });
 }
 
@@ -294,7 +306,7 @@ async function readDeletionComplete(env: Env, emailHash: string): Promise<number
 
 async function writeDeletionComplete(env: Env, emailHash: string, epochSeconds: number): Promise<void> {
   await env.AUTH_REGISTRY.put(deletionCompleteKey(emailHash), String(epochSeconds), {
-    expirationTtl: DELETION_TOMBSTONE_TTL_SECONDS,
+    expirationTtl: markerTtlSeconds(env),
   });
 }
 
@@ -312,7 +324,7 @@ function deletionPendingKey(emailHash: string): string {
 /** Marks an in-flight (possibly partially failed) deletion so only its initiator may resume it. */
 async function writeDeletionPending(env: Env, emailHash: string, pending: DeletionPending): Promise<void> {
   await env.AUTH_REGISTRY.put(deletionPendingKey(emailHash), JSON.stringify(pending), {
-    expirationTtl: DELETION_TOMBSTONE_TTL_SECONDS,
+    expirationTtl: markerTtlSeconds(env),
   });
 }
 
@@ -356,16 +368,26 @@ async function prepareFreshSignIn(env: Env, email: string): Promise<FreshSignInM
   const revokedAt = await readRevocationMarker(env, normalized);
 
   if (deletedAt !== null) {
-    const completedAt = await readDeletionComplete(env, emailHash);
-    if (completedAt !== deletedAt) {
-      // Finish the interrupted deletion sweep before the new account starts.
-      await deleteAccountData(env, normalized);
-      await writeDeletionComplete(env, emailHash, deletedAt);
+    if (pending && pending.deletedAt === deletedAt) {
+      // Only a deletion with a matching pending marker may destructively sweep: a legacy
+      // tombstone (from a build without pending markers) or a completed deletion's leftover
+      // marker must never wipe an account re-created since.
+      const completedAt = await readDeletionComplete(env, emailHash);
+      if (completedAt !== deletedAt) {
+        // Finish the interrupted deletion sweep before the new account starts.
+        await deleteAccountData(env, normalized);
+        await writeDeletionComplete(env, emailHash, deletedAt);
+      }
+      // Clear the pending marker now that the sweep is complete (unconditional delete only
+      // for accounts with a matching pending marker, so a just-written marker cannot hide
+      // behind a cached read).
+      await clearDeletionPending(env, emailHash);
+    } else if (pending) {
+      // Pending for a different/never-written tombstone: an orphan, dropped without sweeping.
+      await clearDeletionPending(env, emailHash);
     }
-    // Clear the pending marker (and any stale one) now that the sweep is complete; the
-    // unconditional delete only happens for accounts that have a deletion tombstone so a
-    // marker written moments ago can never hide behind a cached read.
-    await clearDeletionPending(env, emailHash);
+    // Legacy tombstone without a pending marker: keep it enforcing snapshot rejection but do
+    // not destructively sweep.
   } else if (pending) {
     // Orphan pending from a deletion that failed before its tombstone was written: nothing was
     // deleted yet, so just drop the marker.

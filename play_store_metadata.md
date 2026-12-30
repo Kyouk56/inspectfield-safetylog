@@ -42,7 +42,7 @@ Generate professional US Letter compliance reports on-device using Android's nat
 Easily register commercial fire extinguishers (ABC Dry Chemical, CO2, Class K, Clean Agent), AED stations, and safety kits with Tag IDs, location descriptions, and serial numbers. View historical inspection logs per asset.
 
 ✔ FREEMIUM SIMPLICITY
-Perform up to 5 inspections per calendar month free, or upgrade to SafetyLog Pro for unlimited inspections and commercial reporting.
+Perform unlimited inspections free and register up to 5 new safety assets per calendar month, or upgrade to SafetyLog Pro for unlimited asset registrations and commercial reporting.
 ```
 
 ---
@@ -62,9 +62,9 @@ Perform up to 5 inspections per calendar month free, or upgrade to SafetyLog Pro
 
 ---
 
-## 4. Release Notes / What's New (v1.0.25 - Build 28)
+## 4. Release Notes / What's New (v1.0.26 - Build 29)
 
-- Reliability and security hardening: fixed sign-in/session race conditions and purchase verification scoping
-- Inspection save resumes automatically after a verified upgrade; report export and preset switching fixed
-- Stronger account deletion and revocation protections; updated privacy disclosures
-- Role-gate and button fixes across team sync, paywall and settings screens
+- Free tier corrected: unlimited inspections, up to 5 new asset registrations per calendar month (Pro: unlimited assets)
+- Verified Owner accounts now default to the Owner role and can preview lower roles in Settings > Role Preview
+- Fixed the Role & Permissions dialog and equipment permissions so standard free users can register assets again
+- Asset registration quota is enforced when registering a new asset, with an upgrade prompt at the monthly limit

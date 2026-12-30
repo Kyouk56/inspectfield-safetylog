@@ -246,15 +246,15 @@ class AuthFlowAndCredentialTest {
 
     @Test
     fun testBuildConfigReleaseVersion() {
-        assertEquals("1.0.25", com.safetylog.app.BuildConfig.VERSION_NAME)
-        assertEquals(28, com.safetylog.app.BuildConfig.VERSION_CODE)
+        assertEquals("1.0.26", com.safetylog.app.BuildConfig.VERSION_NAME)
+        assertEquals(29, com.safetylog.app.BuildConfig.VERSION_CODE)
         assertEquals("com.safetylog.inspection.app", com.safetylog.app.BuildConfig.APPLICATION_ID)
     }
 
     @Test
     fun testCrashLogVaultVersionHeaderFormat() {
         val expectedHeaderLine = "App Version: ${com.safetylog.app.BuildConfig.VERSION_NAME} (Build ${com.safetylog.app.BuildConfig.VERSION_CODE})"
-        assertEquals("App Version: 1.0.25 (Build 28)", expectedHeaderLine)
+        assertEquals("App Version: 1.0.26 (Build 29)", expectedHeaderLine)
     }
 
     @Test

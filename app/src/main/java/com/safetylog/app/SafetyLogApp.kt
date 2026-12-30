@@ -20,7 +20,7 @@ class SafetyLogApp : Application() {
 
     val database by lazy { SafetyLogDatabase.getDatabase(this) }
     val entitlementManager by lazy {
-        EntitlementManager(database.inspectionDao(), com.safetylog.app.domain.PrefsFreeQuotaStore(this))
+        EntitlementManager(database.equipmentDao(), com.safetylog.app.domain.PrefsFreeQuotaStore(this))
     }
     val billingRepository: BillingRepository by lazy {
         BillingRepository(
@@ -80,7 +80,53 @@ class SafetyLogApp : Application() {
             database = database,
             profileDao = database.profileDao(),
             reminderManager = reminderManager,
-            entitlementManager = entitlementManager
+            entitlementManager = entitlementManager,
+            isProEntitlement = {
+                val authz = authorizationRepository
+                com.safetylog.app.data.auth.AuthorizationPolicy.isProEntitlement(
+                    serverConfigured = com.safetylog.app.util.ServerAuthorization.isConfigured,
+                    snapshot = authz.snapshot.value,
+                    localIsPro = billingRepository.isProUser.value,
+                    sessionRejected = authz.sessionRejected.value
+                )
+            },
+            canImportNewAssets = {
+                val authz = authorizationRepository
+                val serverConfigured = com.safetylog.app.util.ServerAuthorization.isConfigured
+                val sessionRejected = authz.sessionRejected.value
+                val user = authRepository.currentUser.value
+                if (serverConfigured && (sessionRejected || user == null)) {
+                    // Server-configured release: a rejected session or signed-out state must
+                    // never authorize asset imports (fail closed, defense in depth).
+                    false
+                } else {
+                    val snapshot = authz.snapshot.value
+                    val snapshotRole = com.safetylog.app.data.auth.AuthorizationPolicy.cachedAuthoritativeSnapshot(
+                        serverConfigured = serverConfigured,
+                        snapshot = snapshot
+                    )?.role
+                    val role = com.safetylog.app.data.auth.AuthorizationPolicy.resolveAuthoritativeRole(
+                        testControlsEnabled = com.safetylog.app.util.TestControls.isEnabled,
+                        serverConfigured = serverConfigured,
+                        sessionRejected = sessionRejected,
+                        authoritativeSnapshotRole = snapshotRole,
+                        authEmail = user?.email,
+                        authProvider = user?.provider,
+                        localRole = user?.role ?: com.safetylog.app.data.auth.UserRole.USER
+                    )
+                    val tierStatus = com.safetylog.app.data.auth.AuthorizationPolicy.paywallTierStatus(
+                        serverConfigured = serverConfigured,
+                        snapshot = snapshot,
+                        sessionRejected = sessionRejected,
+                        localTier = billingRepository.currentTier.value,
+                        localEffectiveTier = billingRepository.effectiveTier.value,
+                        localPaymentStatus = billingRepository.paymentStatus.value
+                    )
+                    com.safetylog.app.data.auth.AuthorizationPolicy.canManageAssetsOnTier(
+                        role, tierStatus.tier, tierStatus.effectiveTier
+                    )
+                }
+            }
         )
     }
     val inspectionMediaCleanup by lazy { com.safetylog.app.data.InspectionMediaCleanup(this) }
@@ -90,7 +136,8 @@ class SafetyLogApp : Application() {
             database = database,
             authRepository = authRepository,
             reminderManager = reminderManager,
-            secureTokenStorage = secureTokenStorage
+            secureTokenStorage = secureTokenStorage,
+            onQuotaStoreCleared = { entitlementManager.notifyQuotaStoreChanged() }
         )
     }
     private val appScope = CoroutineScope(

@@ -409,9 +409,9 @@ fun SettingsScreen(
 
                         Text(
                             text = if (uiState.paymentStatus == PaymentStatus.PAYMENT_FAILED) {
-                                "Payment could not be delivered for your ${uiState.subscriptionTier.title}. All recurring privileges (Cross-Account Team Sync, team rosters, and Pro features) are immediately locked down to Free use (5 audits/month with banner ads)."
+                                "Payment could not be delivered for your ${uiState.subscriptionTier.title}. All recurring privileges (Cross-Account Team Sync, team rosters, and Pro features) are immediately locked down to Free use (5 asset registrations/month with banner ads)."
                             } else {
-                                "Your recurring ${uiState.subscriptionTier.title} was cancelled. Functions have reverted to the Free tier (5 inspections/month with banner ads)."
+                                "Your recurring ${uiState.subscriptionTier.title} was cancelled. Functions have reverted to the Free tier (unlimited inspections, 5 asset registrations/month with banner ads)."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface,
@@ -517,9 +517,16 @@ fun SettingsScreen(
                 dashboardViewModel = dashboardViewModel
             )
 
-            // 3. Admin & Developer Sandbox (opt-in test builds only)
+            // 3. Admin & Developer Sandbox (opt-in test builds only); release builds get
+            // a role-preview card for accounts with a non-USER authoritative role.
             if (TestControls.isEnabled) {
                 SettingsDeveloperSandboxCard(
+                    uiState = uiState,
+                    themeMode = themeMode,
+                    dashboardViewModel = dashboardViewModel
+                )
+            } else if (uiState.authoritativeRole != UserRole.USER) {
+                SettingsRolePreviewCard(
                     uiState = uiState,
                     themeMode = themeMode,
                     dashboardViewModel = dashboardViewModel

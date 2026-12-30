@@ -30,6 +30,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.safetylog.app.data.auth.AuthorizationConfig
+import com.safetylog.app.data.auth.AuthorizationPolicy
+import com.safetylog.app.data.auth.SubscriptionTier
 import com.safetylog.app.data.auth.UserRole
 import com.safetylog.app.data.dao.EquipmentWithLatestInspection
 import com.safetylog.app.data.model.EquipmentItem
@@ -41,8 +43,8 @@ import com.safetylog.app.util.TestControls
 @Composable
 internal fun AssetActionBottomSheet(
     item: EquipmentWithLatestInspection,
-    userRole: UserRole,
     canManageAssets: Boolean,
+    canDeleteAssets: Boolean,
     isDark: Boolean,
     onDismiss: () -> Unit,
     onInspect: () -> Unit,
@@ -218,7 +220,7 @@ internal fun AssetActionBottomSheet(
             }
 
             // Option: Decommission Asset (Gated to canDeleteAssets)
-            if (userRole.canDeleteAssets) {
+            if (canDeleteAssets) {
                 AssetOperationCard(
                     title = "Decommission Asset",
                     subtitle = "Permanently delete from registry with its inspection logs",
@@ -372,6 +374,8 @@ internal fun NetworkStatusDialog(
 internal fun RoleSwitcherDialog(
     userRole: UserRole,
     authoritativeRole: UserRole,
+    subscriptionTier: SubscriptionTier,
+    effectiveTier: SubscriptionTier,
     isAuthenticated: Boolean,
     authEmail: String?,
     onSwitchRole: (UserRole) -> Unit,
@@ -381,6 +385,9 @@ internal fun RoleSwitcherDialog(
     val haptic = LocalHapticFeedback.current
     val context = LocalContext.current
     val isReleaseMode = !TestControls.isEnabled
+    val canManageEquipment = AuthorizationPolicy.canManageAssetsOnTier(
+        userRole, subscriptionTier, effectiveTier
+    )
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -436,13 +443,17 @@ internal fun RoleSwitcherDialog(
                     )
                     RolePermissionCheckItem(
                         title = "Equipment Management",
-                        isGranted = userRole.canManageAssets,
-                        description = if (userRole.canManageAssets) "Add, edit, and organize equipment" else "Inspection viewing only"
+                        isGranted = canManageEquipment,
+                        description = if (canManageEquipment) "Add, edit, and organize equipment" else "Inspection viewing only"
                     )
                     RolePermissionCheckItem(
                         title = "Billing & Subscription Management",
-                        isGranted = userRole.canManageBilling,
-                        description = if (userRole.canManageBilling) "Manage tier, seats, and billing" else "Restricted to Account Admin/Owner"
+                        isGranted = authoritativeRole.canManageBilling,
+                        description = if (authoritativeRole.canManageBilling) {
+                            "Manage tier, seats, and billing (assigned role: ${authoritativeRole.title})"
+                        } else {
+                            "Restricted to Account Admin/Owner (assigned role: ${authoritativeRole.title})"
+                        }
                     )
                     RolePermissionCheckItem(
                         title = "Team Roster & Administration",

@@ -77,10 +77,30 @@ fun DashboardScreen(
             (listState.firstVisibleItemIndex == 2 && listState.firstVisibleItemScrollOffset > 60)
         }
     }
-    // Asset management is a role capability, never a side effect of the subscription
-    // tier. The previous `|| tier != ENTERPRISE` granted viewers management access on
-    // Free/Pro plans, contradicting the role model ("Inspection viewing only").
-    val canManageAssets = uiState.userRole.canManageAssets
+    // Personal tiers (Free/Ad-Free/Individual Pro) let every local user manage their own
+    // on-device assets; Enterprise organizations keep role-gated fleet permissions.
+    val canManageAssets = com.safetylog.app.data.auth.AuthorizationPolicy.canManageAssetsOnTier(
+        uiState.userRole, uiState.subscriptionTier, uiState.effectiveTier
+    )
+    val canDeleteAssets = com.safetylog.app.data.auth.AuthorizationPolicy.canDeleteAssetsOnTier(
+        uiState.userRole, uiState.subscriptionTier, uiState.effectiveTier
+    )
+    // Asset mutations require a verified session in release: route signed-out users to the
+    // Sign In screen instead of opening a form whose save would be refused.
+    val openAddAsset: () -> Unit = {
+        if (uiState.authUser == null && !viewModel.canMutateEquipmentNow()) {
+            onNavigateToAuth()
+        } else {
+            onNavigateToAddEquipment()
+        }
+    }
+    val openEditAsset: (Long) -> Unit = { id ->
+        if (uiState.authUser == null && !viewModel.canMutateEquipmentNow()) {
+            onNavigateToAuth()
+        } else {
+            onNavigateToEditEquipment(id)
+        }
+    }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -371,7 +391,7 @@ fun DashboardScreen(
                 FloatingActionButton(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onNavigateToAddEquipment()
+                        openAddAsset()
                     },
                     containerColor = SafetyOrange,
                     contentColor = Color.White,
@@ -435,7 +455,7 @@ fun DashboardScreen(
                     effectiveTier = uiState.effectiveTier,
                     paymentStatus = uiState.paymentStatus,
                     enterpriseSeats = uiState.enterpriseSeats,
-                    inspectionsThisMonth = uiState.inspectionsThisMonth,
+                    assetsRegisteredThisMonth = uiState.assetRegistrationsThisMonth,
                     freeLimit = uiState.freeLimit,
                     progressFraction = uiState.monthlyProgressFraction,
                     onManageSubscription = { showPaywall = true }
@@ -490,7 +510,7 @@ fun DashboardScreen(
                         FilledTonalButton(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onNavigateToAddEquipment()
+                                openAddAsset()
                             },
                             colors = ButtonDefaults.filledTonalButtonColors(
                                 containerColor = SafetyOrange.copy(alpha = 0.15f),
@@ -521,7 +541,7 @@ fun DashboardScreen(
                     EmptyAssetsStateCard(
                         isSearching = uiState.searchQuery.isNotBlank() || uiState.activeFilter != FilterStatus.ALL,
                         canManageAssets = canManageAssets,
-                        onAddClicked = onNavigateToAddEquipment
+                        onAddClicked = openAddAsset
                     )
                 }
             } else {
@@ -550,8 +570,8 @@ fun DashboardScreen(
     selectedAssetForAction?.let { selected ->
         AssetActionBottomSheet(
             item = selected,
-            userRole = uiState.userRole,
             canManageAssets = canManageAssets,
+            canDeleteAssets = canDeleteAssets,
             isDark = isDarkTheme,
             onDismiss = { selectedAssetForAction = null },
             onInspect = {
@@ -583,7 +603,7 @@ fun DashboardScreen(
             onEdit = {
                 val id = selected.equipment.id
                 selectedAssetForAction = null
-                onNavigateToEditEquipment(id)
+                openEditAsset(id)
             },
             onDelete = {
                 val eq = selected.equipment
@@ -601,7 +621,7 @@ fun DashboardScreen(
                 if (viewModel.deleteEquipment(eq)) {
                     equipmentToDelete = null
                 } else {
-                    val message = if (!uiState.canMutateNow) {
+                    val message = if (!viewModel.canMutateEquipmentNow()) {
                         "Sign in and reconnect to remove assets"
                     } else {
                         "Your role cannot remove assets"
@@ -672,6 +692,8 @@ fun DashboardScreen(
         RoleSwitcherDialog(
             userRole = uiState.userRole,
             authoritativeRole = uiState.authoritativeRole,
+            subscriptionTier = uiState.subscriptionTier,
+            effectiveTier = uiState.effectiveTier,
             isAuthenticated = uiState.authUser != null,
             authEmail = uiState.authUser?.email,
             onSwitchRole = { role -> viewModel.switchTestRole(role) },

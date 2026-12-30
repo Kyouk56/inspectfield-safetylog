@@ -19,7 +19,8 @@ Cloudflare Worker  (server/)
         ▼
 Android app
   ├─ verifies the signature with the embedded PUBLIC key (cannot forge)
-  ├─ DashboardUiState.role / tier / roster come ONLY from the snapshot
+  ├─ DashboardUiState.role / tier / roster come from the snapshot while authoritative
+  │  (verified-owner default fallback & release role preview: see "Client role resolution")
   └─ privileged mutations require connectivity + an unexpired snapshot (fail-closed)
 ```
 
@@ -30,10 +31,10 @@ key, so tampering with local preferences can no longer elevate a role or buy a t
 
 | Concern | Before | After |
 |---|---|---|
-| Role source | local prefs + hardcoded allowlist + test override | signed snapshot when configured |
+| Role source | local prefs + hardcoded allowlist + test override | signed snapshot when configured; verified-owner default fallback for allowlisted owner accounts (see "Client role resolution"); release role preview is in-memory and downward-only |
 | Tier / entitlement source | local `BillingRepository` prefs | signed snapshot when configured |
 | Team roster source | local encrypted prefs | signed snapshot when configured |
-| Owner identity | email string comparison on device | verified Google ID token email vs `OWNER_EMAILS` on server |
+| Owner identity | email string comparison on device | verified Google ID token / server-verified email vs `OWNER_EMAILS` on server; client `AUTHORIZED_OWNER_EMAILS` mirrors `OWNER_EMAILS` for the verified-owner fallback only |
 | Privileged mutations | UI / ViewModel checks on local role | additionally require online + valid signed snapshot |
 | Play purchases | trusted locally | purchase token verified via Play Developer API by server |
 | Offline field use | fully local | inspections still fully offline; read-only entitlements honored from the cached snapshot for up to 24h after its expiry, then fall back / re-auth; only privileged changes need connectivity |
@@ -86,8 +87,36 @@ Both are compiled into `BuildConfig` and consumed by
 ## Bootstrap an OWNER
 
 Owners are defined by the Worker variable `OWNER_EMAILS` (comma-separated verified Google
-account emails) — the hardcoded client allowlist is no longer the authority. After an OWNER
-signs in and receives a snapshot, use the admin endpoints to seed roles/entitlements/roster:
+account emails); the signed snapshot is the authority whenever it is valid. The client keeps
+a matching allowlist in `AuthorizationConfig.AUTHORIZED_OWNER_EMAILS` only for the
+verified-owner default fallback and release role preview described below — keep both lists
+identical: `jdesrosiers88@gmail.com`, `hexenginelabs@gmail.com`.
+
+### Client role resolution (release builds)
+
+- The authoritative signed snapshot wins whenever it is within its TTL / 24h offline grace.
+- With no authoritative snapshot (lapsed offline grace, or a session persisted before server
+  authority existed), an allowlisted owner email signed in via Google (Credential Manager) or
+  server-verified email sign-in (EMAIL provider) defaults to `OWNER`. The verified-owner
+  fallback requires a server-configured build (the shipped release always embeds the
+  authorization server config); non-server builds fail closed to `USER`, and self-declared
+  sandbox/demo/SSO providers never elevate.
+- A server-rejected session (`sessionRejected`) fails closed to `USER` and blocks privileged
+  mutations until sign-in stores a new snapshot.
+- Every other account without an authoritative snapshot falls back to `USER` in release builds
+  (local/roster-derived roles never elevate outside opt-in test builds).
+- Role preview (Settings → Role Preview / dashboard Role & Permissions): a non-`USER`
+  authoritative role may preview any role at or below its own privilege (in-memory,
+  downward-only, never escalates; resets on sign-out, account switch, or app restart). Billing
+  always authorizes against the authoritative role; team/server mutations are restricted while
+  previewing a role that lacks them. The Developer Sandbox (role/tier simulation) stays hidden
+  in release.
+- Privileged mutations (billing, team roster, OAuth config) still require an unexpired signed
+  snapshot AND connectivity. The only exception is local equipment CRUD: a verified owner
+  (server configured, session not rejected) may add/edit/delete local assets without a fresh
+  snapshot; the Free tier new-asset quota below still applies.
+
+After an OWNER signs in and receives a snapshot, use the admin endpoints to seed roles/entitlements/roster:
 
 ```bash
 TOKEN="<snapshot JWT returned by /v1/auth/exchange>"
@@ -431,7 +460,27 @@ this route (with **Clear Local Data**); the policy text is maintained separately
 - **Privileged mutations** (tier/billing/seats/OAuth settings/team CRUD) still require an
   **unexpired** snapshot and connectivity; the 24h offline grace never applies to them —
   `AuthorizationPolicy.privilegedActionAllowed`.
-- **Inspections and equipment logging** remain fully offline; the policy is not applied there.
+- **Inspections** are unlimited on every tier and remain fully offline. Equipment
+  registration/edit/import is local/offline but release builds require a verified session for
+  equipment mutations (verified-owner fallback above excepted), and the Free tier's
+  5-new-asset-registrations-per-calendar-month quota is enforced client-side (monotonic counter
+  in app-private `safetylog_quota_prefs`, device-local and reset by Clear Local Data; Pro
+  unlimited; Ad-Free does not unlock the quota).
+
+### Client trust boundary (accepted residuals)
+
+- The Free-tier monthly counter (`safetylog_quota_prefs`) and local billing entitlement prefs
+  are plain app-private preferences. On a rooted/tampered device they can be edited; the quota
+  is intentionally client-enforced and device-local (not a server-side paywall).
+- After the 24h offline snapshot grace, local billing prefs decide Pro display/entitlement
+  offline until the next successful snapshot refresh (documented offline grace trade-off).
+- The verified-owner fallback trusts the Keystore-encrypted persisted session email/provider
+  (the offline fallback is by design). Server-side privileged mutations (billing, team,
+  OAuth config) still require a fresh signed snapshot; only local on-device equipment CRUD
+  uses the verified-owner fallback.
+- Legacy email-credential sessions: pre-`sessionVersion` snapshots remain valid until their
+  own `exp` while the credential still exists (bounded by the 30-day `MAX_SESSION_SECONDS`
+  ceiling and the deletion tombstone); credential rotation revokes new refreshes.
 - On sign-in the app exchanges the Google ID token for a snapshot. There is no local USER
   fallback: when the server is unreachable or rejects the exchange, Google sign-in clears the
   local session and surfaces an error; email sign-in fails with an error and creates no

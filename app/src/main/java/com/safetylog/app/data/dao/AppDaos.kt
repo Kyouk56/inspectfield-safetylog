@@ -40,7 +40,11 @@ interface EquipmentDao {
     @Query("SELECT * FROM equipment_items WHERE id = :id")
     suspend fun getEquipmentById(id: Long): EquipmentItem?
 
-    @Query("SELECT * FROM equipment_items WHERE tagId = :tagId LIMIT 1")
+    // Case-insensitive lookup: tags are compared against SQLite BINARY by default, so a
+    // legacy lowercase row ("fe-1") would be invisible to an uppercase lookup ("FE-1") and
+    // cause a duplicate asset / consumed quota slot. COLLATE NOCASE keeps edits and imports
+    // deduplicated against legacy rows.
+    @Query("SELECT * FROM equipment_items WHERE tagId = :tagId COLLATE NOCASE LIMIT 1")
     suspend fun getEquipmentByTag(tagId: String): EquipmentItem?
 
     @Query("SELECT * FROM equipment_items ORDER BY tagId ASC")

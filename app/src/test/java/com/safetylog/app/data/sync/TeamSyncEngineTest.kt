@@ -74,6 +74,27 @@ class TeamSyncEngineTest {
     }
 
     @Test
+    fun importCountsOnlyNewNormalizedUniqueTags() {
+        assertEquals(
+            0,
+            TeamSyncEngine.countNewImportTags(emptyList(), emptySet())
+        )
+        assertEquals(
+            0,
+            TeamSyncEngine.countNewImportTags(listOf(" ", "FE-1"), setOf("FE-1"))
+        )
+        // Case/duplicate collapsing: only one new asset.
+        assertEquals(
+            1,
+            TeamSyncEngine.countNewImportTags(listOf("fe-2", " FE-2 ", "FE-1"), setOf("FE-1"))
+        )
+        assertEquals(
+            2,
+            TeamSyncEngine.countNewImportTags(listOf("FE-10", "FE-11", "FE-12"), setOf("fe-10"))
+        )
+    }
+
+    @Test
     fun enterpriseEndpointsMustBeHttps() {
         assertTrue(TeamSyncEngine.isHttpsUrl("https://sync.example.com/v1"))
         assertTrue(TeamSyncEngine.isHttpsUrl("  HTTPS://sync.example.com/v1  "))

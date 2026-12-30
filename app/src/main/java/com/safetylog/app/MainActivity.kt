@@ -309,8 +309,10 @@ fun SafetyLogNavGraph(
                     equipmentId = null,
                     equipmentDao = app.database.equipmentDao(),
                     reminderManager = app.reminderManager,
-                    canMutate = { sharedDashboardViewModel.canMutateNow() },
-                    canManageAssets = { sharedDashboardViewModel.uiState.value.userRole.canManageAssets }
+                    canMutate = { sharedDashboardViewModel.canMutateEquipmentNow() },
+                    canManageAssets = { sharedDashboardViewModel.canManageAssetsNow() },
+                    entitlementManager = app.entitlementManager,
+                    isProUser = { sharedDashboardViewModel.isProUserNow() }
                 )
             )
             EquipmentFormScreen(
@@ -332,8 +334,10 @@ fun SafetyLogNavGraph(
                     equipmentId = id,
                     equipmentDao = app.database.equipmentDao(),
                     reminderManager = app.reminderManager,
-                    canMutate = { sharedDashboardViewModel.canMutateNow() },
-                    canManageAssets = { sharedDashboardViewModel.uiState.value.userRole.canManageAssets }
+                    canMutate = { sharedDashboardViewModel.canMutateEquipmentNow() },
+                    canManageAssets = { sharedDashboardViewModel.canManageAssetsNow() },
+                    entitlementManager = app.entitlementManager,
+                    isProUser = { sharedDashboardViewModel.isProUserNow() }
                 )
             )
             EquipmentFormScreen(
@@ -355,12 +359,12 @@ fun SafetyLogNavGraph(
                     equipmentId = id,
                     equipmentDao = app.database.equipmentDao(),
                     inspectionDao = app.database.inspectionDao(),
-                    entitlementManager = app.entitlementManager,
                     billingRepository = app.billingRepository,
                     authRepository = app.authRepository,
                     authorizationRepository = app.authorizationRepository,
                     teamSyncEngine = app.teamSyncEngine,
                     reminderManager = app.reminderManager,
+                    canMutate = { sharedDashboardViewModel.canMutateNow() },
                     postSaveScope = app.applicationScope
                 )
             )

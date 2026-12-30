@@ -54,7 +54,7 @@ data class DashboardUiState(
     val authoritativeRole: UserRole = UserRole.USER,
     val isAdminTestViewActive: Boolean = false,
     val authUser: com.safetylog.app.data.auth.AuthUser? = null,
-    val inspectionsThisMonth: Int = 0,
+    val assetRegistrationsThisMonth: Int = 0,
     val freeLimit: Int = 5,
     val isOnline: Boolean = true,
     val isLoading: Boolean = true,
@@ -68,8 +68,6 @@ data class DashboardUiState(
     /** Clock snapshot used for due-status calculations; refreshed by a minute ticker. */
     val nowMillis: Long = System.currentTimeMillis()
 ) {
-    val canPreviewLowerRoles: Boolean = authoritativeRole != UserRole.USER
-
     // Counts and the filtered list are computed once per state instance instead of on every
     // recomposition/read. Being body initializers (not custom getters) keeps `copy()` correct.
     val totalCount: Int = equipmentList.size
@@ -103,10 +101,11 @@ data class DashboardUiState(
     }
 
     val monthlyProgressFraction: Float =
-        if (effectiveTier != SubscriptionTier.FREE) {
+        if (AuthorizationPolicy.isProTier(effectiveTier)) {
             1f
         } else {
-            (inspectionsThisMonth.toFloat() / freeLimit.toFloat()).coerceIn(0f, 1f)
+            // Free and Ad-Free both enforce the 5 new-asset monthly quota.
+            (assetRegistrationsThisMonth.toFloat() / freeLimit.toFloat()).coerceIn(0f, 1f)
         }
 }
 
@@ -185,7 +184,7 @@ class DashboardViewModel(
         combine(
             billingRepository.enterpriseSeats,
             billingRepository.companyOAuthConfig,
-            entitlementManager.countInspectionsThisMonthFlow(),
+            entitlementManager.countAssetRegistrationsThisMonthFlow(),
             billingRepository.teamMembers
         ) { seats, companyConfig, countThisMonth, members ->
             TeamState(seats, companyConfig, countThisMonth, members)
@@ -265,40 +264,40 @@ class DashboardViewModel(
         val matchingMember = authUser?.email?.trim()?.let { userEmail ->
             members.find { it.email.equals(userEmail, ignoreCase = true) && it.isActive }
         }
-        val naturalRole = when {
-            // In the public release OWNER is granted only by verified Google OAuth
-            // (see AuthRepository.signInWithGoogleLive). A self-declared email from the
-            // inspector form must never satisfy the allowlist here.
-            TestControls.isEnabled && com.safetylog.app.data.auth.AuthorizationConfig.isAuthorizedOwner(authUser?.email) -> UserRole.OWNER
+        val baselineNaturalRole = when {
             matchingMember != null -> matchingMember.role
             authUser?.role != null -> authUser.role
             else -> auth.assigned
         }
-
-        val authoritativeRole = if (!TestControls.isEnabled) {
-            if (serverRejected) {
-                // A rejected server session has no role until the user signs in again.
-                UserRole.USER
-            } else if (authoritative && signed != null) {
-                signed.role
-            } else if (authUser == null || ServerAuthorization.isConfigured) {
-                // Never let stale legacy persisted roles elevate an unauthenticated/unverified release user.
-                UserRole.USER
-            } else {
-                com.safetylog.app.data.auth.AuthorizationConfig.sanitizeRole(naturalRole, authUser.email)
-            }
-        } else {
-            if (serverRejected) {
-                UserRole.USER
-            } else if (authoritative && signed != null) {
-                signed.role
-            } else {
-                com.safetylog.app.data.auth.AuthorizationConfig.sanitizeRole(naturalRole, authUser?.email)
-            }
+        val naturalRole = when {
+            // Owner identity: test builds honor the allowlisted email directly; release builds
+            // also default a Google-verified allowlisted owner account to OWNER (self-declared
+            // inspector-form emails still never qualify in release).
+            com.safetylog.app.data.auth.AuthorizationConfig.isAuthorizedOwner(authUser?.email) &&
+                (TestControls.isEnabled ||
+                    com.safetylog.app.data.auth.AuthorizationConfig.isVerifiedOwner(
+                        authUser?.email,
+                        authUser?.provider,
+                        ServerAuthorization.isConfigured
+                    )) ->
+                UserRole.OWNER
+            else -> baselineNaturalRole
         }
 
+        val authoritativeRole = AuthorizationPolicy.resolveAuthoritativeRole(
+            testControlsEnabled = TestControls.isEnabled,
+            serverConfigured = ServerAuthorization.isConfigured,
+            sessionRejected = serverRejected,
+            authoritativeSnapshotRole = if (authoritative && signed != null) signed.role else null,
+            authEmail = authUser?.email,
+            authProvider = authUser?.provider,
+            localRole = naturalRole
+        )
+
         val role = if (!TestControls.isEnabled) {
-            auth.roleOverride?.takeIf { it.ordinal >= authoritativeRole.ordinal } ?: authoritativeRole
+            // Release: owner (and any authoritative role) may preview any lower role; the
+            // preview override never escalates above the authoritative role.
+            AuthorizationPolicy.resolvePreviewRole(authoritativeRole, auth.roleOverride)
         } else {
             if (authoritative && signed != null) {
                 signed.role
@@ -349,7 +348,7 @@ class DashboardViewModel(
             authoritativeRole = authoritativeRole,
             isAdminTestViewActive = auth.isTestView,
             authUser = authUser,
-            inspectionsThisMonth = entitlement.team.countThisMonth,
+            assetRegistrationsThisMonth = entitlement.team.countThisMonth,
             freeLimit = entitlementManager.FREE_MONTHLY_LIMIT,
             isOnline = auth.online,
             isLoading = false,
@@ -359,7 +358,8 @@ class DashboardViewModel(
                 hasSignedSnapshot = signed != null,
                 snapshotExpired = signed?.isExpired ?: true,
                 online = auth.online,
-                localFallbackAllowed = authorizationRepository.allowsLocalFallback
+                localFallbackAllowed = authorizationRepository.allowsLocalFallback,
+                sessionRejected = serverRejected
             ),
             nowMillis = nowMillis
         )
@@ -377,12 +377,15 @@ class DashboardViewModel(
                 authorizationRepository.refresh()
             }
         }
-        // Release-mode role previews must never survive sign-out / unauthenticated state.
+        // Release-mode role previews must never survive sign-out or an account switch.
         viewModelScope.launch {
+            var lastEmail: String? = authRepository.currentUser.value?.email?.trim()?.lowercase()
             authRepository.currentUser.collect { user ->
-                if (user == null) {
+                val email = user?.email?.trim()?.lowercase()
+                if (user == null || email != lastEmail) {
                     _userRoleOverride.value = null
                 }
+                lastEmail = email
             }
         }
         // Seat count is server-authoritative: keep the local billing seat limit in step
@@ -400,19 +403,119 @@ class DashboardViewModel(
      * Fail-closed gate for privileged mutations: with server authority enabled, a valid
      * signed snapshot AND connectivity are required. Offline inspections remain allowed.
      */
-    private fun canMutate(): Boolean {
+    private fun canMutate(allowVerifiedOwnerLocal: Boolean = false): Boolean {
         val signed = authorizationRepository.snapshot.value
+        val current = authRepository.currentUser.value
+        val sessionRejected = authorizationRepository.sessionRejected.value
+        val ownerFallback = allowVerifiedOwnerLocal &&
+            ServerAuthorization.isConfigured &&
+            !sessionRejected &&
+            com.safetylog.app.data.auth.AuthorizationConfig.isVerifiedOwner(
+                current?.email,
+                current?.provider,
+                serverConfigured = ServerAuthorization.isConfigured
+            )
         return com.safetylog.app.data.auth.AuthorizationPolicy.privilegedActionAllowed(
             serverConfigured = ServerAuthorization.isConfigured,
             hasSignedSnapshot = signed != null,
             snapshotExpired = signed?.isExpired ?: true,
             online = networkMonitor?.isOnline?.value != false,
-            localFallbackAllowed = authorizationRepository.allowsLocalFallback
+            localFallbackAllowed = authorizationRepository.allowsLocalFallback,
+            verifiedOwnerFallback = ownerFallback,
+            sessionRejected = sessionRejected
         )
     }
 
     /** Public read of the privileged-mutation gate for shared form view models. */
     fun canMutateNow(): Boolean = canMutate()
+
+    /**
+     * Equipment add/edit/delete gate: a verified owner keeps local asset management
+     * even when no fresh signed snapshot is available. Billing/team/server mutations keep
+     * the strict [canMutateNow] gate.
+     */
+    fun canMutateEquipmentNow(): Boolean = canMutate(allowVerifiedOwnerLocal = true)
+
+    /**
+     * Fresh (non-Flow) Pro entitlement for the equipment form factories. Reads the
+     * repositories directly because [uiState] only collects while a screen subscribes
+     * (`WhileSubscribed`), so a Pro purchase or downgrade made while the form is open
+     * must not read a stale frozen value.
+     */
+    fun isProUserNow(): Boolean {
+        val serverConfigured = ServerAuthorization.isConfigured
+        return AuthorizationPolicy.isProEntitlement(
+            serverConfigured = serverConfigured,
+            snapshot = authorizationRepository.snapshot.value,
+            localIsPro = AuthorizationPolicy.isProTier(billingRepository.effectiveTier.value),
+            sessionRejected = authorizationRepository.sessionRejected.value
+        )
+    }
+
+    /**
+     * Fresh (non-Flow) asset-management permission for the equipment form factories,
+     * mirroring the dashboard's authoritative-role + preview-role + tier rules by reading
+     * the repositories directly (so role/plan changes made while the form is open apply
+     * immediately).
+     */
+    fun canManageAssetsNow(): Boolean {
+        val serverConfigured = ServerAuthorization.isConfigured
+        val signed = authorizationRepository.snapshot.value
+        val sessionRejectedRaw = authorizationRepository.sessionRejected.value
+        val sessionRejected = serverConfigured && sessionRejectedRaw
+        val authUser = authRepository.currentUser.value
+        val members = billingRepository.teamMembers.value
+        val matchingMember = authUser?.email?.trim()?.let { email ->
+            members.find { it.email.equals(email, ignoreCase = true) && it.isActive }
+        }
+        val baselineNaturalRole = when {
+            matchingMember != null -> matchingMember.role
+            authUser?.role != null -> authUser.role
+            else -> authRepository.assignedRole.value
+        }
+        val naturalRole = when {
+            com.safetylog.app.data.auth.AuthorizationConfig.isAuthorizedOwner(authUser?.email) &&
+                (TestControls.isEnabled ||
+                    com.safetylog.app.data.auth.AuthorizationConfig.isVerifiedOwner(
+                        authUser?.email,
+                        authUser?.provider,
+                        serverConfigured
+                    )) -> UserRole.OWNER
+            else -> baselineNaturalRole
+        }
+        val authoritativeSnapshotRole = AuthorizationPolicy.cachedAuthoritativeSnapshot(
+            serverConfigured = serverConfigured,
+            snapshot = signed
+        )?.role
+        val authoritativeRole = AuthorizationPolicy.resolveAuthoritativeRole(
+            testControlsEnabled = TestControls.isEnabled,
+            serverConfigured = serverConfigured,
+            sessionRejected = sessionRejected,
+            authoritativeSnapshotRole = authoritativeSnapshotRole,
+            authEmail = authUser?.email,
+            authProvider = authUser?.provider,
+            localRole = naturalRole
+        )
+        val role = if (!TestControls.isEnabled) {
+            AuthorizationPolicy.resolvePreviewRole(authoritativeRole, _userRoleOverride.value)
+        } else if (authoritativeSnapshotRole != null) {
+            authoritativeSnapshotRole
+        } else {
+            com.safetylog.app.data.auth.AuthorizationConfig.sanitizeRole(
+                _userRoleOverride.value ?: naturalRole,
+                authUser?.email
+            )
+        }
+        val status = AuthorizationPolicy.paywallTierStatus(
+            serverConfigured = serverConfigured,
+            snapshot = signed,
+            sessionRejected = sessionRejectedRaw,
+            localTier = billingRepository.currentTier.value,
+            localEffectiveTier = billingRepository.effectiveTier.value,
+            localPaymentStatus = billingRepository.paymentStatus.value
+        )
+        return AuthorizationPolicy.canManageAssetsOnTier(role, status.tier, status.effectiveTier)
+    }
 
     /** Push the current signed snapshot's seat count into billing before seat-limited edits. */
     private fun syncSeatsFromSnapshot() {
@@ -438,7 +541,11 @@ class DashboardViewModel(
 
     /** Returns false when the deletion was refused (mutation gate or role); callers keep UI open. */
     fun deleteEquipment(equipment: EquipmentItem): Boolean {
-        if (!canMutate() || !uiState.value.userRole.canDeleteAssets) return false
+        val state = uiState.value
+        val canDelete = AuthorizationPolicy.canDeleteAssetsOnTier(
+            state.userRole, state.subscriptionTier, state.effectiveTier
+        )
+        if (!canMutate(allowVerifiedOwnerLocal = true) || !canDelete) return false
         viewModelScope.launch {
             // Collect media paths before the cascade delete removes the inspection rows.
             val records = try {
@@ -478,15 +585,20 @@ class DashboardViewModel(
         _isAdminTestViewActive.value = !_isAdminTestViewActive.value
     }
 
-    fun switchTestRole(role: UserRole) {
+    /** Applies a role selection/preview; returns false when ignored (state not ready / not allowed). */
+    fun switchTestRole(role: UserRole): Boolean {
         if (!TestControls.isEnabled) {
-            val currentAuthoritative = uiState.value.authoritativeRole
+            val state = uiState.value
+            // Ignore taps before the first combined state emission resolves the real role.
+            if (state.isLoading) return false
+            val currentAuthoritative = state.authoritativeRole
             // Release: allow downward-only preview (higher ordinal = lower privilege). Never
             // mutate the repository and never escalate above the authoritative role.
             if (role.ordinal >= currentAuthoritative.ordinal) {
                 _userRoleOverride.value = if (role == currentAuthoritative) null else role
+                return true
             }
-            return
+            return false
         }
 
         val currentEmail = authRepository.currentUser.value?.email ?: uiState.value.authUser?.email
@@ -495,6 +607,7 @@ class DashboardViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             authRepository.updateUserRole(sanitized)
         }
+        return true
     }
 
     fun resetRoleToDefault() {
@@ -716,6 +829,7 @@ class DashboardViewModel(
     }
 
     fun purgeAllEquipmentForCleanTesting() {
+        if (!TestControls.isEnabled) return
         viewModelScope.launch {
             val all = equipmentDao.getAllEquipment()
             all.forEach { equipmentDao.deleteEquipment(it) }
@@ -723,6 +837,7 @@ class DashboardViewModel(
     }
 
     fun loadTestSandboxAssets() {
+        if (!TestControls.isEnabled) return
         viewModelScope.launch {
             val existing = equipmentDao.getAllEquipment()
             val existingTags = existing.map { it.tagId }.toSet()

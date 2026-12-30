@@ -203,41 +203,6 @@ fun InspectionFormScreen(
                 InspectionSavedSyncBanner(banner)
             }
 
-            // Release Play purchase pending: the save resumes automatically once the purchase
-            // is verified by the server; cancellation, rejection, timeout or Dismiss clears it.
-            if (uiState.upgradePending) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    color = SafetyAmber.copy(alpha = 0.12f),
-                    border = BorderStroke(1.dp, SafetyAmber)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.WorkspacePremium,
-                            contentDescription = null,
-                            tint = SafetyAmber,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Purchase pending — this inspection saves automatically once your purchase is verified. If you cancel or verification fails, this clears.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TextButton(onClick = { viewModel.clearUpgradePending() }) {
-                            Text("Dismiss", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-
             // Equipment Asset Details, Audit Timestamp, and Live Compliance Status Banner
             InspectionAssetHeaderSection(
                 equipment = uiState.equipment,
@@ -533,7 +498,6 @@ fun InspectionFormScreen(
             onReactivateSubscription = { if (canMutate) viewModel.reactivateSubscription() },
             onSimulatePaymentFailed = { if (canMutate) viewModel.simulatePaymentFailed() },
             onSimulatePaymentSuccess = { if (canMutate) viewModel.simulatePaymentSuccess() },
-            onUpgradeClicked = { if (canMutate) viewModel.upgradeToProAndSave() },
             onLaunchBilling = { act, tier, seats ->
                 if (!canMutate) return@PaywallBottomSheet false
                 viewModel.launchBillingFlow(act, tier, seats)

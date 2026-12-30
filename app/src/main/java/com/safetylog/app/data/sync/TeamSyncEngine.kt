@@ -53,7 +53,11 @@ class TeamSyncEngine(
     private val database: SafetyLogDatabase? = null,
     private val profileDao: ProfileDao? = null,
     private val reminderManager: InspectionReminderManager? = null,
-    private val entitlementManager: EntitlementManager? = null
+    private val entitlementManager: EntitlementManager? = null,
+    // Snapshot-aware Pro entitlement; Pro imports do not consume the free asset counter.
+    private val isProEntitlement: () -> Boolean = { false },
+    // Role/plan permission for importing assets (personal tiers allow; Enterprise role matrix).
+    private val canImportNewAssets: () -> Boolean = { true }
 ) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences("safetylog_sync_prefs", Context.MODE_PRIVATE)
@@ -80,6 +84,19 @@ class TeamSyncEngine(
 
         /** Bounded retry: a persistently failing cloud backup is retried at most this many times. */
         internal fun shouldRetryBackup(attempts: Int): Boolean = attempts < MAX_BACKUP_RETRY_ATTEMPTS
+
+        /**
+         * Number of genuinely NEW assets a package import would create: tags are normalized
+         * (trim + uppercase), blanks ignored, duplicates collapsed, and tags already present
+         * on the device excluded (updates never consume the free asset-registration quota).
+         */
+        internal fun countNewImportTags(packageTags: List<String>, existingTags: Set<String>): Int {
+            val normalizedExisting = existingTags.map { it.trim().uppercase() }.toSet()
+            return packageTags.map { it.trim().uppercase() }
+                .filter { it.isNotBlank() && it !in normalizedExisting }
+                .toSet()
+                .size
+        }
 
         /**
          * Enterprise sync/webhook endpoints must always use TLS and must not target
@@ -390,6 +407,8 @@ class TeamSyncEngine(
         packageContent: String,
         passphrase: String? = null
     ): SyncResult = withContext(Dispatchers.IO) {
+        // Declared outside try: the race-rollback catch releases these reserved slots.
+        var plannedNewCount = 0
         try {
             val content = packageContent.trim()
             val jsonStr = if (PackageCrypto.isEnvelope(content)) {
@@ -404,13 +423,55 @@ class TeamSyncEngine(
             }
             val rootJson = JSONObject(jsonStr)
 
+            // Asset imports are gated the same way as manual asset management: personal
+            // tiers allow any role; Enterprise organizations keep their role matrix.
+            if (!canImportNewAssets()) {
+                return@withContext SyncResult.Error("Your role or plan doesn't allow importing assets.")
+            }
+            val eqArray = rootJson.getJSONArray("equipment")
+            val packageTags = (0 until eqArray.length()).map {
+                eqArray.getJSONObject(it).safeString("tagId").trim().uppercase()
+            }.filter { it.isNotBlank() }
+            val isPro = isProEntitlement()
+            val manager = entitlementManager
+                ?: return@withContext SyncResult.Error("Import unavailable: quota accounting is not configured.")
+            // Reserve how many genuinely NEW assets the package would create BEFORE writing
+            // any rows: import must not bypass the Free plan's monthly new-asset allowance
+            // (updates are always ok). Fail-closed: a later import failure can only consume
+            // slots for this month, never let extra assets slip past the cap.
+            plannedNewCount = 0
+            if (!isPro) {
+                // Re-check the import permission right before spending quota/reserving.
+                if (!canImportNewAssets()) {
+                    return@withContext SyncResult.Error("Your role or plan doesn't allow importing assets.")
+                }
+                val existingTags = packageTags
+                    .filter { tag -> equipmentDao.getEquipmentByTag(tag) != null }
+                    .toSet()
+                plannedNewCount = countNewImportTags(packageTags, existingTags)
+                val reserved = try {
+                    manager.reserveEquipmentCreations(plannedNewCount, isProUser = false)
+                } catch (e: Exception) {
+                    return@withContext SyncResult.Error(
+                        "Import blocked: could not reserve the monthly asset quota (${e.message ?: "storage error"})."
+                    )
+                }
+                if (!reserved) {
+                    val remaining = manager.getRemainingFreeAssetRegistrations(isProUser = false)
+                    return@withContext SyncResult.Error(
+                        "Import blocked: $plannedNewCount new assets exceed this month's Free plan allowance " +
+                            "($remaining of ${manager.FREE_MONTHLY_LIMIT} new asset registrations remaining). " +
+                            "Upgrade to Pro for unlimited asset registrations."
+                    )
+                }
+            }
+
             var importedCount = 0
             var inspectionCount = 0
-            var newInspectionCount = 0
+            var actualNewAssets = 0
             val importedEquipmentForReminders = mutableListOf<EquipmentItem>()
 
             (database ?: SafetyLogDatabase.getDatabase(context)).withTransaction {
-                val eqArray = rootJson.getJSONArray("equipment")
                 for (i in 0 until eqArray.length()) {
                     val obj = eqArray.getJSONObject(i)
                     // Normalise like the equipment form (trim + uppercase) so a lowercase legacy
@@ -435,7 +496,14 @@ class TeamSyncEngine(
                     )
                     val savedId = equipmentDao.upsertEquipment(item)
                     importedEquipmentForReminders.add(item.copy(id = existing?.id ?: savedId))
+                    if (existing == null) actualNewAssets++
                     importedCount++
+                }
+                // Race guard: if an asset was deleted after the pre-check (so it became a
+                // "new" row here) the reserved slots would under-count. Abort and roll back
+                // instead of creating assets beyond the reserved allowance.
+                if (!isPro && actualNewAssets > plannedNewCount) {
+                    throw ImportQuotaRaceException()
                 }
 
                 // D-07: restore inspections, keyed by stable syncId so a repeat import is idempotent.
@@ -476,7 +544,6 @@ class TeamSyncEngine(
                         inspectionDao.updateInspection(record)
                     } else {
                         inspectionDao.insertInspection(record)
-                        newInspectionCount++
                     }
                     inspectionCount++
                 }
@@ -507,10 +574,8 @@ class TeamSyncEngine(
                 prefs.edit().putLong(KEY_LAST_SYNC_TIMESTAMP, System.currentTimeMillis()).apply()
             }
 
-            // Imported rows count against the free monthly quota so package import cannot reset it.
-            try {
-                entitlementManager?.recordInspectionCreations(newInspectionCount)
-            } catch (_: Exception) {}
+            // New-asset quota slots were already reserved before the transaction (Pro imports
+            // don't consume the free counter). Inspections are unlimited and aren't counted.
 
             // Schedule reminders for imported assets (including overdue ones, which follow up daily).
             try {
@@ -523,10 +588,17 @@ class TeamSyncEngine(
                 "Synced $importedCount assets and $inspectionCount inspections into the compliance vault.",
                 importedCount + inspectionCount
             )
+        } catch (_: ImportQuotaRaceException) {
+            // The DB transaction rolled back, so return the pre-reserved slots for this month.
+            runCatching { entitlementManager?.releaseEquipmentCreations(plannedNewCount) }
+            SyncResult.Error("Import blocked: assets changed while importing. Retry the import.")
         } catch (e: Exception) {
             SyncResult.Error("Decryption/Import Failed: ${e.localizedMessage ?: "Corrupted file, wrong passphrase or mismatched keys"}")
         }
     }
+
+    /** Thrown inside the import transaction when new rows exceed the pre-reserved quota slots. */
+    private class ImportQuotaRaceException : Exception()
 
     /** Dedicated per-integration Enterprise REST sync token (never a user session token). */
     fun setEnterpriseSyncToken(token: String?) {

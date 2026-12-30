@@ -51,6 +51,49 @@ class AuthBillingGateRoleTest {
     }
 
     @Test
+    fun releaseVerifiedOwnerKeepsOwnerWithoutAuthoritativeSnapshot() {
+        val now = 1_800_000_000L
+        assertEquals(
+            UserRole.OWNER,
+            resolveBillingGateRole(
+                serverConfigured = true,
+                snapshot = null,
+                localRole = UserRole.USER,
+                sessionRejected = false,
+                testControlsEnabled = false,
+                nowEpochSeconds = now,
+                verifiedOwner = true
+            )
+        )
+        // Rejected server session still locks everything, owner included.
+        assertEquals(
+            UserRole.USER,
+            resolveBillingGateRole(
+                serverConfigured = true,
+                snapshot = null,
+                localRole = UserRole.OWNER,
+                sessionRejected = true,
+                testControlsEnabled = false,
+                nowEpochSeconds = now,
+                verifiedOwner = true
+            )
+        )
+        // An authoritative snapshot role still wins.
+        assertEquals(
+            UserRole.MANAGER,
+            resolveBillingGateRole(
+                serverConfigured = true,
+                snapshot = snapshot(UserRole.MANAGER, expiresAt = now + 300L),
+                localRole = UserRole.OWNER,
+                sessionRejected = false,
+                testControlsEnabled = false,
+                nowEpochSeconds = now,
+                verifiedOwner = true
+            )
+        )
+    }
+
+    @Test
     fun testControlsKeepLocalRoleFallbackWhenNoSnapshotIsAuthoritative() {
         val now = 1_800_000_000L
         assertEquals(
@@ -92,6 +135,19 @@ class AuthBillingGateRoleTest {
                 nowEpochSeconds = now
             )
         )
+        // Non-server release build fails closed to USER (same as the other role resolvers).
+        assertEquals(
+            UserRole.USER,
+            resolveBillingGateRole(
+                serverConfigured = false,
+                snapshot = null,
+                localRole = UserRole.MANAGER,
+                sessionRejected = false,
+                testControlsEnabled = false,
+                nowEpochSeconds = now
+            )
+        )
+        // Test builds keep the local fallback.
         assertEquals(
             UserRole.MANAGER,
             resolveBillingGateRole(
@@ -99,7 +155,7 @@ class AuthBillingGateRoleTest {
                 snapshot = null,
                 localRole = UserRole.MANAGER,
                 sessionRejected = false,
-                testControlsEnabled = false,
+                testControlsEnabled = true,
                 nowEpochSeconds = now
             )
         )

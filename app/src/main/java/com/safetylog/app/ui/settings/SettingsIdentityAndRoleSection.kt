@@ -312,6 +312,128 @@ internal fun SettingsDeveloperSandboxCard(
     }
 }
 
+/**
+ * Release-visible role preview for accounts whose authoritative role is above USER
+ * (Owner / Account Admin / Manager): lets them temporarily impersonate any lower-privilege
+ * role without changing the server-assigned role. Preview state is in-memory only and
+ * resets on sign-out or app restart. Test builds show the full Developer Sandbox instead.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun SettingsRolePreviewCard(
+    uiState: DashboardUiState,
+    themeMode: AppThemeMode,
+    dashboardViewModel: DashboardViewModel
+) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    val authoritative = uiState.authoritativeRole
+    val previewing = uiState.userRole != authoritative
+    val previewableRoles = UserRole.entries.filter { it.ordinal >= authoritative.ordinal }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(2.dp, RoundedCornerShape(16.dp)),
+        colors = CardDefaults.cardColors(
+            containerColor = if (themeMode == AppThemeMode.DARK) Color(0xFF1E1B4B) else Color(0xFFEEF2FF)
+        ),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, Color(0xFF6366F1).copy(alpha = 0.55f))
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF6366F1).copy(alpha = 0.15f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ManageAccounts,
+                        contentDescription = null,
+                        tint = Color(0xFF6366F1),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Role Preview",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Assigned role: ${authoritative.title}. Preview any lower role without changing your real access.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                previewableRoles.forEach { role ->
+                    val isSelected = uiState.userRole == role
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            val applied = dashboardViewModel.switchTestRole(role)
+                            if (applied) {
+                                val message = if (role == authoritative) {
+                                    "Restored role to ${authoritative.title}"
+                                } else {
+                                    "Previewing role as ${role.title}"
+                                }
+                                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        label = {
+                            Text(
+                                text = if (role == authoritative) "${role.title} (Assigned)" else role.title,
+                                fontSize = 11.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = Color(role.badgeColorHex),
+                            selectedLabelColor = Color.White
+                        )
+                    )
+                }
+            }
+
+            if (previewing) {
+                Text(
+                    text = "Previewing ${uiState.userRole.title}. Real role stays ${authoritative.title}; billing uses your real role, and team/server changes are restricted while previewing.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                TextButton(onClick = {
+                    dashboardViewModel.resetRoleToDefault()
+                    Toast.makeText(context, "Restored role to ${authoritative.title}", Toast.LENGTH_SHORT).show()
+                }) {
+                    Text("Restore ${authoritative.title}", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            } else {
+                Text(
+                    text = "Tap a lower role to preview the app as that role. Preview resets on sign-out or app restart.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
 @Composable
 internal fun SettingsIdentityVaultCard(
     uiState: DashboardUiState,
@@ -636,20 +758,20 @@ internal fun SettingsSubscriptionQuotasCard(
                         Icon(Icons.Default.Info, contentDescription = null, tint = SafetyAmber, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Subscription cancelled. Account is running on Free usage (5 inspections/mo).",
+                            text = "Subscription cancelled. Account is running on Free usage (unlimited inspections, 5 asset registrations/mo).",
                             style = MaterialTheme.typography.bodySmall, color = SafetyAmber, fontWeight = FontWeight.Bold, fontSize = 11.sp
                         )
                     }
                 }
             }
 
-            val usageLimitLabel = when {
-                uiState.isProUser -> "Unlimited"
-                uiState.isAdFree -> "${uiState.freeLimit} monthly"
-                else -> "${uiState.freeLimit} free"
+            val usageText = if (uiState.isProUser) {
+                "Monthly Asset Registrations: Unlimited (inspections always unlimited)"
+            } else {
+                "Monthly Asset Registrations: ${uiState.assetRegistrationsThisMonth} of ${uiState.freeLimit} used (inspections unlimited)"
             }
             Text(
-                text = "Monthly Audit Usage: ${uiState.inspectionsThisMonth} of $usageLimitLabel completed",
+                text = usageText,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -672,7 +794,7 @@ internal fun SettingsSubscriptionQuotasCard(
                         Column {
                             Text("Corporate Billing Restricted", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
                             Text(
-                                text = "As a ${uiState.userRole.title}, your organization's Enterprise subscription and seat expansion are managed by your Account Admin or Owner.",
+                                text = "As a ${uiState.authoritativeRole.title}, your organization's Enterprise subscription and seat expansion are managed by your Account Admin or Owner.",
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp
                             )
                         }

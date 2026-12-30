@@ -76,8 +76,14 @@ internal fun rememberAuthoritativeMutationAllowed(): Boolean {
     val onlineFlow = remember(app) {
         app?.networkMonitor?.isOnline ?: flowOf(true)
     }
+    val rejectedFlow = remember(authorizationRepository) {
+        authorizationRepository?.sessionRejected ?: flowOf(false)
+    }
     val snapshot by snapshotFlow.collectAsStateWithLifecycle(initialValue = authorizationRepository?.snapshot?.value)
     val online by onlineFlow.collectAsStateWithLifecycle(initialValue = app?.networkMonitor?.isOnline?.value ?: true)
+    val sessionRejected by rejectedFlow.collectAsStateWithLifecycle(
+        initialValue = authorizationRepository?.sessionRejected?.value == true
+    )
     val nowEpochSeconds by produceState(
         initialValue = AuthorizationPolicy.currentEpochSeconds(),
         snapshotFlow
@@ -96,6 +102,7 @@ internal fun rememberAuthoritativeMutationAllowed(): Boolean {
         hasSignedSnapshot = signed != null,
         snapshotExpired = signed?.isExpired ?: true,
         online = online,
-        localFallbackAllowed = authorizationRepository?.allowsLocalFallback == true
+        localFallbackAllowed = authorizationRepository?.allowsLocalFallback == true,
+        sessionRejected = sessionRejected
     )
 }

@@ -1,9 +1,13 @@
 # SafetyLog Authorization Worker
 
 A Cloudflare Worker that is the **source of truth** for SafetyLog identity, roles and
-entitlements. The Android app no longer decides its own privileges locally: after a real
-Google sign-in it exchanges the Google ID token for a short-lived, RS256-signed
-**authorization snapshot** and uses that snapshot for all permission checks.
+entitlements. The Android app no longer decides its own privileges locally for anything
+material: after a real Google sign-in (or server-verified email sign-in) it exchanges for a
+short-lived, RS256-signed **authorization snapshot** and uses that snapshot for permission
+checks. Documented exceptions live in `docs-internal/SERVER_AUTHORIZATION.md` "Client role
+resolution" and "Client trust boundary": the verified-owner default fallback and release role
+preview (downward-only, in-memory), local equipment CRUD by a verified owner, and the
+device-local client-enforced Free-tier asset counter.
 
 This directly closes the findings D-01, D-02, D-05 and D-12 in
 `docs-internal/REVIEW_FIX_VALIDATION_LOG.md`.
@@ -40,6 +44,11 @@ npx wrangler secret put GOOGLE_SERVICE_ACCOUNT_JSON   # service account with and
 # 4. Add AUTH_API_BASE_URL and AUTH_PUBLIC_KEY_SPKI_BASE64 to the app's build config
 npm run deploy
 ```
+
+Deploy checklist for owners: compare the live Worker `OWNER_EMAILS` (`npx wrangler deploy
+--dry-run` / dashboard vars) with the client `AuthorizationConfig.AUTHORIZED_OWNER_EMAILS`
+list and the two docs checked by `tests/owner-allowlist.test.ts`. The Worker observability
+block in `wrangler.example.toml` enables Workers Logs retention for post-release triage.
 
 The app reads `AUTH_API_BASE_URL` (e.g. `https://safetylog-auth.<subdomain>.workers.dev`)
 and `AUTH_PUBLIC_KEY_SPKI_BASE64` from CLI `-P`, environment, or `gradle.properties`
@@ -276,15 +285,24 @@ per-account failure backoff above bounds brute-force attempts.
 
 - The private signing key exists only as a Worker secret. The app embeds only the public
   key, so it can verify snapshots but cannot forge them.
-- A snapshot expires in 15 minutes. Privileged mutations in the app require an unexpired
-  snapshot and connectivity (fail-closed offline). Read-only/offline UI may use the cached
-  signed snapshot for at most 24h after its `exp` (client-side offline grace) and then falls
-  back to local state / re-authentication; `/v1/auth/refresh` likewise accepts expired
-  snapshots only within `REFRESH_GRACE_SECONDS` (default 86400 = 24h).
-- The OWNER allowlist lives in the `OWNER_EMAILS` Worker variable, not in the app. The default
-  team roster is stored under the stable key `team:default` independent of `OWNER_EMAILS`
-  (legacy owner-set-hashed rosters are read as a fallback until rewritten), so changing the
-  allowlist never hides the roster or silently demotes roster-derived roles.
+- A snapshot expires in 15 minutes. Privileged mutations in the app (billing, team roster,
+  OAuth config) require an unexpired snapshot and connectivity (fail-closed offline); the only
+  exception is local on-device equipment CRUD by a verified owner (server-configured build,
+  non-rejected session), see `docs-internal/SERVER_AUTHORIZATION.md` "Client role resolution".
+  Read-only/offline UI may use the cached signed snapshot for at most 24h after its `exp`
+  (client-side offline grace) and then falls back to local state / re-authentication;
+  `/v1/auth/refresh` likewise accepts expired snapshots only within `REFRESH_GRACE_SECONDS`
+  (default 86400 = 24h).
+- The OWNER allowlist authority is the `OWNER_EMAILS` Worker variable (snapshot role). The app
+  mirrors the same list in `AuthorizationConfig.AUTHORIZED_OWNER_EMAILS` only for the
+  verified-owner default fallback when no snapshot is authoritative and for release role
+  preview (downward-only, in-memory). The fallback requires a server-configured build and is
+  disabled on non-server builds; keep both lists identical when changing owners
+  (currently `jdesrosiers88@gmail.com`, `hexenginelabs@gmail.com`). A rejected session fails
+  closed to USER; the client can never forge a snapshot. The default team roster is stored
+  under the stable key `team:default` independent of `OWNER_EMAILS` (legacy owner-set-hashed
+  rosters are read as a fallback until rewritten), so changing the allowlist never hides the
+  roster or silently demotes roster-derived roles.
 - `GOOGLE_SERVICE_ACCOUNT_JSON` is optional: without it, purchase verification fails
   closed and no paid entitlement can be granted by the app.
 - Purchase tokens are bound to the verifying account in KV. The obfuscated-account-id

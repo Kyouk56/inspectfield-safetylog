@@ -95,13 +95,65 @@ object AuthorizationPolicy {
         hasSignedSnapshot: Boolean,
         snapshotExpired: Boolean,
         online: Boolean,
-        localFallbackAllowed: Boolean
+        localFallbackAllowed: Boolean,
+        verifiedOwnerFallback: Boolean = false,
+        sessionRejected: Boolean = false
     ): Boolean {
+        // A server-rejected session trusts nothing local: all mutations fail closed.
+        if (sessionRejected) return false
         if (localFallbackAllowed) return true
+        // Verified owner (allowlisted email via Google or server-verified email sign-in):
+        // keeps local equipment management usable when no fresh server snapshot is available
+        // (e.g. after an update or offline while a stale snapshot is being refreshed). This
+        // is an intentional local-equipment-only exception and ONLY applies in a
+        // server-configured build: it skips the fresh-snapshot and connectivity requirement
+        // for on-device asset CRUD. Server-side mutations (billing, team roster, OAuth
+        // config, package import quota) never pass this flag.
+        if (verifiedOwnerFallback && serverConfigured) return true
         if (!serverConfigured) return false
         if (!online) return false
         if (!hasSignedSnapshot) return false
         return !snapshotExpired
+    }
+
+    /**
+     * Release role preview: an in-memory override may only LOWER privilege (same or higher
+     * ordinal = equal or lower privilege); it can never escalate above the authoritative
+     * role. Null restores the authoritative role.
+     */
+    fun resolvePreviewRole(authoritativeRole: UserRole, previewOverride: UserRole?): UserRole =
+        previewOverride?.takeIf { it.ordinal >= authoritativeRole.ordinal } ?: authoritativeRole
+
+    /**
+     * Authoritative role resolution shared by the dashboard and tests.
+     *
+     * Rules:
+     *  - a rejected server session trusts nothing local -> USER until re-sign-in;
+     *  - an authoritative signed snapshot always wins;
+     *  - test builds keep the local/sanitized role fallback;
+     *  - release builds default a verified owner (allowlisted email via Google or
+     *    server-verified email sign-in) to OWNER even without an authoritative snapshot.
+     *    The verified-owner fallback requires a server-configured build (the shipped
+     *    release always is); every other account fails closed to USER, including
+     *    non-server release builds and self-declared sandbox/demo/SSO emails.
+     */
+    fun resolveAuthoritativeRole(
+        testControlsEnabled: Boolean,
+        serverConfigured: Boolean,
+        sessionRejected: Boolean,
+        authoritativeSnapshotRole: UserRole?,
+        authEmail: String?,
+        authProvider: AuthProvider?,
+        localRole: UserRole
+    ): UserRole {
+        if (sessionRejected) return UserRole.USER
+        if (authoritativeSnapshotRole != null) return authoritativeSnapshotRole
+        if (testControlsEnabled) return AuthorizationConfig.sanitizeRole(localRole, authEmail)
+        if (AuthorizationConfig.isVerifiedOwner(authEmail, authProvider, serverConfigured)) return UserRole.OWNER
+        // Release builds without an authoritative snapshot fail closed: a non-server
+        // build never trusts local/roster-derived roles, and roster/local roles cannot
+        // elevate in server-configured builds either.
+        return UserRole.USER
     }
 
     /**
@@ -233,6 +285,32 @@ object AuthorizationPolicy {
         tier == SubscriptionTier.INDIVIDUAL_PRO || tier == SubscriptionTier.ENTERPRISE
 
     /**
+     * True while the account is (or is still billed as) an Enterprise organization. Used to keep
+     * organization fleet permissions role-gated even during an Enterprise delinquency grace.
+     */
+    fun isEnterpriseOrganization(subscriptionTier: SubscriptionTier, effectiveTier: SubscriptionTier): Boolean =
+        subscriptionTier == SubscriptionTier.ENTERPRISE || effectiveTier == SubscriptionTier.ENTERPRISE
+
+    /**
+     * Asset registration/edit permission. Personal tiers (Standard Free, Ad-Free, Individual Pro)
+     * let every signed-in local user manage their own on-device assets — the default USER role is
+     * the standard solo-inspector account. Enterprise organizations keep the role matrix
+     * (Manager / Account Admin / Owner) so subordinate members cannot alter shared fleet assets.
+     */
+    fun canManageAssetsOnTier(
+        role: UserRole,
+        subscriptionTier: SubscriptionTier,
+        effectiveTier: SubscriptionTier
+    ): Boolean = role.canManageAssets || !isEnterpriseOrganization(subscriptionTier, effectiveTier)
+
+    /** Decommission permission mirrors asset management; Enterprise organizations keep role gating. */
+    fun canDeleteAssetsOnTier(
+        role: UserRole,
+        subscriptionTier: SubscriptionTier,
+        effectiveTier: SubscriptionTier
+    ): Boolean = role.canDeleteAssets || !isEnterpriseOrganization(subscriptionTier, effectiveTier)
+
+    /**
      * Authoritative Pro entitlement for quota enforcement. The cached signed snapshot
      * decides whenever the server is configured and within its offline grace (matching the
      * dashboard's display so Dashboard and Inspection agree); past the grace, or with no
@@ -275,11 +353,28 @@ object AuthorizationPolicy {
         snapshot: AuthorizationSnapshot?,
         localRole: UserRole?,
         nowEpochSeconds: Long = currentEpochSeconds(),
-        sessionRejected: Boolean = false
+        sessionRejected: Boolean = false,
+        authEmail: String? = null,
+        authProvider: AuthProvider? = null,
+        testControlsEnabled: Boolean = false
     ): UserRole {
         if (serverConfigured && sessionRejected) return UserRole.USER
         val authoritative = cachedAuthoritativeSnapshot(serverConfigured, snapshot, nowEpochSeconds)
-        return authoritative?.role ?: localRole ?: UserRole.USER
+        if (authoritative != null) return authoritative.role
+        // Callers that pass the signed-in identity follow the same rules as the Dashboard /
+        // Auth authority resolver (verified owner default, fail closed otherwise in release).
+        if (authEmail != null || authProvider != null) {
+            return resolveAuthoritativeRole(
+                testControlsEnabled = testControlsEnabled,
+                serverConfigured = serverConfigured,
+                sessionRejected = false,
+                authoritativeSnapshotRole = null,
+                authEmail = authEmail,
+                authProvider = authProvider,
+                localRole = localRole ?: UserRole.USER
+            )
+        }
+        return localRole ?: UserRole.USER
     }
 
     /**

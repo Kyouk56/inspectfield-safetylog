@@ -475,7 +475,7 @@ internal fun SettingsActionDialogs(
                     text = if (isReleaseMode) {
                         SUBSCRIPTION_MANAGED_BY_PLAY_COPY
                     } else {
-                        "Are you sure you want to cancel your ${uiState.subscriptionTier.title}? Your account will immediately revert to the Free tier (5 inspections/month limit, banner ads active, cross-account sharing and team rosters locked)."
+                        "Are you sure you want to cancel your ${uiState.subscriptionTier.title}? Your account will immediately revert to the Free tier (unlimited inspections, 5 asset registrations/month limit, banner ads active, cross-account sharing and team rosters locked)."
                     },
                     style = MaterialTheme.typography.bodyMedium
                 )

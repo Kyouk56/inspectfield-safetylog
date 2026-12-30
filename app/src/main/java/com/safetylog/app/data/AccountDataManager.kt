@@ -77,7 +77,9 @@ class AccountDataManager(
     private val database: SafetyLogDatabase,
     private val authRepository: AuthRepository,
     private val reminderManager: InspectionReminderManager,
-    private val secureTokenStorage: SecureTokenStorage
+    private val secureTokenStorage: SecureTokenStorage,
+    // Notified after the quota prefs are wiped so the dashboard counter refreshes immediately.
+    private val onQuotaStoreCleared: () -> Unit = {}
 ) {
 
     /**
@@ -135,6 +137,7 @@ class AccountDataManager(
         ACCOUNT_PREFS.forEach { name ->
             collector.run("preferences ($name)") { clearPrefsOrThrow(name) }
         }
+        collector.run("quota counter refresh") { onQuotaStoreCleared() }
 
         // Dedicated enterprise sync token (encrypted secure prefs); keep user/device config.
         collector.run("sync token") { secureTokenStorage.setSyncToken(null) }
@@ -179,7 +182,10 @@ class AccountDataManager(
             "safetylog_sync_outbox",
             "safetylog_reminder_state",
             "safetylog_quota_prefs",
-            "safetylog_internal_tokens"
+            "safetylog_internal_tokens",
+            // Includes the CrashLogVault cloud-telemetry opt-in preference (cleared with
+            // the rest of the account/vault data; clearVault alone only removes logs).
+            "safetylog_crash_vault"
         )
     }
 }

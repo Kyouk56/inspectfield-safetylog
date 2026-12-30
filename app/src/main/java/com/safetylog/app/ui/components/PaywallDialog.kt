@@ -286,7 +286,7 @@ fun PaywallBottomSheet(
                     headline = "Standard Free",
                     price = "Free",
                     frequency = "Banner Ad-Supported",
-                    bullet1 = "Up to 5 monthly equipment inspection logs with bottom banner sponsorship",
+                    bullet1 = "Unlimited inspections + up to 5 new asset registrations per month (banner ad-supported)",
                     bullet2 = "Offline local storage & Android Keystore-encrypted session secrets",
                     onClick = { selectedTier = SubscriptionTier.FREE }
                 )
@@ -302,7 +302,7 @@ fun PaywallBottomSheet(
                     price = "$2.99",
                     frequency = "One-Time Flat Rate",
                     bullet1 = "Removes all banner ads across the entire app permanently",
-                    bullet2 = "Offline local storage & Android Keystore-encrypted session secrets (5 monthly logs)",
+                    bullet2 = "Offline local storage & Android Keystore-encrypted session secrets (asset quota unchanged: 5/month)",
                     onClick = { selectedTier = SubscriptionTier.AD_FREE }
                 )
 
@@ -317,7 +317,7 @@ fun PaywallBottomSheet(
                     headline = "Individual Share & Sync",
                     price = "$0.99",
                     frequency = "per month",
-                    bullet1 = "Removes all banner ads + share inspection logs & PDF vaults across accounts",
+                    bullet1 = "Removes all banner ads + unlimited asset registrations + share inspection logs & PDF vaults across accounts",
                     bullet2 = "Personal OAuth identity linking (Google) & audit signatures",
                     onClick = { selectedTier = SubscriptionTier.INDIVIDUAL_PRO }
                 )
@@ -333,7 +333,7 @@ fun PaywallBottomSheet(
                     price = "$0.50",
                     frequency = "per person / month",
                     bullet1 = "🏢 Team roster & seat management: invite inspectors by email and assign roles across your organization",
-                    bullet2 = "Removes all banner ads + cross-account team sync, REST/webhook sync & PDF audit exports",
+                    bullet2 = "Unlimited asset registrations + removes ads + team sync, REST/webhook sync & PDF audit exports",
                     onClick = { selectedTier = SubscriptionTier.ENTERPRISE }
                 ) {
                     Column(

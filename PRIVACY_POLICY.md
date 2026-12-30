@@ -1,7 +1,7 @@
 # Privacy Policy for InspectField – Equipment SafetyLog
 
 **Effective Date:** October 22, 2026  
-**Last Updated:** December 29, 2026  
+**Last Updated:** December 30, 2026  
 **Application ID:** `com.safetylog.inspection.app`  
 **Publisher:** Hex Engine Labs  
 **Contact:** hexenginelabs@gmail.com
@@ -11,7 +11,7 @@
 ## 1. Overview & Local-First Philosophy
 InspectField SafetyLog ("the Application") is an offline-capable, local-first commercial life safety compliance utility built for fire safety inspectors, facility managers, and safety compliance officers.
 
-We believe that your facility's safety records belong to you. By default, **all inspection logs, equipment registries, technician digital signatures, defect tags, and audit histories are stored locally in the app's private storage** (the Android app sandbox; if your device has storage encryption enabled, that device-level protection applies). The Application does **not** separately encrypt its Room database (`safetylog_db`) or signature/photo files; sensitive secrets such as authentication tokens, team/roster and webhook secrets and crash-vault entries are encrypted with Android Keystore-backed AES-256-GCM (see Section 3). Inspection data is transmitted off the device only when you sign in to the account service, verify a purchase, or configure optional backups (see Section 4). We do not sell, rent, or monetize your personal or inspection data.
+We believe that your facility's safety records belong to you. By default, **all inspection logs, equipment registries, technician digital signatures, defect tags, and audit histories are stored locally in the app's private storage** (the Android app sandbox; if your device has storage encryption enabled, that device-level protection applies). The Application does **not** separately encrypt its Room database (`safetylog_db`) or signature/photo files; sensitive secrets such as authentication tokens, team/roster and webhook secrets and crash-vault entries are encrypted with Android Keystore-backed AES-256-GCM (see Section 3). Inspection data is transmitted off the device only when you sign in to the account service, verify a purchase, or configure optional backups (see Section 4). The Free tier's monthly new-asset registration counter (5 per calendar month) is kept in local app-private preferences on the device; it is not linked to your account across devices and is not transmitted to our servers, and clearing local app data resets it. We do not sell, rent, or monetize your personal or inspection data.
 
 ---
 

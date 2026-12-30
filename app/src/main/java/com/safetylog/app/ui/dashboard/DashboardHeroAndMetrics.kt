@@ -154,9 +154,9 @@ internal fun SubscriptionDelinquencyBanner(
             }
             Text(
                 text = if (paymentStatus == PaymentStatus.PAYMENT_FAILED)
-                    "Payment could not be delivered for your ${subscriptionTier.title}. Pro features (cross-account sharing and team roster administration) are locked down to Free use (5 audits/month with banner ads)."
+                    "Payment could not be delivered for your ${subscriptionTier.title}. Pro features (cross-account sharing and team roster administration) are locked down to Free use (5 asset registrations/month with banner ads)."
                 else
-                    "Your recurring ${subscriptionTier.title} was cancelled. Features are running on Free use (5 inspections/month with banner ads).",
+                    "Your recurring ${subscriptionTier.title} was cancelled. Features are running on Free use (5 asset registrations/month with banner ads).",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface
             )
@@ -418,7 +418,7 @@ internal fun LicenseQuotaCard(
     effectiveTier: SubscriptionTier,
     paymentStatus: PaymentStatus,
     enterpriseSeats: Int,
-    inspectionsThisMonth: Int,
+    assetsRegisteredThisMonth: Int,
     freeLimit: Int,
     progressFraction: Float,
     onManageSubscription: () -> Unit
@@ -529,12 +529,12 @@ internal fun LicenseQuotaCard(
                         }
                         Text(
                             text = if (isDelinquent) {
-                                "Functions locked ($inspectionsThisMonth of $freeLimit used)"
+                                "Pro features locked • Free use ($assetsRegisteredThisMonth of $freeLimit new assets/month)"
                             } else {
                                 when (subscriptionTier) {
-                                    SubscriptionTier.FREE -> "$inspectionsThisMonth of $freeLimit free used"
-                                    SubscriptionTier.AD_FREE -> "Ad-Free License • $inspectionsThisMonth of $freeLimit used"
-                                    SubscriptionTier.INDIVIDUAL_PRO -> "Individual Pro • Unlimited"
+                                    SubscriptionTier.FREE -> "$assetsRegisteredThisMonth of $freeLimit free assets registered"
+                                    SubscriptionTier.AD_FREE -> "Ad-Free License • $assetsRegisteredThisMonth of $freeLimit assets registered"
+                                    SubscriptionTier.INDIVIDUAL_PRO -> "Individual Pro • Unlimited assets & inspections"
                                     SubscriptionTier.ENTERPRISE -> "Enterprise • $enterpriseSeats seats"
                                 }
                             },
@@ -569,14 +569,15 @@ internal fun LicenseQuotaCard(
                 )
             }
 
-            if (effectiveTier == SubscriptionTier.FREE) {
+            if (!isPro) {
+                // Free and Ad-Free both track the 5 new-asset monthly allowance.
                 LinearProgressIndicator(
                     progress = { progressFraction },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(4.dp)
                         .clip(RoundedCornerShape(2.dp)),
-                    color = if (inspectionsThisMonth >= freeLimit) StatusDeficient else SafetyOrange,
+                    color = if (assetsRegisteredThisMonth >= freeLimit) StatusDeficient else SafetyOrange,
                     trackColor = MaterialTheme.colorScheme.surfaceVariant
                 )
             }

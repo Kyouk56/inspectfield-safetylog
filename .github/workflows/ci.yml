@@ -31,6 +31,10 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: Worker bundle dry-run (example config)
+        env:
+          WRANGLER_HIDE_BANNER: "true"
+        run: npx wrangler deploy --dry-run --config wrangler.example.toml
 
   android:
     name: Android (compile + unit tests + debug APK)
@@ -58,9 +62,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      SAFETYLOG_KEYSTORE_PASSWORD: "ci-pass-123456"
       SAFETYLOG_KEY_ALIAS: "ci_release"
-      SAFETYLOG_KEY_PASSWORD: "ci-pass-123456"
       # Structurally valid CI-only values (never production): validateReleaseConfig enforces the
       # same https URL / RSA SPKI key / AdMob ID shape checks a real release must pass.
       AUTH_API_BASE_URL: "https://auth.example.com"
@@ -82,10 +84,14 @@ jobs:
         run: chmod +x ./gradlew
       - name: Generate ephemeral CI signing keystore
         run: |
+          PASS="$(openssl rand -hex 16)"
+          echo "::add-mask::$PASS"
+          echo "SAFETYLOG_KEYSTORE_PASSWORD=$PASS" >> "$GITHUB_ENV"
+          echo "SAFETYLOG_KEY_PASSWORD=$PASS" >> "$GITHUB_ENV"
           keytool -genkeypair \
             -keystore "$RUNNER_TEMP/ci-release.jks" \
-            -storepass ci-pass-123456 \
-            -keypass ci-pass-123456 \
+            -storepass "$PASS" \
+            -keypass "$PASS" \
             -alias ci_release \
             -keyalg RSA \
             -keysize 2048 \
@@ -105,14 +111,42 @@ jobs:
           set -euo pipefail
           APK=app/build/outputs/apk/release/app-release.apk
           test -f "$APK"
-          ls app/build/outputs/bundle/release/*.aab
-          test -n "$(ls app/build/outputs/bundle/release/*.aab 2>/dev/null)"
+          AAB="$(ls app/build/outputs/bundle/release/*.aab | head -n 1)"
+          test -s "$AAB"
+          # Avoid pipefail+SIGPIPE with grep -q on long command output: capture/redirect first.
+          unzip -l "$AAB" > "$RUNNER_TEMP/aab-list.txt"
+          grep -q "base/manifest/AndroidManifest.xml" "$RUNNER_TEMP/aab-list.txt"
+          JARSIGNER_OUT="$(jarsigner -verify "$AAB")"
+          case "$JARSIGNER_OUT" in
+            *"jar verified"*) ;;
+            *) echo "AAB jarsigner verification failed" >&2; exit 1 ;;
+          esac
+          echo "AAB verified: $AAB ($(stat -c%s "$AAB") bytes, sha256 $(sha256sum "$AAB" | cut -d' ' -f1))"
           BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)"
           "${BUILD_TOOLS}apksigner" verify --print-certs "$APK"
           EXPECTED_CODE=$(sed -n 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*\([0-9]\+\).*/\1/p' app/build.gradle.kts | head -n 1)
           EXPECTED_NAME=$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)
           test -n "$EXPECTED_CODE"
           test -n "$EXPECTED_NAME"
+          # docs/index.html version badge must agree with the build version (Pages policy URL).
+          DOC_BADGE=$(sed -n 's/.*Version: \([0-9.]*\) (Build \([0-9]*\)).*/\1 \2/p' docs/index.html | head -n 1)
+          test "$DOC_BADGE" = "${EXPECTED_NAME} ${EXPECTED_CODE}" || {
+            echo "docs/index.html version badge '$DOC_BADGE' != build '${EXPECTED_NAME} ${EXPECTED_CODE}'" >&2
+            exit 1
+          }
           BADGING="$("${BUILD_TOOLS}aapt2" dump badging "$APK")"
-          echo "$BADGING" | head -n 1
-          echo "$BADGING" | grep -q "^package: name='com.safetylog.inspection.app' versionCode='${EXPECTED_CODE}' versionName='${EXPECTED_NAME}'"
+          BADGING_HEAD="${BADGING%%$'\n'*}"
+          echo "$BADGING_HEAD"
+          case "$BADGING_HEAD" in
+            "package: name='com.safetylog.inspection.app' versionCode='${EXPECTED_CODE}' versionName='${EXPECTED_NAME}'"*) ;;
+            *) echo "APK badging does not match expected version" >&2; exit 1 ;;
+          esac
+      - name: Upload CI smoke APK and AAB (ephemeral CI key; not Play-shippable)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: safetylog-ci-smoke-${{ github.sha }}
+          path: |
+            app/build/outputs/apk/release/*.apk
+            app/build/outputs/bundle/release/*.aab
+          retention-days: 14
+          if-no-files-found: error

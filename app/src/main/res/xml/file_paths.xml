@@ -2,6 +2,8 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- D-17: expose only dedicated subdirectories, never the cache/files roots. -->
     <cache-path name="pdf_cache" path="pdf" />
+    <!-- Encrypted crash-vault diagnostic exports (share intent only; cleaned on launch). -->
+    <cache-path name="diagnostics" path="diagnostics" />
     <files-path name="signatures" path="signatures" />
     <files-path name="photos" path="photos" />
 </paths>

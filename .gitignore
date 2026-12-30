@@ -45,3 +45,7 @@ dump.xml
 /*.png
 /release/
 /apps_agent.db
+
+# Machine-specific local tool/agent settings (not portable)
+CLAUDE.local.md
+.claude/settings.local.json

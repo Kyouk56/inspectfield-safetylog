@@ -8,6 +8,7 @@ import com.safetylog.app.data.dao.EquipmentDao
 import com.safetylog.app.data.model.EquipmentItem
 import com.safetylog.app.data.reminder.InspectionReminderManager
 import com.safetylog.app.domain.ChecklistRegistry
+import com.safetylog.app.domain.EntitlementManager
 import com.safetylog.app.util.ReviewSchedule
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,6 +43,7 @@ data class EquipmentFormUiState(
     val isSaving: Boolean = false,
     val isSavedSuccess: Boolean = false,
     val reviewScheduleInvalid: Boolean = false,
+    val showPaywall: Boolean = false,
     val errorMessage: String? = null
 )
 
@@ -50,7 +52,9 @@ class EquipmentFormViewModel(
     private val equipmentDao: EquipmentDao,
     private val reminderManager: InspectionReminderManager? = null,
     private val canMutate: () -> Boolean,
-    private val canManageAssets: () -> Boolean = { true }
+    private val canManageAssets: () -> Boolean = { true },
+    private val entitlementManager: EntitlementManager? = null,
+    private val isProUser: () -> Boolean = { false }
 ) : ViewModel() {
 
     private val dateFormat = SimpleDateFormat(ReviewSchedule.DATE_PATTERN, Locale.US)
@@ -197,6 +201,14 @@ class EquipmentFormViewModel(
         _uiState.update { it.copy(errorMessage = null) }
     }
 
+    fun openPaywall() {
+        _uiState.update { it.copy(showPaywall = true) }
+    }
+
+    fun dismissPaywall() {
+        _uiState.update { it.copy(showPaywall = false) }
+    }
+
     fun saveEquipment() {
         val state = _uiState.value
         // Double-tap guard: ignore taps while a save is already in flight.
@@ -260,7 +272,23 @@ class EquipmentFormViewModel(
                     reminderEnabled = state.reminderEnabled,
                     reminderLeadDays = state.reminderLeadDays
                 )
-                val insertedId = equipmentDao.upsertEquipment(item)
+                // Free tier allows 5 NEW asset registrations per calendar month (inspections
+                // are unlimited). Editing an existing asset never consumes the quota.
+                val insertedId: Long? = if (item.id == 0L && entitlementManager != null) {
+                    entitlementManager.tryCreateEquipment(item, isProUser = isProUser())
+                } else {
+                    equipmentDao.upsertEquipment(item)
+                }
+                if (insertedId == null) {
+                    _uiState.update {
+                        it.copy(
+                            isSaving = false,
+                            showPaywall = true,
+                            errorMessage = ASSET_QUOTA_BLOCKED_MESSAGE
+                        )
+                    }
+                    return@launch
+                }
                 val savedItem = if (item.id == 0L) item.copy(id = insertedId) else item
                 // clearFiredState makes a changed due date schedule cleanly without re-posting
                 // a notification that already fired for the previous cycle.
@@ -279,6 +307,8 @@ class EquipmentFormViewModel(
             "You can't add or edit assets without a verified session. Reconnect and sign in, then try again."
         internal const val ROLE_BLOCKED_MESSAGE =
             "Your role doesn't allow adding or editing assets. Ask an account admin for access."
+        internal const val ASSET_QUOTA_BLOCKED_MESSAGE =
+            "Your plan allows 5 new asset registrations per month. Upgrade to Pro for unlimited asset registrations."
     }
 
     class Factory(
@@ -286,11 +316,21 @@ class EquipmentFormViewModel(
         private val equipmentDao: EquipmentDao,
         private val reminderManager: InspectionReminderManager? = null,
         private val canMutate: () -> Boolean,
-        private val canManageAssets: () -> Boolean = { true }
+        private val canManageAssets: () -> Boolean = { true },
+        private val entitlementManager: EntitlementManager? = null,
+        private val isProUser: () -> Boolean = { false }
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return EquipmentFormViewModel(equipmentId, equipmentDao, reminderManager, canMutate, canManageAssets) as T
+            return EquipmentFormViewModel(
+                equipmentId,
+                equipmentDao,
+                reminderManager,
+                canMutate,
+                canManageAssets,
+                entitlementManager,
+                isProUser
+            ) as T
         }
     }
 }

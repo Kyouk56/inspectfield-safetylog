@@ -83,6 +83,26 @@ object AuthorizationConfig {
     }
 
     /**
+     * Verified owner identity: an allowlisted [AUTHORIZED_OWNER_EMAILS] account signed in via
+     * a verified provider — Google (Credential Manager ID token) or the server-credential
+     * email sign-in (which only succeeds after the authorization server verifies the password
+     * and issues a signed snapshot). Requires [serverConfigured]: the shipped release always
+     * embeds the authorization server config; non-server builds (including sandbox/demo
+     * fallbacks) fail closed and never grant OWNER from a self-declared email. A verified
+     * owner keeps OWNER as the default role in release builds even when no live snapshot is
+     * authoritative (lapsed offline snapshot, or a session persisted before server authority
+     * existed). Self-declared sandbox / demo / corporate-SSO providers never qualify.
+     */
+    fun isVerifiedOwner(email: String?, provider: AuthProvider?, serverConfigured: Boolean): Boolean {
+        if (!serverConfigured) return false
+        if (!isAuthorizedOwner(email)) return false
+        return when (provider) {
+            AuthProvider.GOOGLE, AuthProvider.EMAIL -> true
+            else -> false
+        }
+    }
+
+    /**
      * Sanitizes role assignment. If OWNER is requested, it is only permitted if the email
      * is explicitly present in AUTHORIZED_OWNER_EMAILS; otherwise it automatically defaults
      * down to USER (or the provided fallback role).
@@ -106,7 +126,7 @@ enum class SubscriptionTier(
 ) {
     FREE(
         title = "Standard Free",
-        subtitle = "Basic life-safety inspection logging with banner sponsorship.",
+        subtitle = "Unlimited inspections + up to 5 new asset registrations per month, with banner ads.",
         priceText = "Free",
         billingCycleText = "Banner Ad-Supported",
         isAdFree = false,
@@ -124,7 +144,7 @@ enum class SubscriptionTier(
     ),
     INDIVIDUAL_PRO(
         title = "Individual Share & Sync",
-        subtitle = "Remove ads + share audit logs & sync vaults between individual user accounts.",
+        subtitle = "Unlimited asset registrations, remove ads + share audit logs & sync vaults between individual user accounts.",
         priceText = "$0.99",
         billingCycleText = "/ month",
         isAdFree = true,
@@ -133,7 +153,7 @@ enum class SubscriptionTier(
     ),
     ENTERPRISE(
         title = "Enterprise Multi-Seat",
-        subtitle = "Remove ads + multi-account vault sharing & seat synchronization across company inspectors.",
+        subtitle = "Unlimited asset registrations, remove ads + multi-account vault sharing & seat sync across company inspectors.",
         priceText = "$0.50",
         billingCycleText = "/ person / month",
         isAdFree = true,

@@ -23,19 +23,23 @@ import kotlinx.coroutines.flow.flowOf
 @Composable
 internal fun rememberAuthoritativeRole(localRole: UserRole?): UserRole {
     val context = LocalContext.current
-    val authorizationRepository = remember(context) {
-        (context.applicationContext as? SafetyLogApp)?.authorizationRepository
-    }
+    val app = remember(context) { context.applicationContext as? SafetyLogApp }
+    val authorizationRepository = remember(app) { app?.authorizationRepository }
+    val authRepository = remember(app) { app?.authRepository }
     val snapshotFlow = remember(authorizationRepository) {
         authorizationRepository?.snapshot ?: flowOf<AuthorizationSnapshot?>(null)
     }
     val rejectedFlow = remember(authorizationRepository) {
         authorizationRepository?.sessionRejected ?: flowOf(false)
     }
+    val userFlow = remember(authRepository) {
+        authRepository?.currentUser ?: flowOf<com.safetylog.app.data.auth.AuthUser?>(null)
+    }
     val snapshot by snapshotFlow.collectAsStateWithLifecycle(initialValue = authorizationRepository?.snapshot?.value)
     val sessionRejected by rejectedFlow.collectAsStateWithLifecycle(
         initialValue = authorizationRepository?.sessionRejected?.value == true
     )
+    val currentUser by userFlow.collectAsStateWithLifecycle(initialValue = authRepository?.currentUser?.value)
     // Re-check the bounded offline grace when it expires, not only on a state change.
     val nowEpochSeconds by produceState(
         initialValue = AuthorizationPolicy.currentEpochSeconds(),
@@ -48,6 +52,9 @@ internal fun rememberAuthoritativeRole(localRole: UserRole?): UserRole {
         snapshot = snapshot,
         localRole = localRole,
         nowEpochSeconds = nowEpochSeconds,
-        sessionRejected = sessionRejected
+        sessionRejected = sessionRejected,
+        authEmail = currentUser?.email,
+        authProvider = currentUser?.provider,
+        testControlsEnabled = com.safetylog.app.util.TestControls.isEnabled
     )
 }

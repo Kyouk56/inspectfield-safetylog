@@ -977,8 +977,38 @@ internal fun SettingsCrashLogVaultCard(
                 OutlinedButton(
                     onClick = {
                         coroutineScope.launch {
-                            val report = CrashLogVault.exportDiagnosticReportIO(context, secureStorage)
-                            Toast.makeText(context, "Encrypted audit report exported (${report.length()} bytes)", Toast.LENGTH_SHORT).show()
+                            try {
+                                val report = CrashLogVault.exportDiagnosticReportIO(context, secureStorage)
+                                // Hand the encrypted file to the system share sheet via the
+                                // app FileProvider (cache-path diagnostics in file_paths.xml).
+                                val uri = androidx.core.content.FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    report
+                                )
+                                val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                    type = "application/octet-stream"
+                                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(
+                                    android.content.Intent.createChooser(
+                                        shareIntent,
+                                        "Export encrypted diagnostic report"
+                                    )
+                                )
+                                Toast.makeText(
+                                    context,
+                                    "Encrypted diagnostic report ready to share (${report.length()} bytes)",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } catch (e: Exception) {
+                                Toast.makeText(
+                                    context,
+                                    "Could not export diagnostic report",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
                         }
                     },
                     modifier = Modifier.weight(1f).heightIn(min = 40.dp),

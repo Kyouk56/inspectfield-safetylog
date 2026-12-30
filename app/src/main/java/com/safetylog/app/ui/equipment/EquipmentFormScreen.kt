@@ -71,7 +71,6 @@ fun EquipmentFormScreen(
     // Same fail-closed privileged-mutation gate as the Dashboard/Settings paywalls.
     val canMutate = rememberAuthoritativeMutationAllowed()
     val enterpriseSeats by remember(billingRepository) { billingRepository?.enterpriseSeats ?: kotlinx.coroutines.flow.MutableStateFlow(5) }.collectAsStateWithLifecycle()
-    var showPaywall by remember { mutableStateOf(false) }
     val isDark = MaterialTheme.colorScheme.background == DarkSurfaceBase
     // Use the real signed-in role (same source as EquipmentHistoryScreen) instead of
     // granting Account Admin privileges to every user who opens the paywall.
@@ -162,7 +161,7 @@ fun EquipmentFormScreen(
             if (!isAdFree) {
                 SafetyBannerAd(
                     isAdFree = isAdFree,
-                    onRemoveAdsClicked = { showPaywall = true }
+                    onRemoveAdsClicked = viewModel::openPaywall
                 )
             }
         }
@@ -470,9 +469,9 @@ fun EquipmentFormScreen(
         }
     }
 
-    if (showPaywall && billingRepository != null) {
+    if (uiState.showPaywall && billingRepository != null) {
         PaywallBottomSheet(
-            onDismissRequest = { showPaywall = false },
+            onDismissRequest = viewModel::dismissPaywall,
             userRole = userRole,
             currentTier = paywallStatus.tier,
             effectiveTier = paywallStatus.effectiveTier,

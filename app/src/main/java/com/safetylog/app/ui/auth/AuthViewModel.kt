@@ -30,7 +30,8 @@ internal fun resolveBillingGateRole(
     localRole: UserRole?,
     sessionRejected: Boolean,
     testControlsEnabled: Boolean,
-    nowEpochSeconds: Long
+    nowEpochSeconds: Long,
+    verifiedOwner: Boolean = false
 ): UserRole {
     if (serverConfigured && sessionRejected) return UserRole.USER
     val authoritative = AuthorizationPolicy.cachedAuthoritativeSnapshot(
@@ -39,7 +40,11 @@ internal fun resolveBillingGateRole(
         nowEpochSeconds = nowEpochSeconds
     )
     if (authoritative != null) return authoritative.role
-    if (serverConfigured && !testControlsEnabled) return UserRole.USER
+    if (!testControlsEnabled) {
+        // Release builds fail closed without an authoritative snapshot: only a verified
+        // owner in a server-configured build keeps OWNER; non-server builds are USER.
+        return if (serverConfigured && verifiedOwner) UserRole.OWNER else UserRole.USER
+    }
     return localRole ?: UserRole.USER
 }
 
@@ -316,7 +321,9 @@ class AuthViewModel(
             snapshotExpired = signed?.isExpired ?: true,
             online = app?.networkMonitor?.isOnline?.value != false,
             localFallbackAllowed = authorization?.allowsLocalFallback
-                ?: !com.safetylog.app.util.ServerAuthorization.isConfigured
+                ?: (com.safetylog.app.util.TestControls.isEnabled &&
+                    !com.safetylog.app.util.ServerAuthorization.isConfigured),
+            sessionRejected = authorization?.sessionRejected?.value == true
         )
     }
 
@@ -341,13 +348,19 @@ class AuthViewModel(
             localPaymentStatus = repository.paymentStatus.value,
             nowEpochSeconds = now
         )
+        val currentUser = authRepository.currentUser.value
         val role = resolveBillingGateRole(
             serverConfigured = serverConfigured,
             snapshot = signedSnapshot,
-            localRole = authRepository.currentUser.value?.role,
+            localRole = currentUser?.role,
             sessionRejected = sessionRejected,
             testControlsEnabled = com.safetylog.app.util.TestControls.isEnabled,
-            nowEpochSeconds = now
+            nowEpochSeconds = now,
+            verifiedOwner = AuthorizationConfig.isVerifiedOwner(
+                currentUser?.email,
+                currentUser?.provider,
+                serverConfigured = serverConfigured
+            )
         )
         return !PaywallPolicy.corporateBillingRestricted(
             tier = status.tier,

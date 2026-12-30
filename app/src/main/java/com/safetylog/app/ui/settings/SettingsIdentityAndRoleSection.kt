@@ -40,6 +40,15 @@ import com.safetylog.app.util.TestControls
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+/** Keystore vault status chip state, derived from the IO self-test result. */
+internal enum class KeystoreVaultChip { ACTIVE, FAILED, UNTESTED }
+
+internal fun keystoreVaultChip(diag: com.safetylog.app.data.auth.KeystoreDiagnostics?): KeystoreVaultChip = when {
+    diag == null -> KeystoreVaultChip.UNTESTED
+    diag.isFunctional -> KeystoreVaultChip.ACTIVE
+    else -> KeystoreVaultChip.FAILED
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SettingsDeveloperSandboxCard(
@@ -298,12 +307,13 @@ internal fun SettingsIdentityVaultCard(
     // Real keystore self-test result so the status chip never claims "ACTIVE" when the
     // Keystore is unavailable or the self-test failed.
     val app = context.applicationContext as? com.safetylog.app.SafetyLogApp
-    val keystoreDiag by produceState<com.safetylog.app.data.auth.KeystoreDiagnostics?>(
+    // null while the IO self-test is still running (transient "TESTING…" chip).
+    val keystoreChip by produceState<KeystoreVaultChip?>(
         initialValue = null,
         key1 = app
     ) {
         value = withContext(Dispatchers.IO) {
-            runCatching { app?.authRepository?.runKeystoreDiagnostics() }.getOrNull()
+            keystoreVaultChip(runCatching { app?.authRepository?.runKeystoreDiagnostics() }.getOrNull())
         }
     }
 
@@ -365,21 +375,23 @@ internal fun SettingsIdentityVaultCard(
                     }
                 }
 
-                val selfTestFailed = keystoreDiag != null && keystoreDiag?.isFunctional == false
-                val vaultChipColor = when {
-                    selfTestFailed -> StatusDeficient
-                    keystoreDiag?.isFunctional == true -> Color(0xFF10B981)
+                val currentChip = keystoreChip
+                val vaultChipColor = when (currentChip) {
+                    KeystoreVaultChip.ACTIVE -> Color(0xFF10B981)
+                    KeystoreVaultChip.FAILED -> StatusDeficient
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = vaultChipColor.copy(alpha = 0.15f)
+                    color = vaultChipColor.copy(alpha = 0.15f),
+                    modifier = Modifier.widthIn(max = 112.dp)
                 ) {
                     Text(
-                        text = when {
-                            selfTestFailed -> "SELF-TEST FAILED"
-                            keystoreDiag?.isFunctional == true -> "AES-256 ACTIVE"
-                            else -> "KEYSTORE NOT TESTED"
+                        text = when (currentChip) {
+                            null -> "TESTING…"
+                            KeystoreVaultChip.ACTIVE -> "AES-256 ACTIVE"
+                            KeystoreVaultChip.FAILED -> "FAILED"
+                            KeystoreVaultChip.UNTESTED -> "NOT TESTED"
                         },
                         fontSize = 10.sp,
                         fontWeight = FontWeight.ExtraBold,

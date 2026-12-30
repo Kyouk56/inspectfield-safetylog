@@ -78,4 +78,17 @@ class ReportRangeTest {
         org.junit.Assert.assertNull("preset change must drop the stale PDF", updated.generatedPdfFile)
         org.junit.Assert.assertNull(updated.errorMessage)
     }
+
+    @Test
+    fun pdfResultIsCurrentOnlyWhenRangeGenerationAndRequestIdBothMatch() {
+        org.junit.Assert.assertTrue(ReportViewModel.isPdfResultCurrent(3L, 3L, 7L, 7L))
+        org.junit.Assert.assertFalse(
+            "preset change invalidates the range generation",
+            ReportViewModel.isPdfResultCurrent(3L, 4L, 7L, 7L)
+        )
+        org.junit.Assert.assertFalse(
+            "a newer generatePdf request supersedes the older one",
+            ReportViewModel.isPdfResultCurrent(3L, 3L, 6L, 7L)
+        )
+    }
 }

@@ -46,6 +46,9 @@ data class InspectionUiState(
     val pendingWebhookDispatches: Int = 0,
     val backupPending: Boolean = false,
     val backupError: String? = null,
+    // Release Play purchase launched from the quota paywall: once the verified entitlement
+    // lands the inspection saves automatically (and this note disappears).
+    val upgradePending: Boolean = false,
     val isAdFree: Boolean = false,
     val subscriptionTier: SubscriptionTier = SubscriptionTier.FREE,
     val effectiveTier: SubscriptionTier = SubscriptionTier.FREE,
@@ -102,6 +105,10 @@ class InspectionViewModel(
 
     private val _uiState = MutableStateFlow(InspectionUiState())
     val uiState: StateFlow<InspectionUiState> = _uiState.asStateFlow()
+
+    // The paywall sheet calls onDismissRequest immediately after a successful launch; this
+    // one-shot flag tells dismissPaywall() that dismissal is not the user cancelling.
+    private var justLaunchedBilling = false
 
     init {
         loadEquipment()
@@ -185,6 +192,33 @@ class InspectionViewModel(
                 _uiState.update { it.copy(enterpriseSeats = seats) }
             }
         }
+        // Release purchase resume: the Play confirmation/verification arrives asynchronously
+        // after the sheet closed, so when the authoritative Pro entitlement becomes active
+        // while an upgrade is pending, resume the save once instead of silently dropping it.
+        viewModelScope.launch {
+            combine(
+                billingRepository.isProUser,
+                authorizationRepository.snapshot,
+                authorizationRepository.sessionRejected,
+                AuthorizationPolicy.graceTickFlowWhenActive(authorizationRepository.snapshot)
+            ) { localIsPro, signed, sessionRejected, nowEpochSeconds ->
+                AuthorizationPolicy.isProEntitlement(
+                    serverConfigured = ServerAuthorization.isConfigured,
+                    snapshot = signed,
+                    localIsPro = localIsPro,
+                    nowEpochSeconds = nowEpochSeconds,
+                    sessionRejected = sessionRejected
+                )
+            }.collect { isPro ->
+                val state = _uiState.value
+                if (shouldResumePendingSave(state.upgradePending, isPro)) {
+                    _uiState.update { it.copy(upgradePending = false, showPaywall = false) }
+                    if (!state.isSavedSuccess && !state.isSaving) {
+                        saveInspection()
+                    }
+                }
+            }
+        }
     }
 
     private fun loadEquipment() {
@@ -248,7 +282,14 @@ class InspectionViewModel(
     }
 
     fun dismissPaywall() {
-        _uiState.update { it.copy(showPaywall = false) }
+        // Dismissal right after a successful launch keeps the pending-upgrade save; a later
+        // user dismissal (e.g. closing the Play sheet) clears it.
+        val keepPending = justLaunchedBilling
+        justLaunchedBilling = false
+        val nextPending = pendingAfterDismiss(justLaunched = keepPending, currentPending = _uiState.value.upgradePending)
+        _uiState.update {
+            it.copy(showPaywall = false, upgradePending = nextPending)
+        }
     }
 
     fun clearError() {
@@ -266,6 +307,9 @@ class InspectionViewModel(
         val currentState = _uiState.value
         // Double-tap guard: reject a second save while one is already in flight.
         if (!shouldStartSave(currentState.isSaving)) return
+        if (currentState.upgradePending) {
+            _uiState.update { it.copy(upgradePending = false) }
+        }
         val sigPath = forcedSignaturePath ?: currentState.signaturePath
 
         val signaturePath = when (val check = currentState.saveCheck(sigPath)) {
@@ -491,7 +535,14 @@ class InspectionViewModel(
         }
         val success = billingRepository.launchBillingFlow(activity, tier, seats)
         if (success) {
-            _uiState.update { it.copy(showPaywall = false) }
+            if (!com.safetylog.app.util.TestControls.isEnabled && tier != SubscriptionTier.FREE) {
+                // Release: Play grants the entitlement asynchronously. Mark the pending save so
+                // the entitlement collector resumes the save once verification completes.
+                justLaunchedBilling = true
+                _uiState.update { it.copy(showPaywall = false, upgradePending = true) }
+            } else {
+                _uiState.update { it.copy(showPaywall = false) }
+            }
         } else {
             // Do not save here: the paywall's onUpgradeClicked is the single post-confirm
             // save path. Saving in both places inserted duplicate inspection records.
@@ -562,5 +613,13 @@ class InspectionViewModel(
             currentTier: SubscriptionTier,
             effectiveTier: SubscriptionTier
         ): Boolean = currentTier == SubscriptionTier.FREE && effectiveTier == SubscriptionTier.FREE
+
+        /** Release resume policy: save once a pending upgrade becomes Pro-entitled. */
+        internal fun shouldResumePendingSave(upgradePending: Boolean, isProEntitled: Boolean): Boolean =
+            upgradePending && isProEntitled
+
+        /** Pending flag after a paywall dismissal (launch dismissal keeps it, user dismissal clears it). */
+        internal fun pendingAfterDismiss(justLaunched: Boolean, currentPending: Boolean): Boolean =
+            if (justLaunched) currentPending else false
     }
 }

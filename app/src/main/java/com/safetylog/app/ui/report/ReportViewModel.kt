@@ -161,7 +161,7 @@ class ReportViewModel(
                 }
                 // Preset changed or a newer request started: discard the stale result but
                 // never leave the spinner/disabled button stuck.
-                if (generation != rangeGeneration || requestId != pdfRequestId) {
+                if (!isPdfResultCurrent(generation, rangeGeneration, requestId, pdfRequestId)) {
                     if (requestId == pdfRequestId) {
                         _uiState.update { it.copy(isGeneratingPdf = false) }
                     }
@@ -176,7 +176,7 @@ class ReportViewModel(
                 }
                 throw e
             } catch (e: Exception) {
-                if (generation != rangeGeneration || requestId != pdfRequestId) {
+                if (!isPdfResultCurrent(generation, rangeGeneration, requestId, pdfRequestId)) {
                     if (requestId == pdfRequestId) {
                         _uiState.update { it.copy(isGeneratingPdf = false) }
                     }
@@ -193,6 +193,14 @@ class ReportViewModel(
 
     companion object {
         internal data class ReportRange(val startMillis: Long, val endMillis: Long)
+
+        /** True only when both the range generation and the PDF request id are still current. */
+        internal fun isPdfResultCurrent(
+            generation: Long,
+            currentGeneration: Long,
+            requestId: Long,
+            currentRequestId: Long
+        ): Boolean = generation == currentGeneration && requestId == currentRequestId
 
         /** State transition for a preset change: clears the stale PDF and any generating flag. */
         internal fun stateForPreset(

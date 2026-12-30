@@ -203,6 +203,38 @@ fun InspectionFormScreen(
                 InspectionSavedSyncBanner(banner)
             }
 
+            // Release Play purchase pending: the save resumes automatically once Google Play
+            // confirms the upgrade; if the purchase was cancelled, reopening/dismissing the
+            // Pro sheet clears this note.
+            if (uiState.upgradePending) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = SafetyAmber.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, SafetyAmber)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.WorkspacePremium,
+                            contentDescription = null,
+                            tint = SafetyAmber,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Purchase pending — this inspection saves automatically once Google Play confirms the upgrade. Cancelled? Dismiss the Pro sheet to clear.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
             // Equipment Asset Details, Audit Timestamp, and Live Compliance Status Banner
             InspectionAssetHeaderSection(
                 equipment = uiState.equipment,

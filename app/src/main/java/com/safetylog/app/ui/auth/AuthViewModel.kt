@@ -302,21 +302,34 @@ class AuthViewModel(
         val app = runCatching { com.safetylog.app.SafetyLogApp.instance }.getOrNull()
         val authorization = app?.authorizationRepository
         val now = AuthorizationPolicy.currentEpochSeconds()
-        val signed = AuthorizationPolicy.cachedAuthoritativeSnapshot(
-            serverConfigured = com.safetylog.app.util.ServerAuthorization.isConfigured,
-            snapshot = authorization?.snapshot?.value,
+        val serverConfigured = com.safetylog.app.util.ServerAuthorization.isConfigured
+        val signedSnapshot = authorization?.snapshot?.value
+        val sessionRejected = authorization?.sessionRejected?.value == true
+        // Same snapshot/grace/rejection-tier rule as the paywall UI and Dashboard gate so
+        // the Enterprise restriction is evaluated against the authoritative tier.
+        val status = AuthorizationPolicy.paywallTierStatus(
+            serverConfigured = serverConfigured,
+            snapshot = signedSnapshot,
+            sessionRejected = sessionRejected,
+            localTier = repository.currentTier.value,
+            localEffectiveTier = repository.effectiveTier.value,
+            localPaymentStatus = repository.paymentStatus.value,
             nowEpochSeconds = now
         )
         val role = AuthorizationPolicy.resolveReadOnlyRole(
-            serverConfigured = com.safetylog.app.util.ServerAuthorization.isConfigured,
-            snapshot = signed,
+            serverConfigured = serverConfigured,
+            snapshot = AuthorizationPolicy.cachedAuthoritativeSnapshot(
+                serverConfigured = serverConfigured,
+                snapshot = signedSnapshot,
+                nowEpochSeconds = now
+            ),
             localRole = authRepository.currentUser.value?.role,
             nowEpochSeconds = now,
-            sessionRejected = authorization?.sessionRejected?.value == true
+            sessionRejected = sessionRejected
         )
         return !PaywallPolicy.corporateBillingRestricted(
-            tier = repository.currentTier.value,
-            effectiveTier = repository.effectiveTier.value,
+            tier = status.tier,
+            effectiveTier = status.effectiveTier,
             userRole = role
         )
     }

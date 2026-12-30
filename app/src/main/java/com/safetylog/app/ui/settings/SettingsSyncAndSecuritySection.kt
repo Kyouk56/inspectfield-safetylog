@@ -776,7 +776,10 @@ internal fun SettingsTeamSyncCard(
                     .heightIn(min = 44.dp),
                 shape = RoundedCornerShape(10.dp)
             ) {
-                val canExportPackage = uiState.canShareBetweenAccounts && uiState.userRole.canManageSettings
+                val canExportPackage = TeamSyncAccessPolicy.canManageTeamSync(
+                    uiState.userRole,
+                    uiState.canShareBetweenAccounts
+                )
                 Icon(
                     imageVector = if (canExportPackage) Icons.Default.Share else Icons.Default.Lock,
                     contentDescription = null,
@@ -827,7 +830,10 @@ internal fun SettingsTeamSyncCard(
                 modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                 shape = RoundedCornerShape(10.dp)
             ) {
-                val canManageSync = uiState.canShareBetweenAccounts && uiState.userRole.canManageSettings
+                val canManageSync = TeamSyncAccessPolicy.canManageTeamSync(
+                    uiState.userRole,
+                    uiState.canShareBetweenAccounts
+                )
                 Icon(
                     imageVector = if (canManageSync) Icons.Default.FileDownload else Icons.Default.Lock,
                     contentDescription = null,

@@ -99,6 +99,25 @@ class InspectionUiStateTest {
         )
     }
 
+    @Test
+    fun releasePurchasePendingResumePolicy() {
+        assertFalse(InspectionViewModel.shouldResumePendingSave(upgradePending = false, isProEntitled = true))
+        assertFalse(InspectionViewModel.shouldResumePendingSave(upgradePending = true, isProEntitled = false))
+        assertTrue(InspectionViewModel.shouldResumePendingSave(upgradePending = true, isProEntitled = true))
+    }
+
+    @Test
+    fun pendingFlagSurvivesLaunchDismissalButClearsOnUserDismissal() {
+        assertTrue(InspectionViewModel.pendingAfterDismiss(justLaunched = true, currentPending = true))
+        assertFalse(InspectionViewModel.pendingAfterDismiss(justLaunched = false, currentPending = true))
+        assertFalse(InspectionViewModel.pendingAfterDismiss(justLaunched = true, currentPending = false))
+    }
+
+    @Test
+    fun upgradePendingDefaultsFalse() {
+        assertFalse(InspectionUiState().upgradePending)
+    }
+
     private fun passedState() = InspectionUiState(
         isPressureOk = true,
         isHoseIntact = true,

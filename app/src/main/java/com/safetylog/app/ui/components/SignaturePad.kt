@@ -2,6 +2,7 @@ package com.safetylog.app.ui.components
 
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -85,7 +86,7 @@ fun SignaturePad(
         pathSnapshot: List<android.graphics.Path>,
         capturedWidth: Int,
         capturedHeight: Int
-    ) {
+    ): SignatureCaptureOutcome {
         val signatureFile = withContext(Dispatchers.IO) {
             val bitmap = Bitmap.createBitmap(800, 300, Bitmap.Config.ARGB_8888)
                 try {
@@ -125,11 +126,11 @@ fun SignaturePad(
                 bitmap.recycle()
             }
         }
-        if (signatureFile == null) return
+        if (signatureFile == null) return SignatureCaptureOutcome.FAILED
         if (generation != captureGeneration) {
             // Cleared or redrawn while the IO save was running: this file is stale.
             withContext(Dispatchers.IO) { deleteOwnedSignatureFiles(context, listOf(signatureFile.absolutePath)) }
-            return
+            return SignatureCaptureOutcome.STALE
         }
         isConfirmed = true
         currentSignaturePath = signatureFile.absolutePath
@@ -137,6 +138,7 @@ fun SignaturePad(
         onSignatureCaptured(signatureFile.absolutePath)
         // The replaced signature file is now superseded; only one sig_*.png is kept.
         withContext(Dispatchers.IO) { deleteOwnedSignatureFiles(context, listOf(previousPath)) }
+        return SignatureCaptureOutcome.SAVED
     }
 
     fun saveDrawnBitmap() {
@@ -151,7 +153,18 @@ fun SignaturePad(
         isSaveInFlight = true
         coroutineScope.launch {
             try {
-                persistDrawnBitmap(generation, previousPath, pathSnapshot, capturedWidth, capturedHeight)
+                val outcome = persistDrawnBitmap(generation, previousPath, pathSnapshot, capturedWidth, capturedHeight)
+                if (outcome == SignatureCaptureOutcome.FAILED && generation == captureGeneration) {
+                    // Write failed: the drag start already cleared the host path, so restore the
+                    // previous signature (its file was never deleted) and report the failure
+                    // instead of silently dropping a valid signature.
+                    if (!previousPath.isNullOrBlank()) {
+                        isConfirmed = true
+                        currentSignaturePath = previousPath
+                        onSignatureCaptured(previousPath)
+                    }
+                    Toast.makeText(context, "Could not save signature. Please try again.", Toast.LENGTH_SHORT).show()
+                }
             } finally {
                 isSaveInFlight = false
             }
@@ -335,6 +348,8 @@ fun SignaturePad(
         }
     }
 }
+
+private enum class SignatureCaptureOutcome { SAVED, STALE, FAILED }
 
 /**
  * Deletes superseded signature files, but only files that actually live in this app's

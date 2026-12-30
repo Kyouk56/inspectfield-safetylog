@@ -110,3 +110,7 @@ Builds: opt-in sandbox debug (-PenableTestControls=true, local auth) and signed 
 
 ## Push + CI/Pages (2026-12-30)
 - Pushed commit 2e8b8eb to origin/main. CI run 52799305885 SUCCESS 3/3 (server + Android debug + release validation with docs badge gate and ci-smoke artifact); Pages run 52799302501 SUCCESS -> live policy page Version 1.0.26 (Build 29), Dec 30, 2026. Pending: Worker deploy (observability), Play alpha upload, tester outreach.
+
+## Worker deploy + Play alpha submission (2026-12-30)
+- Worker safetylog-auth deployed: version 702eb00a-0e82-4203-8e07-d938ec8982cc (observability logs enabled in wrangler.toml); /health 200.
+- Play alpha release 29 (1.0.26) uploaded (AAB 14,557,912 B), v1.0.26 notes, 100% rollout, submitted: Publishing overview shows Changes in review / quick checks running.

@@ -221,3 +221,7 @@ User rules: full granular code review + repair -> DevOps review + repair -> UAT 
 ## 2026-12-30 - v1.0.27 (30) premium icon + splash refresh shipped (build/push/Play)
 - Icon/splash redesign iterations (user rejections: halo circle, blur, watermark smudge -> grey dot -> removed, flame-tip check looks stupid -> reverted): final premium vector icon (navy gradient + soft glow + glass sheen; layered amber shield w/ gloss+shade+rim; clean embossed white check), matching splash lockup, monochrome/themed + notification icons, dashboard brand mark.
 - Version 1.0.27 / 30; 385/385 tests; validateReleaseConfig + assembleRelease + bundleRelease PASS; emulator release smoke OK (dashboard 0 of 5 free assets registered, 0 FATAL). Artifacts: AAB 14,565,098 B SHA-256 4B501175AB36B54BC5754A6F7A8AF5C0284D966F1FFE52E61706F236992FD5FA; APK 8,185,912 B SHA-256 1F0340D39D8BAB40F4830AD495013B5D9E4AFCC8698C7CBDE3EF55D31D0B6C88; prod cert da57baf0...b227.
+## 2026-12-30 - v1.0.27 (30) pushed + CI green + Play alpha submitted
+- Commit 39313a4 pushed to origin/main; CI run 52865901868 SUCCESS 3/3; Pages run 52865900235 SUCCESS (live policy Version 1.0.27 Build 30).
+- Play alpha: release 30 (1.0.27) uploaded, notes entered, 100% rollout, submitted -> Changes in review (quick checks running). API read: alpha release 30 status completed (full rollout). Release 29 (1.0.26) already live on alpha.
+- Tester count still 8/12; existing swap obligations through 2027-01-13; Hydro comment automation pending 21:20 ET, DOT PULL 10:00 ET Dec 31.
